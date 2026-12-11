@@ -1,6 +1,6 @@
 # 轻咕听书（QingGu TTS）产品与技术设计规格书（Spec）
 
-- **版本**：v1.0 Design Spec
+- **版本**：v1.1 Design Spec（已吸收小米 MiMo v2.5 真实全书合成实战经验）
 - **分支**：`feat/aooguu-clone`
 - **日期**：2026-12-11
 - **参考原型**：[凹咕听书](https://www.aooguu.cn/)（裁剪角色聊天，强化多人克隆配音与播放器体验）
@@ -11,17 +11,17 @@
 ## 1. 产品定位与范围（Scope & Non-Goals）
 
 ### 1.1 核心定位
-**轻咕听书**是一款**极度轻量化、零账号、本地优先（Local-First）的多人有声书制作与播放工具**，同时提供 **Web / PWA** 与 **Android `.apk`**。用户导入本地 `.txt` 小说后，可基于**小米 MiMo 免费音色克隆模型（`mimo-v2.5-tts-voiceclone`）**克隆多个自定义音色，为旁白和不同书内角色分别配音，制作并收听带情绪演绎的多人广播剧级有声书，或将整章导出为 `.mp3`。
+**轻咕听书**是一款**极度轻量化、零账号、本地优先（Local-First）的多人有声书制作与播放工具**，同时提供 **Web / PWA** 与 **Android `.apk`**。用户导入本地 `.txt` 小说后，可基于**小米 MiMo 免费三模型体系**（主力 `mimo-v2.5-tts-voiceclone` 音色克隆 + `mimo-v2.5-tts-voicedesign` 文字捏声 + `mimo-v2.5-tts` 预置音色）为旁白、主角与大量配角分别配音，制作并收听带情绪演绎的多人广播剧级有声书，或将整章导出为 `.mp3`。
 
 ### 1.2 本期纳入范围（In Scope）
 1. **模块一：书架与本地小说解析**
    - `.txt` 本地导入（自动识别 UTF-8 / GBK 编码）、内置 2 章示例小说。
-   - 自动分章、旁白/对白拆分、阅读进度记忆、IndexedDB 分类存储统计与清理。
+   - 自动分章、旁白/对白拆分、TTS 朗读前符号清洗、阅读进度记忆、IndexedDB 分类存储统计与清理。
 2. **模块二：多人有声书克隆音色库与角色配音**
-   - 独立「我的克隆音色库」：支持批量创建、管理多个克隆音色（本地上传音频或麦克风现场录制 5–30s，前端自动轻量压缩为 16kHz 单声道 WAV）。
-   - 支持**一键设为全书默认克隆音色**，同时支持在「本书 → 角色与音色」中为旁白与各个书内角色绑定不同克隆音色、MiMo 预设音色或自定义 TTS，并提供基于角色特征的智能匹配与试听。
+   - 独立「我的克隆音色库」：支持批量创建、管理多个克隆音色（本地上传音频或麦克风现场录制 10–30s，前端自动轻量标准化为 **24kHz 单声道 WAV**，并支持 `≤2MB` 原生 MP3/WAV 直传；自动将不支持的 `.m4a` 转为 WAV）。
+   - 支持**一键设为全书默认克隆音色**，同时支持在「本书 → 角色与音色」中形成三层配音梯队：**旁白/主角用克隆音色（`mimo_clone`）→ 高频配角用文字捏声（`mimo_design`）→ 低频龙套用 4 个中文预置音色（`mimo_preset`）或自定义 TTS**，并提供基于角色特征的智能匹配与试听。
 3. **模块三：多引擎 TTS 播放器与整章 MP3 导出**
-   - **引擎体系**：小米 MiMo 音色克隆（主力） / 小米 MiMo 预设音色 / 自定义 OpenAI 兼容 TTS / 浏览器与安卓系统离线 TTS（零 Key 默认兜底）。
+   - **引擎体系**：小米 MiMo 音色克隆（主力） / 小米 MiMo 文字捏声（`voicedesign`） / 小米 MiMo 预设音色 / 自定义 OpenAI 兼容 TTS / 浏览器与安卓系统离线 TTS（零 Key 默认兜底）。
    - **增强播放控制**：
      - **0.5x–3.0x 倍速播放**（保持原调不变声，含快捷档位 + 精细滑块）。
      - **自定义秒数快进 / 快退**（默认 `5s`，支持用户自定义 `1–60s`，支持跨句无缝跳转）。
@@ -118,9 +118,10 @@
    - 章节标题正则匹配：`^\s*(第[零一二三四五六七八九十百千万两0-9]+[章节回卷部篇集].*|Chapter\s+\d+.*|序[章言]?|楔子|引子|尾声|番外.*)$`（按行匹配）。
    - 若全文未检测到章节标题，按每 3,000 字就近在段落边界切分为「第 1 部分」「第 2 部分」……。
    - **旁白/对白拆分**：
-     - 识别成对中文引号 `“...”`、`「...」`、`『...』` 与英文双引号 `"..."`。
-     - 将每段拆分为连续的 `ScriptLine`：引号外文本标记为 `isDialogue: false, speakerId: narratorId`；引号内文本标记为 `isDialogue: true, speakerId: 'unknown'`（除非用户开启「全书统一音色」或在 AI 解析后自动填充角色 ID）。
-     - 过长单句（> 180 字）自动按句号/问号/叹号/分号拆分为子句，避免单次 TTS 超时并提升首句起播速度。
+     - 识别成对中文引号 `“...”`、`「...」` 与英文双引号 `"..."`；`『...』` 在中文网文中多为书名或嵌套引语，**不作为顶层独立对白拆分**，保留在旁白或外层对白内。
+     - 将每段拆分为连续的 `ScriptLine`：引号外文本标记为 `isDialogue: false, speakerId: narratorId`；引号内文本标记为 `isDialogue: true, speakerId: 'unknown'`（遵循**「宁归旁白不硬猜」**原则：无明确归属或 3 人以上歧义对话时不做盲目交替猜测，未指派前默认回退旁白音色朗读，由 AI 角色解析或用户手动指派）。
+     - 过长单句（> 180 字）自动按句号/问号/叹号/分号拆分为子句；若段首带有情绪标签（如 `(愤怒)` / `（紧张）` / `[悲伤]`），拆分时向后续子句透传，避免单次 TTS 超时并保持情绪连贯。
+     - **TTS 朗读前轻量清洗层**（不修改原文本展示，仅作用于送入合成引擎的文本）：剔除颜文字（`T^T`、`QAQ`、`=_=`）、伪图片后缀（`.jpg`/`.png`/`.gif`）、残留破折号 `——` 与多余中点 `·`，避免合成语音念出噪音符号；纯拟声词不误拆为未知角色；章节标题支持作为独立首句旁白朗读以增强换章停顿感。
 3. **书架管理**：
    - 顶部展示「当前默认克隆音色」状态条（显示名称、音色标签、快速切换/新增克隆入口）。
    - 书单卡片展示书名、章节数、已识别角色数、当前阅读进度（章节 + 百分比）、继续播放入口与删除操作。
@@ -131,22 +132,22 @@
 1. **我的克隆音色库（Voice Clone Library）**：
    - 支持创建**无限数量（受本机存储空间限制）**的克隆音色，专门面向多人有声书制作场景。
    - **两种音频采集方式**：
-     - **本地上传**：支持 `.mp3` / `.wav` / `.m4a` / `.ogg` / `.webm`。
-     - **麦克风直录**：内置录音面板（实时波形/计时器，建议 5–30 秒，支持重录与本地回放确认）。
+     - **本地上传**：支持 `.mp3` / `.wav` / `.m4a` / `.ogg` / `.webm`（注意：小米 MiMo 仅支持 `mp3` / `wav`，不支持 `m4a`，前端对非 MP3/WAV 或超限文件自动转码为 WAV）。
+     - **麦克风直录**：内置录音面板（实时波形/计时器，建议 10–25 秒，支持重录与本地回放确认）。UI 明确提示录制要点：**请在安静无背景音乐环境中，用自然聊天的抑扬顿挫朗读，避免平调念稿**（实测 `voiceclone` 会忠实复刻源录音的语调起伏与背景杂音）。
    - **前端轻量音频标准化（零 Wasm 重依赖）**：
-     - 默认通过 Web Audio API（`AudioContext.decodeAudioData` + `OfflineAudioContext`）将任意输入重采样为 **16kHz、单声道、16-bit PCM WAV**，自动裁剪首尾静音并限制最长 30 秒，体积控制在 **~250KB–960KB**（远小于 MiMo 10MB 上限，移动端上传更快）。
-     - 若用户上传的是 $\le 2\text{ MB}$ 的干净 `.mp3`/`.wav`，允许选择「保留原音频」以获得最高保真度。
+     - 默认通过 Web Audio API（`AudioContext.decodeAudioData` + `OfflineAudioContext`）将输入重采样为 **24kHz、单声道、16-bit PCM WAV**（在体积与人声明晰度间取得更佳平衡），自动裁剪首尾静音并限制最长 30 秒，体积控制在 **~480KB–1.4MB**（远小于 MiMo 10MB 上限，移动端上传稳定）。
+     - 若用户上传的是 $\le 2\text{ MB}$ 的干净 `.mp3`/`.wav`，允许选择「保留原音频」以获得最高保真度与更小 Base64 体积。
    - **音色元信息与筛选**：
-     - 每个克隆音色包含：`名称`（如“沧桑大叔音”“清冷女主”）、`性别`（男/女/童声/中性）、`年龄段`（童年/少年/青年/中年/老年）、`声线标签`（如 温柔/低沉/干练/病娇/旁白）、`默认风格提示词`（透传给 MiMo `user` 角色）。
-     - 音色库支持按标签/关键词快速筛选、原声回放、**「MiMo 克隆试听」**（用自定义试听句调真实接口验证克隆效果）、**「设为全局默认音色」**与删除。
+     - 每个克隆音色包含：`名称`（如“沧桑大叔音”“清冷女主”）、`性别`（男/女/童声/中性）、`年龄段`（童年/少年/青年/中年/老年）、`声线标签`（如 温柔/低沉/干练/病娇/旁白）、`默认风格提示词`（透传给 MiMo `user` 角色，防止空 `user` 导致平淡念稿）。
+     - 音色库支持按标签/关键词快速筛选、原声回放（走 Blob URL）、**「MiMo 克隆试听」**（用自定义试听句调真实接口验证克隆效果）、**「设为全局默认音色」**与删除。
 2. **书内角色配音与多人有声书工作流（「本书 → 角色与音色」）**：
    - 顶部提供**「配音模式切换」**：
-     - **多人配音模式（默认）**：旁白与各角色分别绑定各自音色（可混搭多个克隆音色 + MiMo 预设音色）。
+     - **多人配音模式（默认）**：旁白与各角色分别绑定各自音色，推荐三层混搭梯队——**旁白/主角用克隆音色（`mimo_clone`）+ 高频配角用文字捏声（`mimo_design`，千人千声）+ 低频龙套用 4 个中文预置音色（`mimo_preset`，极速 ~1s/句）**。
      - **单音色通读模式**：全书所有句子统一使用用户指定的某一个克隆音色（或默认音色）朗读，免去逐一分配。
    - **角色卡与快速配音**：
      - 默认内置 `旁白`（自动绑定全局默认克隆音色，若无则用默认预设/离线音色）。
      - 角色列表展示每个角色的色标头像、台词句数、当前绑定的克隆音色/引擎、快捷试听按钮。
-     - 支持在角色详情面板中：直接从克隆音色库下拉选择、**就地新建克隆音色**、填写「声音设定」（语气/年龄/方言/情绪，自动拼入 MiMo 风格指令）、或选择 MiMo 预设音色 / 自定义 TTS / 系统离线 TTS。
+     - 支持在角色详情面板中：直接从克隆音色库下拉选择、**就地新建克隆音色**、配置 **`mimo_design` 音色描述**（UI 提示写 **1–4 句白描声音本身**：性别年龄 + 音色质感 + 语速节奏 + 情绪底色，不写剧情/动作/抽象文艺词，避免模型过度演绎）、填写「声音/风格设定」（自动拼入 MiMo `user` 指令）、或选择 MiMo 预设音色 / 自定义 TTS / 系统离线 TTS。
      - **「一键智能匹配音色」**：根据角色名称/AI 解析出的性别与年龄段标签，自动从「我的克隆音色库」中为未绑定的角色匹配最贴合的克隆音色。
    - 支持手动 `＋ 角色` 与 `合并角色`（勾选多个别名角色合并到一个主角色名下，同步更新全书句子的 `speakerId`）。
 
@@ -180,10 +181,18 @@
    - **屏幕常亮**：Web 端调用 `navigator.wakeLock.request('screen')`，Android 端调用 `@capacitor-community/keep-awake`，仅在播放激活且用户开启选项时生效，暂停自动释放省电。
    - **悬浮播放球**：跨 Tab 吸附于屏幕右侧边缘，显示播放动画与点击快速暂停/恢复，再次点击主区域直达「播放」Tab。
 
-#### 3.3.2 TTS 调度队列与缓存机制
+#### 3.3.2 TTS 调度队列、限流冷却、缓存与 Blob 播放机制
 - **缓存键设计**：`cacheKey = sha256Lite(engine + '|' + voiceKey + '|' + stylePrompt + '|' + text)`，音频二进制直接存入 IndexedDB `audioCache`。
-- **串行合成与预读**：因小米 MiMo 免费额度常见 1 路并发限制，队列默认并发度 `concurrency = 1`；当前句开播后，后台静默串行预合成后续 `prefetchCount`（默认 2 句，可在设置调节 `0–3` 句）。
-- **429 / 瞬时错误退避**：遇到 `HTTP 429` 或 `5xx`，自动按 `1s → 2s → 4s` 指数退避重试最多 3 次，UI 顶部给出克制的暖色状态提示。
+- **串行合成与 30 RPM 实测节流**：
+  - 实测小米 MiMo 免费额度实际限流约为 **30–40 RPM**（低于文档宣称的 100 RPM），且 `voiceclone` 单次含上传约需 ~5s，`preset` 约 ~1s。
+  - 队列严格保持串行（并发度 `1`）并默认启用请求最小间隔 **`minIntervalMs = 2000ms`**（约 30 RPM，可在设置调节），当前句开播后后台静默串行预合成后续 `prefetchCount`（默认 2 句，范围 `0–3` 句）。
+- **HTTP 429 显式捕获与分级冷却（避开短退避反复撞墙）**：
+  - `fetch` / `CapacitorHttp` 遇到 `status === 429` 不会抛网络异常，必须按状态码显式识别。
+  - **批量导出整章 MP3 模式**：遇 `429` 走长冷却重试（默认 `90s` 或优先尊重 `Retry-After` 头，最多重试 6 次），在导出进度框展示冷却倒计时并允许取消，避免 1 分钟窗口内短退避反复撞墙浪费配额。
+  - **实时听书播放模式**：遇 `429` 提示「触发 MiMo 限流，冷却中」并给出等待倒计时，用户可选择继续等待、重试或临时切系统离线 TTS；遇 `5xx`/瞬时网络错按 `2s → 4s → 8s` 重试最多 3 次。
+- **音频播放强约束（Blob URL）**：
+  - **严禁使用 `new Audio("data:audio/mpeg;base64,...")`**（实测部分浏览器与 WebView 组合会报 `NotSupportedError / MediaError code 4`）。
+  - 所有合成音频与参考音频试听一律走 `atob → Uint8Array → new Blob([bytes], { type }) → URL.createObjectURL(blob)` 播放，切句或销毁时及时 `URL.revokeObjectURL` 释放内存。
 
 #### 3.3.3 整章 MP3 导出
 - 点击播放页「导出本章 MP3」：
@@ -219,7 +228,7 @@
 ```ts
 export type GenderTag = 'male' | 'female' | 'child' | 'neutral';
 export type AgeTag = 'child' | 'teen' | 'youth' | 'middle' | 'elder';
-export type TtsEngine = 'mimo_clone' | 'mimo_preset' | 'custom_tts' | 'system_tts';
+export type TtsEngine = 'mimo_clone' | 'mimo_design' | 'mimo_preset' | 'custom_tts' | 'system_tts';
 
 export interface ClonedVoice {
   id: string;
@@ -241,6 +250,7 @@ export interface Book {
   importedAt: number;
   chapterCount: number;
   totalChars: number;
+  totalLines?: number;         // 全书总句数（可选，兼容旧数据）
   lastChapterIndex: number;
   lastLineIndex: number;
   castMode: 'multi' | 'single';       // 多人配音 / 单音色通读
@@ -255,6 +265,7 @@ export interface ScriptLine {
   isDialogue: boolean;
   speakerId: string;                  // 'narrator' | 'unknown' | character.id
   styleTag?: string;                  // 如 '(低沉)' 或 '[轻笑]'
+  directingHint?: string;             // 可选单句配音指导语（拼入 MiMo user role）
 }
 
 export interface Chapter {
@@ -279,7 +290,8 @@ export interface CharacterProfile {
   engine: TtsEngine;
   clonedVoiceId?: string;
   presetVoice?: string;
-  voiceDescription: string;           // 声音设定（年龄/音色/语气/方言）
+  designPrompt?: string;              // mimo_design 专用：1-4 句白描声音本身
+  voiceDescription: string;           // 声音/风格设定（拼入 MiMo user role）
   sentenceCount: number;
   isAmbiguous?: boolean;
 }
@@ -307,12 +319,16 @@ export interface AppSettings {
   };
   mimo: {
     apiKey: string;
-    baseUrl: string;                  // 默认 https://api.xiaomimimo.com/v1
-    authHeader: 'bearer' | 'api-key'; // 兼容标准与 Token Plan
+    baseUrl: string;                  // 默认 https://api.xiaomimimo.com/v1（一键可切 token-plan-cn）
+    authHeader: 'api-key' | 'bearer'; // 默认 api-key（兼容标准与 Token Plan）
     cloneModel: string;               // 默认 mimo-v2.5-tts-voiceclone
+    designModel: string;              // 默认 mimo-v2.5-tts-voicedesign
     presetModel: string;              // 默认 mimo-v2.5-tts
     defaultPresetVoice: string;       // 默认 mimo_default
+    globalStyle: string;              // 默认 '自然、清晰地朗读'（保证 user 指令不为空）
     outputFormat: 'mp3' | 'wav';      // 默认 mp3
+    minIntervalMs: number;            // 默认 2000（约 30 RPM 防 429）
+    rateLimitCooldownSec: number;     // 默认 90（批量导出遇 429 冷却秒数）
   };
   customTts: {
     enabled: boolean;
@@ -344,18 +360,22 @@ export interface AppSettings {
 
 ## 5. 外部协议与 Android `.apk` 跨平台架构
 
-### 5.1 小米 MiMo TTS / 音色克隆请求规范
-- **接口地址**：`${mimo.baseUrl}/chat/completions`
+### 5.1 小米 MiMo TTS 三模型请求规范（已实测对齐）
+- **接口地址归一化**：拼接 `${normalizeBaseUrl(mimo.baseUrl)}/chat/completions`。归一化逻辑必须自动去除末尾 `/` 及用户可能误粘贴的 `/chat/completions`，防止双重拼接返回 `404`。设置页内置一键切换：`https://api.xiaomimimo.com/v1` 与 `https://token-plan-cn.xiaomimimo.com/v1`。
 - **认证头**：
-  - `authHeader === 'bearer'` → `Authorization: Bearer <apiKey>`
-  - `authHeader === 'api-key'` → `api-key: <apiKey>`
-- **克隆模式请求体（`mimo-v2.5-tts-voiceclone`）**：
+  - `authHeader === 'api-key'`（**默认**）→ `api-key: <apiKey>`（官方与 Token Plan 均稳定可用）
+  - `authHeader === 'bearer'`（备选）→ `Authorization: Bearer <apiKey>`
+- **`user` 风格指令拼装规则（所有模式通用，严禁为空）**：
+  - 依次拼接：`角色专属声音/风格设定` + `本句配音指导（directingHint）` + `全局风格（mimo.globalStyle）`；若全空则强制兜底 `"自然、清晰地朗读"`，避免克隆模式退化为平淡念稿。
+  - `assistant.content` 承载清洗后的待朗读文本，支持 `(情绪)正文[动作]` 内联标签。
+- **模式 1：音色克隆（`mimo-v2.5-tts-voiceclone`）**：
+  - 无持久化 `voice_id`，每次请求在 `audio.voice` 内嵌 Base64 Data URL（**仅支持 `audio/mpeg` 或 `audio/wav`，严禁传 `m4a`**）。
   ```json
   {
     "model": "mimo-v2.5-tts-voiceclone",
     "messages": [
       { "role": "user", "content": "青年男性，声音沉稳温和，自然讲故事语气" },
-      { "role": "assistant", "content": "[轻叹] 夜色渐深，远处的灯火忽明忽暗。" }
+      { "role": "assistant", "content": "(低沉)[轻叹] 夜色渐深，远处的灯火忽明忽暗。" }
     ],
     "audio": {
       "format": "mp3",
@@ -363,8 +383,23 @@ export interface AppSettings {
     }
   }
   ```
-- **预设模式请求体（`mimo-v2.5-tts`）**：同结构，仅将 `audio.voice` 设为预设名（`mimo_default`, `default_zh`, `default_en`, `冰糖`, `茉莉`, `苏打`, `白桦`, `Mia`, `Chloe`, `Milo`, `Dean`）。
-- **响应解码**：读取 `choices[0].message.audio.data`（Base64），按魔数（`RIFF` vs `ID3`/`0xFF 0xFB`）识别实际音频格式并转为 `Blob`。
+- **模式 2：文字捏声（`mimo-v2.5-tts-voicedesign`）**：
+  - **`audio` 中不传 `voice` 字段**；在 `messages[0].role = "user"` 传入 1–4 句白描声音描述（性别年龄 + 音色质感 + 语速节奏 + 情绪底色）及本句风格指导。
+  ```json
+  {
+    "model": "mimo-v2.5-tts-voicedesign",
+    "messages": [
+      { "role": "user", "content": "一位二十多岁的年轻女性，声音清冷略带慵懒，语速舒缓克制，情感内敛。" },
+      { "role": "assistant", "content": "因为写的人还活着。" }
+    ],
+    "audio": {
+      "format": "mp3"
+    }
+  }
+  ```
+- **模式 3：预置音色（`mimo-v2.5-tts`）**：
+  - `audio.voice` 传预置名：中文内置 4 音色（`冰糖` 少女女、`茉莉` 成熟女、`苏打` 青年男、`白桦` 老年男）+ `mimo_default`；英文内置 `Mia`、`Chloe`、`Milo`、`Dean`（合成耗时仅 ~1s/句，适合龙套与快速试听）。
+- **响应解码与播放**：读取 `choices[0].message.audio.data`（Base64），按魔数（`RIFF` vs `ID3`/`0xFF 0xFB`）识别实际音频格式并转为 `Blob`，**一律经 `URL.createObjectURL(blob)` 播放**（严禁直接塞给 `new Audio("data:...")`）。
 
 ### 5.2 跨端网络与 Android `.apk` 方案（Decision A）
 - **请求适配层（`src/core/httpClient.ts`）**：
@@ -405,10 +440,10 @@ e:\AI_Pro\one\tts\
 │   │   └── settings.ts         # LocalStorage 设置持久化与迁移
 │   ├── core/
 │   │   ├── txtParser.ts        # UTF-8/GBK 解码、分章、旁白对白拆分、示例书
-│   │   ├── voiceRecorder.ts    # 本地音频解码 / 麦克风录音 / 16kHz 单声道 WAV 压缩
-│   │   ├── httpClient.ts       # CapacitorHttp / Fetch / Vite Proxy 统一适配
-│   │   ├── mimoTts.ts          # MiMo 克隆与预设 TTS 协议 + Base64 解码
-│   │   ├── ttsManager.ts       # 多引擎路由、缓存键、串行队列、429 退避、系统离线兜底
+│   │   ├── voiceRecorder.ts    # 本地音频解码 / 麦克风录音 / 24kHz 单声道 WAV 标准化
+│   │   ├── httpClient.ts       # CapacitorHttp / Fetch / Vite Proxy 统一适配 + BaseURL 归一化
+│   │   ├── mimoTts.ts          # MiMo 三模型（clone/design/preset）协议 + Base64→Blob 解码 + 文本清洗
+│   │   ├── ttsManager.ts       # 多引擎路由、缓存键、30 RPM 串行队列、429 冷却、系统离线兜底
 │   │   ├── playerEngine.ts     # 播放控制状态机（0.5-3.0x 变速、跨句自定义快进/快退、定时关闭、WakeLock）
 │   │   ├── mp3Exporter.ts      # 章节逐句合成 + ID3剥离 MP3 帧拼接 + Android/Web 导出
 │   │   ├── aiService.ts        # 分批角色提取、语气补全、全书 RAG 问答、模糊人物消歧
@@ -443,7 +478,7 @@ e:\AI_Pro\one\tts\
 
 ## 7. 关键边界条件与错误处理
 
-1. **参考音频超限或格式不兼容**：上传音频若非 MP3/WAV 或大于 10MB，自动走 Web Audio API 重采样压缩为 16kHz 单声道 WAV（≤ 30s）；若浏览器解码失败，明确提示用户提供标准 WAV/MP3。
+1. **参考音频超限或格式不兼容**：上传音频若非 MP3/WAV（如 `.m4a`）或大于 10MB，自动走 Web Audio API 重采样压缩为 24kHz 单声道 WAV（≤ 30s）；若浏览器解码失败，明确提示用户提供标准 WAV/MP3。
 2. **未配置 MiMo Key 时的开箱体验**：默认自动使用「系统离线 TTS」可立即朗读小说，并在播放器顶部与克隆试听处温和引导前往「设置」填入免费小米 MiMo API Key 以启用克隆音色。
 3. **克隆音色被删除后的引用安全**：若某角色或书籍绑定的克隆音色被用户删除，播放时自动平滑回退到「全书默认克隆音色 → MiMo 预设音色 → 系统离线 TTS」，不崩溃不卡死。
 4. **快进 / 快退边界处理**：
@@ -458,7 +493,7 @@ e:\AI_Pro\one\tts\
 ### 8.1 自动化测试（Vitest + TypeScript）
 - `tests/txtParser.test.ts`：UTF-8 / GBK 解码、中英文章节识别、无章节兜底、旁白/对白切句、超长句拆分。
 - `tests/voiceRecorder.test.ts`：16-bit PCM WAV 编码器头部合法性、静音裁剪与 30s 截断、Base64 转换。
-- `tests/mimoTts.test.ts`：`mimo-v2.5-tts-voiceclone` 与 `mimo-v2.5-tts` 请求体与认证头校验、Base64 魔数解码、429 指数退避重试。
+- `tests/mimoTts.test.ts`：Base URL 归一化防 404、`api-key`/`Bearer` 认证头、`voiceclone`/`voicedesign`/`preset` 三模型请求体（含 `voicedesign` 无 `audio.voice`、非空 `user` 指令兜底）、Base64 魔数→Blob 解码、TTS 前符号清洗、30 RPM 节流与 429 冷却重试。
 - `tests/playerEngine.test.ts`：`0.5x–3.0x` 倍速区间夹紧与实时生效、自定义快进/快退秒数（默认 5s / 自定义 12s / 30s）句内与跨句无缝跳转状态机校验、定时关闭倒计时。
 - `tests/mp3Exporter.test.ts`：ID3v2/ID3v1 标签剥离、多段 MP3 帧拼接正确性、WAV 回退拼接。
 - `tests/aiService.test.ts`：脏 JSON 容错提取、批量角色合并、章节语气补全、全书检索相关性排序。
@@ -470,3 +505,22 @@ e:\AI_Pro\one\tts\
 - `npm run build`：验证轻量产物体积与资源路径。
 - `npx cap sync android`：验证 Android 工程与插件同步无误。
 - 浏览器端视觉与交互回归检查：深/浅两套 Claude Desktop 主题对比、移动端 390px 视口布局、示例小说导入、克隆音色创建、倍速滑块、自定义秒数快进/快退、MP3 导出与 AI 阅读弹窗。
+
+---
+
+## 9. 分阶段交付路线与当前基线
+
+为遵守「先最小闭环，再叠加复杂度」原则并尽早消除外部协议风险，项目按以下阶段推进：
+
+1. **阶段 1（已完成 · `a9f00e9`）**：脚手架、Claude Desktop 双主题、本地 TXT 解码/分章/拆句、IndexedDB 存储与书架页。
+2. **阶段 2A（已完成 · `793d5c9` / `99a2f12`）**：选书与章节页、纯状态机 `playerEngine`（0.5–3.0x 倍速、1–60s 跨句快进计算、定时关闭、章末自动连播）、系统离线 TTS 零 Key 听书闭环、悬浮播放球与句级进度持久化。
+3. **阶段 2B-1（下一阶段 · 真实克隆发声垂直闭环）**：
+   - 修复 2A 残留的两处细节（后台播放时点「继续朗读」不重置当前句、切章进度写入串行防竞态、`SpeedSeekSheet` 遮罩关闭同步提交草稿）；
+   - 实现 `voiceRecorder.ts`（上传/麦克风录音 + 24kHz WAV 标准化 / ≤2MB 原 MP3 直传）、`clonedVoices` 持久化、`httpClient.ts`（Vite 开发代理过 CORS + Base URL 归一化 + CapacitorHttp 适配）、`mimoTts.ts`（`voiceclone` / `voicedesign` / `preset` 三模型 + `api-key` 默认鉴权 + Blob URL 播放 + 文本清洗 + 30 RPM 节流与 429 冷却）；
+   - 开放「设置页」的 MiMo 配置与「我的克隆音色库」，支持填真 Key 后直接录/传音频并**实测克隆试听确认音质**。
+4. **阶段 2B-2（多人配音全面接管与 MP3 导出）**：
+   - 接入 `HTMLAudioElement`（Blob URL + `preservesPitch`）音频播放后端，点亮 `supportsPreciseSeek = true` 实现真·秒级跨句快进/快退与 `audioCache` 串行预取；
+   - 开放「本书 → 角色与音色」（多人/单音色切换、克隆/`voicedesign`/预置三层配音绑定与试听）及书架默认克隆音色条联动；
+   - 实现 `mp3Exporter.ts` 整章 ID3 剥离帧拼接导出。
+5. **阶段 3（AI 角色解析与「AI 阅读」）**：`aiService.ts` 分批角色提取、别名合并、一键智能匹配音色、当章语气补全、全书 RAG 问答与模糊人物消歧。
+6. **阶段 4（Android `.apk` 工程与交付收口）**：初始化 Capacitor `android/`（`https` scheme、`INTERNET`/`RECORD_AUDIO` 最小权限、`CapacitorHttp`、`Filesystem + Share`）、配置 `.github/workflows/build-android-apk.yml`、补齐设置页存储统计清理与脱敏运行日志。
