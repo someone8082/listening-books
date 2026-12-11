@@ -1,0 +1,240 @@
+/**
+ * IndexedDB 封装（纯 TypeScript，无第三方依赖）
+ * 数据库：qinggu_tts_db v1 —— 对齐设计规格书 §4.2
+ */
+
+import type { Book, Chapter, ClonedVoice, CharacterProfile } from '../types/models';
+
+export const DB_NAME = 'qinggu_tts_db';
+export const DB_VERSION = 1;
+
+export type StoreName =
+  | 'books'
+  | 'chapters'
+  | 'characters'
+  | 'clonedVoices'
+  | 'audioCache'
+  | 'aiHistory';
+
+export interface StoreStat {
+  name: StoreName;
+  count: number;
+}
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function wrapRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('IndexedDB 请求失败'));
+  });
+}
+
+function wrapTransaction(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB 事务失败'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB 事务被中止'));
+  });
+}
+
+function upgrade(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains('books')) {
+    db.createObjectStore('books', { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains('chapters')) {
+    const store = db.createObjectStore('chapters', { keyPath: 'id' });
+    store.createIndex('by_bookId', 'bookId', { unique: false });
+  }
+  if (!db.objectStoreNames.contains('characters')) {
+    const store = db.createObjectStore('characters', { keyPath: 'id' });
+    store.createIndex('by_bookId', 'bookId', { unique: false });
+  }
+  if (!db.objectStoreNames.contains('clonedVoices')) {
+    db.createObjectStore('clonedVoices', { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains('audioCache')) {
+    const store = db.createObjectStore('audioCache', { keyPath: 'key' });
+    store.createIndex('by_bookId', 'bookId', { unique: false });
+  }
+  if (!db.objectStoreNames.contains('aiHistory')) {
+    db.createObjectStore('aiHistory', { keyPath: 'bookId' });
+  }
+}
+
+export function openDb(factory: IDBFactory = globalThis.indexedDB): Promise<IDBDatabase> {
+  if (!dbPromise) {
+    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+      const request = factory.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => upgrade(request.result);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error('无法打开本地数据库'));
+      request.onblocked = () => reject(new Error('数据库升级被其他页面阻塞，请关闭其他标签页'));
+    });
+  }
+  return dbPromise;
+}
+
+/** 仅用于测试：丢弃缓存的连接 */
+export function resetDbCacheForTest(): void {
+  dbPromise = null;
+}
+
+// ---------------------------------------------------------------------------
+// 书架
+// ---------------------------------------------------------------------------
+
+export async function listBooks(): Promise<Book[]> {
+  const db = await openDb();
+  const books = await wrapRequest(db.transaction('books').objectStore('books').getAll() as IDBRequest<Book[]>);
+  return books.sort((a, b) => b.importedAt - a.importedAt);
+}
+
+export async function getBook(id: string): Promise<Book | undefined> {
+  const db = await openDb();
+  return wrapRequest<Book | undefined>(
+    db.transaction('books').objectStore('books').get(id) as IDBRequest<Book | undefined>,
+  );
+}
+
+export async function putBook(book: Book): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('books', 'readwrite');
+  tx.objectStore('books').put(book);
+  await wrapTransaction(tx);
+}
+
+/** 单事务写入书籍与全部章节，保证不会出现「有书无章」的半成品 */
+export async function saveBookWithChapters(book: Book, chapters: Chapter[]): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(['books', 'chapters'], 'readwrite');
+  tx.objectStore('books').put(book);
+  const chapterStore = tx.objectStore('chapters');
+  for (const chapter of chapters) chapterStore.put(chapter);
+  await wrapTransaction(tx);
+}
+
+export async function listChapters(bookId: string): Promise<Chapter[]> {
+  const db = await openDb();
+  const index = db.transaction('chapters').objectStore('chapters').index('by_bookId');
+  const chapters = await wrapRequest(index.getAll(bookId) as IDBRequest<Chapter[]>);
+  return chapters.sort((a, b) => a.index - b.index);
+}
+
+export async function getChapter(id: string): Promise<Chapter | undefined> {
+  const db = await openDb();
+  return wrapRequest<Chapter | undefined>(
+    db.transaction('chapters').objectStore('chapters').get(id) as IDBRequest<Chapter | undefined>,
+  );
+}
+
+export async function updateReadingProgress(
+  bookId: string,
+  chapterIndex: number,
+  lineIndex: number,
+): Promise<void> {
+  const book = await getBook(bookId);
+  if (!book) return;
+  book.lastChapterIndex = chapterIndex;
+  book.lastLineIndex = lineIndex;
+  await putBook(book);
+}
+
+/** 级联删除：书籍、章节、角色、音频缓存、AI 历史 */
+export async function deleteBook(bookId: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(['books', 'chapters', 'characters', 'audioCache', 'aiHistory'], 'readwrite');
+
+  tx.objectStore('books').delete(bookId);
+  tx.objectStore('aiHistory').delete(bookId);
+
+  const chapterIndex = tx.objectStore('chapters').index('by_bookId');
+  await deleteByIndex(chapterIndex, bookId);
+
+  const characterIndex = tx.objectStore('characters').index('by_bookId');
+  await deleteByIndex(characterIndex, bookId);
+
+  const cacheIndex = tx.objectStore('audioCache').index('by_bookId');
+  await deleteByIndex(cacheIndex, bookId);
+
+  await wrapTransaction(tx);
+}
+
+function deleteByIndex(index: IDBIndex, key: IDBValidKey): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const request = index.openKeyCursor(key);
+    request.onerror = () => reject(request.error ?? new Error('索引游标失败'));
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      index.objectStore.delete(cursor.primaryKey);
+      cursor.continue();
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 角色 / 克隆音色
+// ---------------------------------------------------------------------------
+
+export async function listCharacters(bookId: string): Promise<CharacterProfile[]> {
+  const db = await openDb();
+  const index = db.transaction('characters').objectStore('characters').index('by_bookId');
+  const rows = await wrapRequest(index.getAll(bookId) as IDBRequest<CharacterProfile[]>);
+  return rows.sort((a, b) => a.colorIndex - b.colorIndex);
+}
+
+export async function putCharacter(character: CharacterProfile): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('characters', 'readwrite');
+  tx.objectStore('characters').put(character);
+  await wrapTransaction(tx);
+}
+
+export async function listClonedVoices(): Promise<ClonedVoice[]> {
+  const db = await openDb();
+  const rows = await wrapRequest(
+    db.transaction('clonedVoices').objectStore('clonedVoices').getAll() as IDBRequest<ClonedVoice[]>,
+  );
+  return rows.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+// ---------------------------------------------------------------------------
+// 存储统计与清理
+// ---------------------------------------------------------------------------
+
+const STORE_NAMES: readonly StoreName[] = [
+  'books',
+  'chapters',
+  'characters',
+  'clonedVoices',
+  'audioCache',
+  'aiHistory',
+];
+
+export async function getStoreStats(): Promise<StoreStat[]> {
+  const db = await openDb();
+  return Promise.all(
+    STORE_NAMES.map(async (name) => ({
+      name,
+      count: await wrapRequest(db.transaction(name).objectStore(name).count()),
+    })),
+  );
+}
+
+export async function clearAudioCache(): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('audioCache', 'readwrite');
+  tx.objectStore('audioCache').clear();
+  await wrapTransaction(tx);
+}
+
+export async function clearAudioCacheByBook(bookId: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('audioCache', 'readwrite');
+  await deleteByIndex(tx.objectStore('audioCache').index('by_bookId'), bookId);
+  await wrapTransaction(tx);
+}

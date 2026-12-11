@@ -1,0 +1,106 @@
+/**
+ * 设计 Token —— Claude Desktop 温润编辑风
+ * 严格对齐设计规格书 §2.1 / §2.2
+ */
+
+:root {
+  /* 排版 */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
+    'Noto Sans SC', 'Inter', sans-serif;
+  --font-serif: 'Noto Serif SC', 'Songti SC', 'Source Han Serif SC', Georgia, serif;
+  --fs-body: 15.5px;
+  --lh-body: 1.75;
+  --fs-title: 15px;
+  --fs-meta: 12px;
+
+  /* 圆角 */
+  --radius-card: 14px;
+  --radius-control: 10px;
+  --radius-pill: 999px;
+  --radius-sheet: 20px;
+
+  /* 动效 */
+  --ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+
+  /* 安全区 */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+
+  /* TopBar / TabBar */
+  --topbar-h: 52px;
+  --tabbar-h: 56px;
+
+  /* 内容宽度 */
+  --app-max-width: 480px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-canvas: #1c1b19;
+  --bg-surface: #262522;
+  --bg-subtle: #2f2e2a;
+  --bg-elevated: #36342f;
+  --border-hairline: #3a3832;
+  --text-primary: #f4f1ea;
+  --text-secondary: #b5afa4;
+  --text-muted: #7d786e;
+
+  --accent: #d97757;
+  --accent-hover: #e38869;
+  --accent-soft: rgba(217, 119, 87, 0.14);
+  --accent-ink: #1c1b19;
+
+  --success: #7fa68a;
+  --warning: #d4a359;
+  --danger: #d46a6a;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-float: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --glass-bg: rgba(28, 27, 25, 0.82);
+
+  /* 多角色莫兰迪色板 */
+  --speaker-0: #7fa68a;
+  --speaker-1: #d97757;
+  --speaker-2: #d4a359;
+  --speaker-3: #7b9bb8;
+  --speaker-4: #a882a4;
+  --speaker-5: #c68566;
+  --speaker-6: #6ea39e;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-canvas: #faf9f5;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f1ea;
+  --bg-elevated: #edeae0;
+  --border-hairline: #e5e2d8;
+  --text-primary: #1f1e1c;
+  --text-secondary: #5f5b53;
+  --text-muted: #8f8a80;
+
+  --accent: #c15f3c;
+  --accent-hover: #a94e2f;
+  --accent-soft: rgba(193, 95, 60, 0.11);
+  --accent-ink: #fffaf7;
+
+  --success: #4e7a5b;
+  --warning: #b37d2a;
+  --danger: #c04a4a;
+
+  --shadow-card: 0 1px 2px rgba(31, 30, 28, 0.05);
+  --shadow-float: 0 8px 24px rgba(31, 30, 28, 0.12);
+  --glass-bg: rgba(250, 249, 245, 0.84);
+
+  --speaker-0: #5f8a70;
+  --speaker-1: #c15f3c;
+  --speaker-2: #b37d2a;
+  --speaker-3: #5c7d9a;
+  --speaker-4: #8b6a87;
+  --speaker-5: #a56c4d;
+  --speaker-6: #4f8b86;
+}

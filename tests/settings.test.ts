@@ -1,0 +1,139 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  DEFAULT_SETTINGS,
+  loadSettings,
+  patchSettings,
+  saveSettings,
+} from '../src/storage/settings';
+
+const STORAGE_KEY = 'qinggu_tts_settings_v1';
+
+let store = new Map<string, string>();
+
+function installLocalStorageMock(): void {
+  store = new Map<string, string>();
+  const mock: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mock,
+    configurable: true,
+    writable: true,
+  });
+}
+
+beforeEach(() => {
+  installLocalStorageMock();
+});
+
+afterEach(() => {
+  Reflect.deleteProperty(globalThis, 'localStorage');
+});
+
+describe('DEFAULT_SETTINGS', () => {
+  it('显式声明可选的 globalDefaultClonedVoiceId，避免被合并规则丢弃', () => {
+    expect(Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, 'globalDefaultClonedVoiceId')).toBe(
+      true,
+    );
+  });
+
+  it('默认值符合规格（倍速 1.0 / 快进步长 5s / 预取 2 句）', () => {
+    expect(DEFAULT_SETTINGS.theme).toBe('dark');
+    expect(DEFAULT_SETTINGS.playback.rate).toBe(1);
+    expect(DEFAULT_SETTINGS.playback.seekStepSec).toBe(5);
+    expect(DEFAULT_SETTINGS.playback.prefetchCount).toBe(2);
+    expect(DEFAULT_SETTINGS.mimo.cloneModel).toBe('mimo-v2.5-tts-voiceclone');
+  });
+});
+
+describe('globalDefaultClonedVoiceId 持久化', () => {
+  it('patch 后可读回，并真正写入 localStorage', () => {
+    patchSettings({ globalDefaultClonedVoiceId: 'voice-1' });
+
+    expect(loadSettings().globalDefaultClonedVoiceId).toBe('voice-1');
+    const raw = store.get(STORAGE_KEY);
+    expect(raw).toBeTruthy();
+    expect(JSON.parse(raw ?? '{}').globalDefaultClonedVoiceId).toBe('voice-1');
+  });
+
+  it('显式传 undefined 可清除该设置', () => {
+    patchSettings({ globalDefaultClonedVoiceId: 'voice-1' });
+    patchSettings({ globalDefaultClonedVoiceId: undefined });
+
+    expect(loadSettings().globalDefaultClonedVoiceId).toBeUndefined();
+  });
+
+  it('存储中写入该字段时能被 loadSettings 读回', () => {
+    store.set(STORAGE_KEY, JSON.stringify({ globalDefaultClonedVoiceId: 'voice-9' }));
+    expect(loadSettings().globalDefaultClonedVoiceId).toBe('voice-9');
+  });
+});
+
+describe('mergeDeep 行为', () => {
+  it('局部 patch 不影响其它嵌套默认值', () => {
+    patchSettings({ playback: { rate: 1.5 } });
+    const settings = loadSettings();
+
+    expect(settings.playback.rate).toBe(1.5);
+    expect(settings.playback.seekStepSec).toBe(5);
+    expect(settings.playback.prefetchCount).toBe(2);
+    expect(settings.mimo.cloneModel).toBe('mimo-v2.5-tts-voiceclone');
+  });
+
+  it('未知键被丢弃，不会污染设置对象', () => {
+    store.set(
+      STORAGE_KEY,
+      JSON.stringify({ theme: 'light', evil: true, playback: { rate: 2, hack: 1 } }),
+    );
+    const settings = loadSettings();
+
+    expect(settings.theme).toBe('light');
+    expect(settings.playback.rate).toBe(2);
+    expect((settings as unknown as Record<string, unknown>).evil).toBeUndefined();
+    expect((settings.playback as unknown as Record<string, unknown>).hack).toBeUndefined();
+  });
+
+  it('损坏的 JSON 回退默认值而不抛错', () => {
+    store.set(STORAGE_KEY, '{ this is not json');
+    expect(loadSettings().theme).toBe('dark');
+  });
+
+  it('修改设置不会污染 DEFAULT_SETTINGS', () => {
+    patchSettings({ playback: { rate: 3 } });
+
+    expect(DEFAULT_SETTINGS.playback.rate).toBe(1);
+    expect(loadSettings().playback).not.toBe(DEFAULT_SETTINGS.playback);
+  });
+
+  it('没有 localStorage 时返回默认值的副本', () => {
+    Reflect.deleteProperty(globalThis, 'localStorage');
+    const settings = loadSettings();
+    expect(settings.theme).toBe('dark');
+    expect(settings).not.toBe(DEFAULT_SETTINGS);
+  });
+});
+
+describe('saveSettings', () => {
+  it('可完整往返', () => {
+    const custom = { ...loadSettings(), theme: 'light' as const };
+    saveSettings(custom);
+    expect(loadSettings().theme).toBe('light');
+  });
+});

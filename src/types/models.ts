@@ -1,0 +1,144 @@
+/**
+ * 领域模型定义 —— 严格对齐设计规格书 §4.1
+ */
+
+export type GenderTag = 'male' | 'female' | 'child' | 'neutral';
+export type AgeTag = 'child' | 'teen' | 'youth' | 'middle' | 'elder';
+export type TtsEngine = 'mimo_clone' | 'mimo_preset' | 'custom_tts' | 'system_tts';
+export type AudioMimeType = 'audio/wav' | 'audio/mpeg';
+
+/** 固定内置说话人 ID */
+export const NARRATOR_ID = 'narrator';
+export const UNKNOWN_SPEAKER_ID = 'unknown';
+
+export interface ClonedVoice {
+  id: string;
+  name: string;
+  gender: GenderTag;
+  ageGroup: AgeTag;
+  /** 如 ['温柔', '旁白', '磁性'] */
+  tags: string[];
+  /** 透传给 MiMo user role 的默认风格提示 */
+  defaultStyle: string;
+  mimeType: AudioMimeType;
+  /** 不含 `data:...` 前缀的纯 Base64 */
+  base64Data: string;
+  durationSec: number;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface Book {
+  id: string;
+  title: string;
+  importedAt: number;
+  chapterCount: number;
+  totalChars: number;
+  lastChapterIndex: number;
+  lastLineIndex: number;
+  /** 多人配音 / 单音色通读 */
+  castMode: 'multi' | 'single';
+  /** 书籍级默认克隆音色（覆盖全局默认） */
+  defaultClonedVoiceId?: string;
+  /** 已完成 AI 解析的章节数 */
+  aiParsedChapters: number;
+}
+
+export interface ScriptLine {
+  id: string;
+  index: number;
+  text: string;
+  isDialogue: boolean;
+  /** 'narrator' | 'unknown' | character.id */
+  speakerId: string;
+  /** 如 '(低沉)' 或 '[轻笑]' */
+  styleTag?: string;
+}
+
+export interface Chapter {
+  /** `${bookId}:${index}` */
+  id: string;
+  bookId: string;
+  index: number;
+  title: string;
+  charCount: number;
+  lines: ScriptLine[];
+  aiAnnotated?: boolean;
+}
+
+export interface CharacterProfile {
+  id: string;
+  bookId: string;
+  name: string;
+  aliases: string[];
+  isNarrator: boolean;
+  /** 映射多角色莫兰迪色板 0..5 */
+  colorIndex: number;
+  gender?: GenderTag;
+  ageGroup?: AgeTag;
+  engine: TtsEngine;
+  clonedVoiceId?: string;
+  presetVoice?: string;
+  /** 声音设定（年龄/音色/语气/方言） */
+  voiceDescription: string;
+  sentenceCount: number;
+  isAmbiguous?: boolean;
+}
+
+export interface AudioCacheEntry {
+  /** hash(engine|voice|style|text) */
+  key: string;
+  bookId: string;
+  mimeType: string;
+  blob: Blob;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface PlaybackSettings {
+  /** 0.50 - 3.00, 默认 1.0 */
+  rate: number;
+  /** 1 - 60, 默认 5 */
+  seekStepSec: number;
+  /** 0 - 3, 默认 2 */
+  prefetchCount: number;
+  keepAwake: boolean;
+  floatingPill: boolean;
+  /** 默认 false（优先多人有声书） */
+  forceSingleVoice: boolean;
+}
+
+export interface MimoSettings {
+  apiKey: string;
+  baseUrl: string;
+  authHeader: 'bearer' | 'api-key';
+  cloneModel: string;
+  presetModel: string;
+  defaultPresetVoice: string;
+  outputFormat: 'mp3' | 'wav';
+}
+
+export interface CustomTtsSettings {
+  enabled: boolean;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  voice: string;
+}
+
+export interface LlmSettings {
+  provider: 'deepseek' | 'gemini' | 'mimo' | 'custom';
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+export interface AppSettings {
+  theme: 'dark' | 'light';
+  readingFont: 'sans' | 'serif';
+  globalDefaultClonedVoiceId?: string;
+  playback: PlaybackSettings;
+  mimo: MimoSettings;
+  customTts: CustomTtsSettings;
+  llm: LlmSettings;
+}

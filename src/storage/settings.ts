@@ -1,0 +1,129 @@
+/**
+ * 设置持久化（LocalStorage）+ 主题应用
+ * 对齐设计规格书 §4.1 AppSettings
+ */
+
+import type { AppSettings } from '../types/models';
+
+const STORAGE_KEY = 'qinggu_tts_settings_v1';
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'dark',
+  readingFont: 'serif',
+  // 显式声明可选键，否则 mergeDeep 的「只合并已知键」规则会把该设置静默丢弃
+  globalDefaultClonedVoiceId: undefined,
+  playback: {
+    rate: 1,
+    seekStepSec: 5,
+    prefetchCount: 2,
+    keepAwake: true,
+    floatingPill: true,
+    forceSingleVoice: false,
+  },
+  mimo: {
+    apiKey: '',
+    baseUrl: 'https://api.xiaomimimo.com/v1',
+    authHeader: 'bearer',
+    cloneModel: 'mimo-v2.5-tts-voiceclone',
+    presetModel: 'mimo-v2.5-tts',
+    defaultPresetVoice: 'mimo_default',
+    outputFormat: 'mp3',
+  },
+  customTts: {
+    enabled: false,
+    apiKey: '',
+    baseUrl: '',
+    model: '',
+    voice: '',
+  },
+  llm: {
+    provider: 'deepseek',
+    apiKey: '',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+  },
+};
+
+type DeepPartial<T> = {
+  [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 以 DEFAULT_SETTINGS 为白名单做深合并：
+ * - 未知键一律丢弃，避免脏数据污染设置对象
+ * - 显式传入 undefined 视为「清除该键」（如取消全局默认克隆音色）
+ * - 缺失的嵌套键始终生成新对象，避免调用方改设置时污染 DEFAULT_SETTINGS
+ */
+function mergeDeep<T extends Record<string, unknown>>(base: T, patch: unknown): T {
+  const patchRecord = isRecord(patch) ? patch : {};
+  const result: Record<string, unknown> = {};
+
+  for (const [key, baseValue] of Object.entries(base)) {
+    if (!Object.prototype.hasOwnProperty.call(patchRecord, key)) {
+      result[key] = isRecord(baseValue) ? mergeDeep(baseValue, {}) : baseValue;
+      continue;
+    }
+    const patchValue = patchRecord[key];
+    result[key] =
+      isRecord(baseValue) && isRecord(patchValue) ? mergeDeep(baseValue, patchValue) : patchValue;
+  }
+
+  return result as T;
+}
+
+function cloneDefaults(): AppSettings {
+  return mergeDeep(
+    DEFAULT_SETTINGS as unknown as Record<string, unknown>,
+    {},
+  ) as unknown as AppSettings;
+}
+
+function hasStorage(): boolean {
+  try {
+    return typeof localStorage !== 'undefined';
+  } catch {
+    return false;
+  }
+}
+
+export function loadSettings(): AppSettings {
+  if (!hasStorage()) return cloneDefaults();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return cloneDefaults();
+    const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, JSON.parse(raw));
+    return merged as unknown as AppSettings;
+  } catch {
+    return cloneDefaults();
+  }
+}
+
+export function saveSettings(settings: AppSettings): void {
+  if (!hasStorage()) return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // 存储配额已满：静默失败，不影响主流程
+  }
+}
+
+export function patchSettings(patch: DeepPartial<AppSettings>): AppSettings {
+  const next = mergeDeep(
+    loadSettings() as unknown as Record<string, unknown>,
+    patch,
+  ) as unknown as AppSettings;
+  saveSettings(next);
+  return next;
+}
+
+/** 把主题写入 <html data-theme="...">，同时同步 address bar 主题色 */
+export function applyTheme(theme: 'dark' | 'light'): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#1C1B19' : '#FAF9F5');
+}

@@ -1,0 +1,26 @@
+{
+  "name": "qinggu-tts",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "轻咕听书 —— 本地优先的多人有声书制作与播放工具",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "preact": "^10.24.3"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.1",
+    "fake-indexeddb": "^6.0.0",
+    "playwright-core": "^1.66.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10",
+    "vitest": "^2.1.4"
+  }
+}
