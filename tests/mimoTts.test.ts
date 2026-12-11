@@ -67,8 +67,10 @@ describe('httpClient URL 归一化与工具', () => {
 });
 
 describe('TTS 朗读前清洗与指令拼装', () => {
-  it('清洗颜文字、伪图片后缀、歌词方括号与残尾破折号，保留情绪标点', () => {
-    expect(cleanTextForTts('【背景歌词】救命啊 T^T 笑死.jpg——')).toBe('救命啊 笑死');
+  it('清洗颜文字、伪图片后缀与残尾破折号，【】仅去括号保留正文（防吞系统流正文）', () => {
+    expect(cleanTextForTts('【系统提示：任务完成】救命啊 T^T 笑死.jpg——')).toBe(
+      '系统提示：任务完成救命啊 笑死',
+    );
     expect(cleanTextForTts('“你怎么还没到？”她问！……')).toBe('“你怎么还没到？”她问！……');
     expect(cleanTextForTts('阿·棠说 QAQ')).toBe('阿棠说');
   });
@@ -217,13 +219,29 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     expect(sleeps).toEqual([2000]);
   });
 
-  it('realtime 模式遇 429 立即抛出 MimoRateLimitError 并附带建议冷却秒数', async () => {
+  it('realtime 模式遇 429 记录冷却截止时间，冷却期内二次请求直接拦截不重复撞上游', async () => {
+    let clock = 100_000;
+    let transportCalls = 0;
+
     const client = new MimoTtsClient({
-      transport: async () => ({
-        status: 429,
-        headers: { 'retry-after': '65' },
-        text: JSON.stringify({ error: { message: 'rate limit' } }),
-      }),
+      transport: async (): Promise<HttpResponse> => {
+        transportCalls += 1;
+        if (transportCalls === 1) {
+          return {
+            status: 429,
+            headers: { 'retry-after': '65' },
+            text: JSON.stringify({ error: { message: 'rate limit' } }),
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{ message: { audio: { data: makeFakeMp3Base64() } } }],
+          }),
+        };
+      },
+      now: () => clock,
       sleep: async () => {},
     });
 
@@ -237,6 +255,31 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
       status: 429,
       retryAfterSec: 65,
     } satisfies Partial<MimoRateLimitError>);
+
+    // 3 秒后再次请求：应直接拦截，不再请求上游
+    clock += 3_000;
+    expect(client.getCooldownRemainingSec()).toBe(62);
+    await expect(
+      client.synthesize(
+        { mode: 'mimo_preset', text: '冷却期内请求', priority: 'realtime' },
+        makeSettings({ minIntervalMs: 0 }),
+      ),
+    ).rejects.toMatchObject({
+      name: 'MimoRateLimitError',
+      status: 429,
+      retryAfterSec: 62,
+    } satisfies Partial<MimoRateLimitError>);
+    expect(transportCalls).toBe(1);
+
+    // 冷却期结束后恢复正常请求
+    clock += 63_000;
+    expect(client.getCooldownRemainingSec()).toBe(0);
+    const ok = await client.synthesize(
+      { mode: 'mimo_preset', text: '冷却后恢复', priority: 'realtime' },
+      makeSettings({ minIntervalMs: 0 }),
+    );
+    expect(transportCalls).toBe(2);
+    expect(ok.mimeType).toBe('audio/mpeg');
   });
 
   it('batch 模式遇 429 按配置长冷却重试并在恢复后成功', async () => {
@@ -245,7 +288,7 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     const sleeps: number[] = [];
 
     const client = new MimoTtsClient({
-      transport: async () => {
+      transport: async (): Promise<HttpResponse> => {
         calls += 1;
         if (calls === 1) {
           return { status: 429, headers: {}, text: 'too many requests' };

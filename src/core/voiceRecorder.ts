@@ -10,6 +10,8 @@
 import type { AudioMimeType } from '../types/models';
 
 export const TARGET_SAMPLE_RATE = 24_000;
+export const MIN_CLONE_DURATION_SEC = 1;
+export const RECOMMENDED_MIN_DURATION_SEC = 10;
 export const MAX_CLONE_DURATION_SEC = 30;
 export const MAX_RAW_PASSTHROUGH_BYTES = 2 * 1024 * 1024;
 export const MAX_MIMO_AUDIO_BYTES = 10 * 1024 * 1024;
@@ -83,15 +85,24 @@ export function detectSupportedAudioMime(
     return null;
   }
 
-  // MP3: ID3 tag 或 MPEG sync word (0xFF 0xE0..0xFF)
+  // MP3: ID3 tag 或合法 MPEG 音频帧同步字（0xFF + sync 11bit + layer bits != 00，排除 ADTS AAC 0xFFF1/0xFFF9）
   if (bytes.length >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
     return 'audio/mpeg';
   }
-  if (bytes.length >= 2 && bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0) {
+  if (
+    bytes.length >= 2 &&
+    bytes[0] === 0xff &&
+    ((bytes[1] ?? 0) & 0xe0) === 0xe0 &&
+    ((bytes[1] ?? 0) & 0x06) !== 0
+  ) {
     return 'audio/mpeg';
   }
 
-  // 兜底：当字节很短（例如测试 stub）时再看扩展名/MIME，仍严格拒绝 m4a
+  // 仅当样本极短（<12B，如单测 stub）时才按扩展名/MIME 兜底；正常文件魔数不匹配一律返回 null 触发转码，防止改名 OGG/AAC 绕过
+  if (bytes.length >= 12) {
+    return null;
+  }
+
   const lowerName = (fileName ?? '').toLowerCase();
   const lowerType = (declaredType ?? '').toLowerCase();
   if (lowerName.endsWith('.m4a') || lowerType.includes('mp4') || lowerType.includes('m4a')) {
@@ -286,22 +297,29 @@ export async function prepareClonedVoiceAudio(
   const targetSampleRate = options.targetSampleRate ?? TARGET_SAMPLE_RATE;
   const maxDurationSec = options.maxDurationSec ?? MAX_CLONE_DURATION_SEC;
 
-  // 选项：对 ≤2MB 的标准 MP3/WAV 直接保留原音（跳过二次压缩）
+  // 选项：对 ≤2MB 且时长 ≤30s 的标准 MP3/WAV 直接保留原音（超长则继续走裁剪转码链路）
   if (options.preserveOriginal && detectedMime && rawBytes.byteLength <= MAX_RAW_PASSTHROUGH_BYTES) {
     let durationSec = 0;
+    let decodedOk = false;
     try {
       const decoded = await decodeAudioBytes(arrayBuffer);
       durationSec = Number(decoded.duration.toFixed(2));
+      decodedOk = true;
     } catch {
-      durationSec = 0;
+      decodedOk = false;
     }
-    return {
-      mimeType: detectedMime,
-      base64Data: bytesToBase64(rawBytes),
-      durationSec,
-      sizeBytes: rawBytes.byteLength,
-      wasTranscoded: false,
-    };
+    if (decodedOk && durationSec > 0 && durationSec < MIN_CLONE_DURATION_SEC) {
+      throw new Error(`参考音频过短（${durationSec}s），请提供至少 ${MIN_CLONE_DURATION_SEC} 秒的清晰人声`);
+    }
+    if (!decodedOk || durationSec <= maxDurationSec) {
+      return {
+        mimeType: detectedMime,
+        base64Data: bytesToBase64(rawBytes),
+        durationSec,
+        sizeBytes: rawBytes.byteLength,
+        wasTranscoded: false,
+      };
+    }
   }
 
   let decoded: AudioBuffer;
@@ -316,6 +334,10 @@ export async function prepareClonedVoiceAudio(
     typeof OfflineAudioContext !== 'undefined' ? targetSampleRate : decoded.sampleRate;
   const trimmed = trimSilence(resampled, actualRate);
   const clamped = clampSamplesDuration(trimmed, actualRate, maxDurationSec);
+  const finalDurationSec = Number((clamped.length / actualRate).toFixed(2));
+  if (finalDurationSec < MIN_CLONE_DURATION_SEC) {
+    throw new Error(`裁剪静音后有效人声不足 ${MIN_CLONE_DURATION_SEC} 秒，请重新录制或换一段清晰人声`);
+  }
   const wavBytes = encodeMonoPcmWav(clamped, actualRate);
 
   if (wavBytes.byteLength > MAX_MIMO_AUDIO_BYTES) {
@@ -325,7 +347,7 @@ export async function prepareClonedVoiceAudio(
   return {
     mimeType: 'audio/wav',
     base64Data: bytesToBase64(wavBytes),
-    durationSec: Number((clamped.length / actualRate).toFixed(2)),
+    durationSec: finalDurationSec,
     sizeBytes: wavBytes.byteLength,
     wasTranscoded: true,
   };

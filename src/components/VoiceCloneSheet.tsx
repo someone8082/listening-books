@@ -8,6 +8,7 @@ import type { AgeTag, ClonedVoice, GenderTag } from '../types/models';
 import { DEFAULT_GLOBAL_STYLE } from '../core/mimoTts';
 import {
   MAX_CLONE_DURATION_SEC,
+  RECOMMENDED_MIN_DURATION_SEC,
   createBlobFromBase64,
   isMicRecordingSupported,
   playAudioBlob,
@@ -69,6 +70,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
   const [recordSec, setRecordSec] = useState(0);
   const recorderRef = useRef<MicRecordingSession | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopRecordingRef = useRef<() => Promise<void>>(async () => {});
 
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const previewHandleRef = useRef<AudioPlaybackHandle | null>(null);
@@ -159,6 +161,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
       showToast(error instanceof Error ? error.message : '录音保存失败', 'error');
     }
   };
+  stopRecordingRef.current = handleStopRecording;
 
   const handleStartRecording = async (): Promise<void> => {
     stopPreview();
@@ -172,7 +175,8 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
         elapsed += 1;
         setRecordSec(elapsed);
         if (elapsed >= MAX_CLONE_DURATION_SEC) {
-          void handleStopRecording();
+          // 通过 ref 调用最新闭包，避免读取到开始录音时的旧 preserveOriginal / name
+          void stopRecordingRef.current();
         }
       }, 1000);
     } catch (error) {
@@ -344,24 +348,31 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
           )}
 
           {prepared ? (
-            <div class="prepared-card">
-              <div class="prepared-card__info">
-                <SoundWaveIcon size={18} />
-                <div>
-                  <div class="prepared-card__title">
-                    参考音频已就绪 · {prepared.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV 24kHz'}
-                  </div>
-                  <div class="prepared-card__meta">
-                    {prepared.durationSec > 0 ? `${prepared.durationSec}s · ` : ''}
-                    {formatKb(prepared.sizeBytes)}
+            <>
+              <div class="prepared-card">
+                <div class="prepared-card__info">
+                  <SoundWaveIcon size={18} />
+                  <div>
+                    <div class="prepared-card__title">
+                      参考音频已就绪 · {prepared.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV 24kHz'}
+                    </div>
+                    <div class="prepared-card__meta">
+                      {prepared.durationSec > 0 ? `${prepared.durationSec}s · ` : ''}
+                      {formatKb(prepared.sizeBytes)}
+                    </div>
                   </div>
                 </div>
+                <button type="button" class="btn btn--ghost btn--sm" onClick={togglePreview}>
+                  {previewPlaying ? <StopIcon size={13} /> : <PlayIcon size={13} />}
+                  {previewPlaying ? '停止' : '原声回放'}
+                </button>
               </div>
-              <button type="button" class="btn btn--ghost btn--sm" onClick={togglePreview}>
-                {previewPlaying ? <StopIcon size={13} /> : <PlayIcon size={13} />}
-                {previewPlaying ? '停止' : '原声回放'}
-              </button>
-            </div>
+              {prepared.durationSec > 0 && prepared.durationSec < RECOMMENDED_MIN_DURATION_SEC ? (
+                <p class="warn-box" role="alert">
+                  当前参考音频偏短（{prepared.durationSec}s，建议 {RECOMMENDED_MIN_DURATION_SEC}–25 秒），克隆音色相似度可能会明显下降。
+                </p>
+              ) : null}
+            </>
           ) : null}
 
           <div class="field-stack">

@@ -101,4 +101,18 @@ describe('detectSupportedAudioMime', () => {
     const m4a = new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]);
     expect(detectSupportedAudioMime(m4a, 'voice.m4a', 'audio/mp4')).toBeNull();
   });
+
+  it('拒绝 ADTS AAC 与改名成 .mp3 的非 MP3 文件（>=12B 不走扩展名兜底）', () => {
+    // ADTS AAC (0xFF 0xF1 / 0xFF 0xF9，layer 位为 00)
+    const aac1 = new Uint8Array([0xff, 0xf1, 0x50, 0x80, 0x00, 0x1f, 0xfc, 0, 0, 0, 0, 0]);
+    const aac2 = new Uint8Array([0xff, 0xf9, 0x50, 0x80, 0x00, 0x1f, 0xfc, 0, 0, 0, 0, 0]);
+    expect(detectSupportedAudioMime(aac1, 'clip.aac')).toBeNull();
+    expect(detectSupportedAudioMime(aac2, 'clip.mp3')).toBeNull();
+
+    // OGG 容器改名为 .mp3
+    const ogg = new Uint8Array([
+      0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    expect(detectSupportedAudioMime(ogg, 'disguised.mp3', 'audio/mpeg')).toBeNull();
+  });
 });

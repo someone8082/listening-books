@@ -14,6 +14,7 @@ import {
   DEFAULT_GLOBAL_STYLE,
   MIMO_BASE_URL_PRESETS,
   MIMO_PRESET_VOICES,
+  MimoRateLimitError,
   mimoTtsClient,
 } from '../core/mimoTts';
 import {
@@ -86,12 +87,23 @@ export function SettingsPage() {
   const [showKey, setShowKey] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ClonedVoice | null>(null);
   const [stats, setStats] = useState<StoreStat[]>([]);
+  const [cooldownSec, setCooldownSec] = useState<number>(() =>
+    mimoTtsClient.getCooldownRemainingSec(),
+  );
 
   // 当前正在播放或合成试听的标识（如 `raw:id` / `clone:id` / `preset` / `design`）
   const [activePreviewKey, setActivePreviewKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const audioHandleRef = useRef<AudioPlaybackHandle | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const timer = setInterval(() => {
+      setCooldownSec(mimoTtsClient.getCooldownRemainingSec());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [cooldownSec > 0]);
 
   const loadStats = async (): Promise<void> => {
     try {
@@ -187,6 +199,9 @@ export function SettingsPage() {
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') return;
       setBusyKey(null);
+      if (error instanceof MimoRateLimitError) {
+        setCooldownSec(mimoTtsClient.getCooldownRemainingSec() || error.retryAfterSec || 90);
+      }
       showToast(error instanceof Error ? error.message : 'MiMo 试听失败', 'error');
     } finally {
       if (abortRef.current === aborter) abortRef.current = null;
@@ -237,6 +252,24 @@ export function SettingsPage() {
               新建音色
             </button>
           </div>
+
+          {cooldownSec > 0 ? (
+            <div class="cooldown-banner" role="status">
+              <span>
+                MiMo 限流冷却中（剩余 <strong>{cooldownSec}s</strong>），期间可先使用系统离线音色朗读。
+              </span>
+              <button
+                type="button"
+                class="btn btn--ghost btn--sm"
+                onClick={() => {
+                  mimoTtsClient.resetCooldown();
+                  setCooldownSec(0);
+                }}
+              >
+                清除冷却
+              </button>
+            </div>
+          ) : null}
 
           <label class="field">
             <span class="field__label">MiMo 克隆 / 连通性试听句</span>
@@ -381,9 +414,11 @@ export function SettingsPage() {
                   placeholder="填写小米 MiMo API Key"
                   autoComplete="off"
                   value={settings.mimo.apiKey}
-                  onInput={(event) =>
-                    updateAppSettings({ mimo: { apiKey: event.currentTarget.value } })
-                  }
+                  onInput={(event) => {
+                    mimoTtsClient.resetCooldown();
+                    setCooldownSec(0);
+                    updateAppSettings({ mimo: { apiKey: event.currentTarget.value } });
+                  }}
                 />
                 <button
                   type="button"

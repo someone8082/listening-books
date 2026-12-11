@@ -514,10 +514,11 @@ e:\AI_Pro\one\tts\
 
 1. **阶段 1（已完成 · `a9f00e9`）**：脚手架、Claude Desktop 双主题、本地 TXT 解码/分章/拆句、IndexedDB 存储与书架页。
 2. **阶段 2A（已完成 · `793d5c9` / `99a2f12`）**：选书与章节页、纯状态机 `playerEngine`（0.5–3.0x 倍速、1–60s 跨句快进计算、定时关闭、章末自动连播）、系统离线 TTS 零 Key 听书闭环、悬浮播放球与句级进度持久化。
-3. **阶段 2B-1（下一阶段 · 真实克隆发声垂直闭环）**：
-   - 修复 2A 残留的两处细节（后台播放时点「继续朗读」不重置当前句、切章进度写入串行防竞态、`SpeedSeekSheet` 遮罩关闭同步提交草稿）；
-   - 实现 `voiceRecorder.ts`（上传/麦克风录音 + 24kHz WAV 标准化 / ≤2MB 原 MP3 直传）、`clonedVoices` 持久化、`httpClient.ts`（Vite 开发代理过 CORS + Base URL 归一化 + CapacitorHttp 适配）、`mimoTts.ts`（`voiceclone` / `voicedesign` / `preset` 三模型 + `api-key` 默认鉴权 + Blob URL 播放 + 文本清洗 + 30 RPM 节流与 429 冷却）；
-   - 开放「设置页」的 MiMo 配置与「我的克隆音色库」，支持填真 Key 后直接录/传音频并**实测克隆试听确认音质**。
+3. **阶段 2B-1（已完成 · `b2e7aa9` + 审校收口）**：
+   - 修复 2A 残留问题（后台播放点「继续朗读」不重置当前句、切章进度串行防竞态、`SpeedSeekSheet` 遮罩提交草稿、悬浮球开关即时响应）；
+   - 实现 `voiceRecorder.ts`（上传/麦克风录音 + 24kHz WAV 标准化 / ≤2MB 且 ≤30s 原 MP3/WAV 直传 / 魔数排错 ADTS AAC 与改名非 MP3 / 短音频 `<10s` 提醒）、`clonedVoices` 与 `audioCache` CRUD、`httpClient.ts`（Vite 开发代理 + Base URL 归一化 + CapacitorHttp 代码路径）、`mimoTts.ts`（`voiceclone` / `voicedesign` / `preset` 三模型 + `api-key` 默认鉴权 + Blob URL 播放 + 文本清洗 + 30 RPM 节流与全局/实时 429 冷却倒计时）；
+   - 开放「设置页」的 MiMo 配置与「我的克隆音色库」，书架默认克隆音色条实时联动；
+   - **当前实测边界（如实注明）**：单测 125 项全过（其中 2B-1 新增 `voiceRecorder` 9 项、`mimoTts` 14 项、`db` 2 项），可复现浏览器脚本 `scripts/verify-2b1.mjs` 通过代理 mock 验证三模型协议、48kHz→24kHz 重采样与 429 冷却；**真实小米 MiMo 线上 API / 克隆音质与 `CapacitorHttp` 安卓原生路径尚未实测**（前者待填入真 Key 亲测，后者待阶段 4 安装 Capacitor 后实测）。
 4. **阶段 2B-2（多人配音全面接管与 MP3 导出）**：
    - 接入 `HTMLAudioElement`（Blob URL + `preservesPitch`）音频播放后端，点亮 `supportsPreciseSeek = true` 实现真·秒级跨句快进/快退与 `audioCache` 串行预取；
    - 开放「本书 → 角色与音色」（多人/单音色切换、克隆/`voicedesign`/预置三层配音绑定与试听）及书架默认克隆音色条联动；

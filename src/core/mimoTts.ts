@@ -114,10 +114,10 @@ export class MimoRateLimitError extends MimoApiError {
 // TTS 朗读前文本清洗（不改原文显示，仅清洗送去合成的文本）
 // ---------------------------------------------------------------------------
 
-/** 清洗网文噪音符号，避免 TTS 念出颜文字、伪图片后缀与残尾破折号 */
+/** 清洗网文噪音符号，避免 TTS 念出颜文字、伪图片后缀与残尾破折号；【】仅剥去括号保留正文 */
 export function cleanTextForTts(raw: string): string {
   return raw
-    .replace(/【[^】]{1,40}】/g, '')
+    .replace(/[【】]/g, '')
     .replace(/(?:T\^T|ToT|QAQ|QwQ|=_=|>_<|Orz)/gi, '')
     .replace(/\b[\w-]+\.(?:jpg|jpeg|png|gif|webp)\b/gi, '')
     .replace(/\.(?:jpg|jpeg|png|gif|webp)\b/gi, '')
@@ -353,6 +353,7 @@ export class MimoTtsClient {
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private lastCallEndedAt = 0;
+  private cooldownUntilMs = 0;
   private serialChain: Promise<void> = Promise.resolve();
 
   constructor(deps: MimoClientDeps = {}) {
@@ -361,11 +362,36 @@ export class MimoTtsClient {
     this.sleep = deps.sleep ?? abortableSleep;
   }
 
-  /** 严格串行调度（并发度 = 1），并强制遵守 minIntervalMs 节流 */
+  /** 返回当前 429 冷却剩余秒数（0 表示未在冷却中） */
+  getCooldownRemainingSec(): number {
+    const remainingMs = this.cooldownUntilMs - this.now();
+    return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+  }
+
+  /** 更换 API Key 或用户手动重置时清除冷却窗口 */
+  resetCooldown(): void {
+    this.cooldownUntilMs = 0;
+  }
+
+  /** 严格串行调度（并发度 = 1），并强制遵守 429 冷却期与 minIntervalMs 节流 */
   synthesize(request: MimoSynthesisRequest, settings: MimoSettings): Promise<MimoAudioResult> {
     const run = async (): Promise<MimoAudioResult> => {
       if (request.signal?.aborted) {
         throw new DOMException('操作已取消', 'AbortError');
+      }
+
+      const cooldownRemain = this.getCooldownRemainingSec();
+      if (cooldownRemain > 0) {
+        if (request.priority === 'batch') {
+          request.onRateLimitCooldown?.(cooldownRemain, 0);
+          await this.sleep(cooldownRemain * 1000, request.signal);
+          this.cooldownUntilMs = 0;
+        } else {
+          throw new MimoRateLimitError(
+            cooldownRemain,
+            `小米 MiMo 仍在限流冷却中（剩余 ${cooldownRemain} 秒），请稍后重试或改用系统离线音色`,
+          );
+        }
       }
 
       const minInterval = Math.max(0, settings.minIntervalMs ?? 2000);
@@ -445,18 +471,20 @@ export class MimoTtsClient {
         return decodeMimoAudioResponse(parsed, payload.audio.format, payload.model);
       }
 
-      // 显式捕获 HTTP 429 限流（fetch 不会自动 throw）
+      // 显式捕获 HTTP 429 限流（fetch 不会自动 throw），并记录全局冷却截止时间
       if (response.status === 429) {
         const retryAfter = parseRetryAfterSec(getHeader(response.headers, 'retry-after'), this.now());
         const waitSec = Math.max(
           5,
           retryAfter ?? (settings.rateLimitCooldownSec || 90),
         );
+        this.cooldownUntilMs = this.now() + waitSec * 1000;
 
         if (rateLimitAttempts < maxRateLimitRetries) {
           rateLimitAttempts += 1;
           request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
           await this.sleep(waitSec * 1000, request.signal);
+          this.cooldownUntilMs = 0;
           continue;
         }
         throw new MimoRateLimitError(waitSec);

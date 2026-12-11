@@ -1869,6 +1869,30 @@ p {
   color: var(--accent);
 }
 
+.warn-box {
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border-hairline));
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.cooldown-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border-hairline));
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .upload-mini {
   position: relative;
   display: flex;
