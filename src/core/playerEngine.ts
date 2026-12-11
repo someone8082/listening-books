@@ -80,6 +80,15 @@ export function clampSystemRate(rate: number, max = SYSTEM_TTS_MAX_RATE): number
   return Math.min(max, Math.max(MIN_RATE, clampRate(rate)));
 }
 
+/** 快进步长输入框的容错解析：空值 / 非数字回退到当前值，其余按 [1,60] 夹紧 */
+export function parseSeekStepDraft(draft: string, fallback: number): number {
+  const trimmed = draft.trim();
+  if (!trimmed) return clampSeekStep(fallback);
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return clampSeekStep(fallback);
+  return clampSeekStep(parsed);
+}
+
 export function formatRate(rate: number): string {
   const safe = clampRate(rate);
   const text = Number.isInteger(safe) ? safe.toFixed(1) : String(Number(safe.toFixed(2)));
@@ -207,6 +216,14 @@ export interface SkipResult {
   degraded: boolean;
 }
 
+export interface LineFinishedResult {
+  status: PlaybackStatus;
+  /** 本章最后一句已读完 */
+  chapterEnded: boolean;
+  /** 因为「播完本章」定时而停下（此时定时器已被清除） */
+  stoppedBySleepTimer: boolean;
+}
+
 export class PlayerEngine {
   private chapter: Chapter | null = null;
   private lineIndex = 0;
@@ -216,14 +233,26 @@ export class PlayerEngine {
   private sleepTimer: SleepTimerState = { mode: 'off', endsAt: null, minutes: null };
   private sleepRemainingSec: number | null = null;
   private listeners = new Set<(snapshot: PlayerSnapshot) => void>();
-  private readonly supportsPreciseSeek: boolean;
+  private preciseSeekEnabled: boolean;
   private readonly maxCrossLines: number;
 
   constructor(options: PlayerEngineOptions = {}) {
     this.rate = clampRate(options.rate ?? DEFAULT_RATE);
     this.seekStepSec = clampSeekStep(options.seekStepSec ?? DEFAULT_SEEK_STEP_SEC);
-    this.supportsPreciseSeek = options.supportsPreciseSeek ?? false;
+    this.preciseSeekEnabled = options.supportsPreciseSeek ?? false;
     this.maxCrossLines = options.maxCrossLines ?? MAX_CROSS_LINES;
+  }
+
+  /** 当前后端是否支持秒级定位（阶段 2B 切换 MiMo 音频流后为 true） */
+  get supportsPreciseSeek(): boolean {
+    return this.preciseSeekEnabled;
+  }
+
+  /** 运行时切换定位能力：离线 TTS ⇄ 音频流 */
+  setSupportsPreciseSeek(value: boolean): void {
+    if (this.preciseSeekEnabled === value) return;
+    this.preciseSeekEnabled = value;
+    this.emit();
   }
 
   get lines(): ScriptLine[] {
@@ -338,26 +367,39 @@ export class PlayerEngine {
     return next;
   }
 
-  /** 当前句朗读完毕：自动前进；末句则结束（并处理「播完本章」定时） */
-  finishCurrentLine(): PlaybackStatus {
-    if (this.lines.length === 0) return this.status;
+  /**
+   * 当前句朗读完毕：自动前进；末句则结束本章。
+   * 是否连播下一章由调用方根据 chapterEnded / stoppedBySleepTimer 决定。
+   */
+  finishCurrentLine(): LineFinishedResult {
+    if (this.lines.length === 0) {
+      return { status: this.status, chapterEnded: false, stoppedBySleepTimer: false };
+    }
 
     if (this.lineIndex >= this.lines.length - 1) {
+      const stoppedBySleepTimer = this.sleepTimer.mode === 'chapter';
       this.status = 'finished';
-      if (this.sleepTimer.mode === 'chapter') this.clearSleepTimer();
+      if (stoppedBySleepTimer) {
+        this.sleepTimer = { mode: 'off', endsAt: null, minutes: null };
+        this.sleepRemainingSec = null;
+      }
       this.emit();
-      return this.status;
+      return { status: this.status, chapterEnded: true, stoppedBySleepTimer };
     }
 
     this.lineIndex += 1;
     this.emit();
-    return this.status;
+    return { status: this.status, chapterEnded: false, stoppedBySleepTimer: false };
   }
 
   /**
-   * 时间位移。精确后端按秒定位；系统离线 TTS 降级为切句。
+   * 时间位移。精确后端按秒定位（需传入当前播放位置）；系统离线 TTS 降级为切句。
    */
-  skip(deltaSec: number, durations: ReadonlyArray<number | null> = []): SkipResult {
+  skip(
+    deltaSec: number,
+    durations: ReadonlyArray<number | null> = [],
+    positionSec = 0,
+  ): SkipResult {
     if (!Number.isFinite(deltaSec) || deltaSec === 0) {
       return {
         plan: { lineIndex: this.lineIndex, offsetSec: 0, kind: 'noop', crossedLines: 0 },
@@ -365,7 +407,7 @@ export class PlayerEngine {
       };
     }
 
-    if (!this.supportsPreciseSeek) {
+    if (!this.preciseSeekEnabled) {
       const before = this.lineIndex;
       if (deltaSec > 0) this.nextLine();
       else this.prevLine();
@@ -382,7 +424,7 @@ export class PlayerEngine {
 
     const plan = resolveSeek({
       lineIndex: this.lineIndex,
-      positionSec: 0,
+      positionSec,
       deltaSec,
       durations,
       maxCrossLines: this.maxCrossLines,

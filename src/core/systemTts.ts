@@ -81,20 +81,30 @@ export async function loadVoices(timeoutMs = 600): Promise<SpeechSynthesisVoice[
 
   return new Promise<SpeechSynthesisVoice[]>((resolve) => {
     let settled = false;
-    const finish = (voices: SpeechSynthesisVoice[]): void => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    function cleanup(): void {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      window.speechSynthesis.removeEventListener('voiceschanged', handler);
+    }
+
+    function finish(voices: SpeechSynthesisVoice[]): void {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(voices);
-    };
-    const timer = setTimeout(() => finish(synthesis.getVoices()), timeoutMs);
+    }
 
-    const handler = (): void => {
-      const voices = synthesis.getVoices();
+    function handler(): void {
+      const voices = synthesis?.getVoices() ?? [];
       if (voices.length === 0) return;
-      clearTimeout(timer);
-      window.speechSynthesis.removeEventListener('voiceschanged', handler);
       finish(voices);
-    };
+    }
+
+    timer = setTimeout(() => finish(synthesis?.getVoices() ?? []), timeoutMs);
     window.speechSynthesis.addEventListener('voiceschanged', handler);
   });
 }
@@ -129,6 +139,8 @@ export class SystemSpeechBackend implements SpeechBackend {
     if (signal?.aborted) return;
 
     const voice = await this.resolveVoice(options.voiceUri ?? null);
+    // 语音列表加载可能耗时，加载完成后再确认一次是否已被取消，避免「暂停后突然出声」
+    if (signal?.aborted) return;
 
     return new Promise<void>((resolve, reject) => {
       const utterance = new SpeechSynthesisUtterance(text);

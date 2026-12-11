@@ -10,6 +10,7 @@ import {
   formatRate,
   formatRemaining,
   formatSeekStep,
+  parseSeekStepDraft,
   resolveSeek,
 } from '../src/core/playerEngine';
 import type { Chapter } from '../src/types/models';
@@ -87,6 +88,17 @@ describe('格式化', () => {
     expect(formatRemaining(45)).toBe('45s');
     expect(formatRemaining(90)).toBe('1:30');
     expect(formatRemaining(0)).toBe('0s');
+  });
+
+  it('快进步长输入草稿的容错解析', () => {
+    expect(parseSeekStepDraft('', 5)).toBe(5);
+    expect(parseSeekStepDraft('   ', 5)).toBe(5);
+    expect(parseSeekStepDraft('abc', 5)).toBe(5);
+    expect(parseSeekStepDraft('15', 5)).toBe(15);
+    expect(parseSeekStepDraft(' 12 ', 5)).toBe(12);
+    expect(parseSeekStepDraft('0', 5)).toBe(1);
+    expect(parseSeekStepDraft('999', 5)).toBe(60);
+    expect(parseSeekStepDraft('-3', 5)).toBe(1);
   });
 });
 
@@ -234,23 +246,41 @@ describe('PlayerEngine', () => {
     engine.loadChapter(makeChapter(2));
     engine.play();
 
-    expect(engine.finishCurrentLine()).toBe('playing');
+    const first = engine.finishCurrentLine();
+    expect(first.status).toBe('playing');
+    expect(first.chapterEnded).toBe(false);
     expect(engine.getSnapshot().lineIndex).toBe(1);
 
-    expect(engine.finishCurrentLine()).toBe('finished');
+    const end = engine.finishCurrentLine();
+    expect(end.status).toBe('finished');
+    expect(end.chapterEnded).toBe(true);
+    expect(end.stoppedBySleepTimer).toBe(false);
     expect(engine.getSnapshot().lineIndex).toBe(1);
   });
 
-  it('「播完本章」在末句结束时自动清除定时器', () => {
+  it('「播完本章」在末句结束时会标记 stoppedBySleepTimer 并清除定时', () => {
     const engine = new PlayerEngine();
     engine.loadChapter(makeChapter(1));
     engine.play();
     engine.setSleepTimer('chapter');
 
-    engine.finishCurrentLine();
+    const result = engine.finishCurrentLine();
 
+    expect(result.chapterEnded).toBe(true);
+    expect(result.stoppedBySleepTimer).toBe(true);
     expect(engine.getSnapshot().status).toBe('finished');
     expect(engine.getSnapshot().sleepTimer.mode).toBe('off');
+  });
+
+  it('未开定时时章末不会被标记为定时暂停（交给调用方连播）', () => {
+    const engine = new PlayerEngine();
+    engine.loadChapter(makeChapter(1));
+    engine.play();
+    engine.setSleepTimer('duration', 30, 0);
+
+    const result = engine.finishCurrentLine();
+    expect(result.chapterEnded).toBe(true);
+    expect(result.stoppedBySleepTimer).toBe(false);
   });
 
   it('倒计时定时器到点后暂停播放', () => {
@@ -311,6 +341,30 @@ describe('PlayerEngine', () => {
     expect(result.plan.lineIndex).toBe(1);
     expect(result.plan.offsetSec).toBe(2);
     expect(engine.getSnapshot().lineIndex).toBe(1);
+  });
+
+  it('skip 透传当前播放位置，句内定位不跨句', () => {
+    const engine = new PlayerEngine({ supportsPreciseSeek: true });
+    engine.loadChapter(makeChapter(3));
+
+    const result = engine.skip(5, [10, 10, 10], 2);
+    expect(result.plan).toEqual({ lineIndex: 0, offsetSec: 7, kind: 'in-line', crossedLines: 0 });
+  });
+
+  it('运行时切换定位能力（离线 TTS ⇄ 音频流）', () => {
+    const engine = new PlayerEngine({ supportsPreciseSeek: false });
+    engine.loadChapter(makeChapter(3));
+
+    expect(engine.supportsPreciseSeek).toBe(false);
+    expect(engine.skip(5, [10, 10, 10], 2).degraded).toBe(true);
+
+    engine.setSupportsPreciseSeek(true);
+    expect(engine.supportsPreciseSeek).toBe(true);
+
+    const precise = engine.skip(5, [10, 10, 10], 2);
+    expect(precise.degraded).toBe(false);
+    expect(precise.plan.kind).toBe('in-line');
+    expect(precise.plan.offsetSec).toBe(7);
   });
 
   it('订阅可取消', () => {

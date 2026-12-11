@@ -15,7 +15,13 @@ import {
 } from '../storage/db';
 import { applyTheme, loadSettings, patchSettings } from '../storage/settings';
 import { SAMPLE_BOOK_TEXT, SAMPLE_BOOK_TITLE } from '../core/txtParser';
-import { loadChapter, releasePlaybackResources, setPlayerNotifier } from './player';
+import {
+  loadChapter,
+  releasePlaybackResources,
+  setChapterAdvanceHandler,
+  setPlayerNotifier,
+  setProgressSink,
+} from './player';
 
 export type Unsubscribe = () => void;
 export type ToastKind = 'info' | 'success' | 'error';
@@ -231,6 +237,46 @@ export async function selectChapter(index: number): Promise<void> {
   }
 }
 
+/**
+ * 继续上次的位置朗读：保留 lastLineIndex，不重置到第 1 句。
+ * 与 selectChapter（点击章节 = 从本章第 1 句开始）区分开。
+ */
+export function resumeFromProgress(): void {
+  const { activeBook, activeChapters, activeChapterIndex } = appStore.get();
+  if (!activeBook || activeChapters.length === 0) return;
+
+  const index = Math.min(Math.max(0, activeBook.lastChapterIndex), activeChapters.length - 1);
+  const chapter = activeChapters[index];
+  if (!chapter) return;
+
+  if (index !== activeChapterIndex) {
+    appStore.set((prev) => ({ ...prev, activeChapterIndex: index }));
+  }
+  loadChapter(chapter, activeBook.lastLineIndex);
+}
+
+/** 播放器回调：把「当前章节 + 句号」落盘，并同步内存中的 Book 进度 */
+async function persistPlaybackProgress(chapterId: string, lineIndex: number): Promise<void> {
+  const state = appStore.get();
+  const bookId = state.activeBookId;
+  if (!bookId) return;
+
+  const chapter = state.activeChapters.find((item) => item.id === chapterId);
+  const chapterIndex = chapter?.index ?? state.activeChapterIndex;
+
+  try {
+    await updateReadingProgress(bookId, chapterIndex, lineIndex);
+    appStore.set((prev) => {
+      const book = prev.activeBook;
+      if (!book || book.id !== bookId) return prev;
+      if (book.lastChapterIndex === chapterIndex && book.lastLineIndex === lineIndex) return prev;
+      return { ...prev, activeBook: { ...book, lastChapterIndex: chapterIndex, lastLineIndex: lineIndex } };
+    });
+  } catch {
+    // 存储失败不打断播放
+  }
+}
+
 export function toggleTheme(): void {
   const next = appStore.get().theme === 'dark' ? 'light' : 'dark';
   applyTheme(next);
@@ -238,9 +284,21 @@ export function toggleTheme(): void {
   appStore.set((prev) => ({ ...prev, theme: next }));
 }
 
-/** 应用启动：加载设置 → 应用主题 → 载入书架 */
+/** 应用启动：加载设置 → 应用主题 → 载入书架 → 接线播放器 */
 export async function initApp(): Promise<void> {
   setPlayerNotifier((text, kind) => showToast(text, kind ?? 'info'));
+  setProgressSink((chapterId, lineIndex) => {
+    void persistPlaybackProgress(chapterId, lineIndex);
+  });
+  setChapterAdvanceHandler(async () => {
+    const { activeChapters, activeChapterIndex } = appStore.get();
+    const nextIndex = activeChapterIndex + 1;
+    const next = activeChapters[nextIndex];
+    if (!next) return null;
+    appStore.set((prev) => ({ ...prev, activeChapterIndex: nextIndex }));
+    return { chapter: next, index: nextIndex };
+  });
+
   const settings = loadSettings();
   applyTheme(settings.theme);
   appStore.set((prev) => ({ ...prev, theme: settings.theme }));

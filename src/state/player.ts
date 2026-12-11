@@ -21,11 +21,25 @@ import { loadSettings, patchSettings } from '../storage/settings';
 
 export type PlayerNotifyKind = 'info' | 'success' | 'error';
 type Notifier = (text: string, kind?: PlayerNotifyKind) => void;
+type ProgressSink = (chapterId: string, lineIndex: number) => void;
+type ChapterAdvanceHandler = () => Promise<{ chapter: Chapter; index: number } | null>;
 
 let notifier: Notifier = () => {};
+let progressSink: ProgressSink = () => {};
+let advanceHandler: ChapterAdvanceHandler = async () => null;
 
 export function setPlayerNotifier(fn: Notifier): void {
   notifier = fn;
+}
+
+/** 由 store 注入：把「当前章节 + 句号」写进 IndexedDB */
+export function setProgressSink(fn: ProgressSink): void {
+  progressSink = fn;
+}
+
+/** 由 store 注入：返回下一章（最后一章返回 null） */
+export function setChapterAdvanceHandler(fn: ChapterAdvanceHandler): void {
+  advanceHandler = fn;
 }
 
 function notify(text: string, kind: PlayerNotifyKind = 'info'): void {
@@ -46,6 +60,46 @@ let controller: AbortController | null = null;
 let wakeLock: WakeLockHandle | null = null;
 let ticker: ReturnType<typeof setInterval> | null = null;
 let rateWarned = false;
+
+// --- 阅读进度落盘（节流 1s，暂停 / 章末立即 flush） ---
+
+const PROGRESS_THROTTLE_MS = 1000;
+let lastPersistedKey = '';
+let progressTimer: ReturnType<typeof setTimeout> | null = null;
+
+function snapshotKey(snapshot: PlayerSnapshot): string {
+  return snapshot.chapterId ? `${snapshot.chapterId}:${snapshot.lineIndex}` : '';
+}
+
+function persistProgressNow(): void {
+  if (progressTimer !== null) {
+    clearTimeout(progressTimer);
+    progressTimer = null;
+  }
+  const snapshot = playerEngine.getSnapshot();
+  const key = snapshotKey(snapshot);
+  if (!key || key === lastPersistedKey) return;
+  lastPersistedKey = key;
+  progressSink(snapshot.chapterId, snapshot.lineIndex);
+}
+
+function schedulePersistProgress(): void {
+  if (progressTimer !== null) return;
+  progressTimer = setTimeout(() => {
+    progressTimer = null;
+    persistProgressNow();
+  }, PROGRESS_THROTTLE_MS);
+}
+
+let observedKey = '';
+playerEngine.subscribe((snapshot) => {
+  const key = snapshotKey(snapshot);
+  if (key && key !== observedKey) {
+    observedKey = key;
+    schedulePersistProgress();
+  }
+  if (snapshot.status === 'paused' || snapshot.status === 'finished') persistProgressNow();
+});
 
 function bumpGeneration(): void {
   generation += 1;
@@ -109,7 +163,32 @@ async function speakCurrentLine(): Promise<void> {
       notify(`系统离线音色最高支持 ${formatRate(outcome.effectiveRate)}，已自动夹紧`, 'info');
     }
 
-    playerEngine.finishCurrentLine();
+    const finished = playerEngine.finishCurrentLine();
+
+    if (finished.chapterEnded) {
+      persistProgressNow();
+
+      if (finished.stoppedBySleepTimer) {
+        notify('已播完本章，按定时关闭暂停', 'info');
+        releaseWakeLock();
+        return;
+      }
+
+      const next = await advanceHandler();
+      if (!next) {
+        releaseWakeLock();
+        return;
+      }
+
+      // 切章后旧 speak 链已失效，重新起播下一章
+      bumpGeneration();
+      playerEngine.loadChapter(next.chapter, 0);
+      playerEngine.play();
+      notify(`已连播：${next.chapter.title}`, 'info');
+      void speakCurrentLine();
+      return;
+    }
+
     if (playerEngine.getSnapshot().status === 'playing') {
       void speakCurrentLine();
     } else {
@@ -127,6 +206,8 @@ async function speakCurrentLine(): Promise<void> {
 
 /** 载入待朗读章节（不自动开始播放） */
 export function loadChapter(chapter: Chapter, startLineIndex = 0): void {
+  // 切章前先把旧章最后位置落盘，避免被新章的进度覆盖
+  persistProgressNow();
   bumpGeneration();
   playerEngine.loadChapter(chapter, startLineIndex);
   if (playerEngine.getSnapshot().sleepTimer.mode === 'duration') ensureTicker();
@@ -148,6 +229,7 @@ export function pause(): void {
   if (playerEngine.getSnapshot().status !== 'playing') return;
   bumpGeneration();
   playerEngine.pause();
+  persistProgressNow();
   releaseWakeLock();
 }
 
@@ -180,10 +262,10 @@ export function jumpToLine(index: number): void {
 }
 
 /** 时间位移：系统离线 TTS 下由引擎降级为切句 */
-export function skipBy(deltaSec: number): SkipResult {
+export function skipBy(deltaSec: number, positionSec = 0): SkipResult {
   const wasPlaying = playerEngine.getSnapshot().status === 'playing';
   bumpGeneration();
-  const result = playerEngine.skip(deltaSec, []);
+  const result = playerEngine.skip(deltaSec, [], positionSec);
   if (wasPlaying) void speakCurrentLine();
   return result;
 }
@@ -213,6 +295,7 @@ export function setSleepTimer(mode: SleepTimerMode, minutes?: number): void {
 }
 
 export function releasePlaybackResources(): void {
+  persistProgressNow();
   bumpGeneration();
   releaseWakeLock();
   stopTicker();

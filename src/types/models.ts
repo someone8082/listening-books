@@ -34,6 +34,8 @@ export interface Book {
   importedAt: number;
   chapterCount: number;
   totalChars: number;
+  /** 全书句数（阶段 2A 起写入；旧数据可能缺失） */
+  totalLines?: number;
   lastChapterIndex: number;
   lastLineIndex: number;
   /** 多人配音 / 单音色通读 */

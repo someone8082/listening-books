@@ -128,6 +128,15 @@ export async function getChapter(id: string): Promise<Chapter | undefined> {
   );
 }
 
+/** 按书 + 章序号直接取章（章节 id 约定为 `${bookId}:${index}`） */
+export async function getChapterByIndex(
+  bookId: string,
+  index: number,
+): Promise<Chapter | undefined> {
+  if (!Number.isInteger(index) || index < 0) return undefined;
+  return getChapter(`${bookId}:${index}`);
+}
+
 export async function updateReadingProgress(
   bookId: string,
   chapterIndex: number,

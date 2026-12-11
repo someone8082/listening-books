@@ -3,6 +3,7 @@
  * 规格依据 §3.3.1：0.5x–3.0x（步进 0.05）、快进步长 1–60s（默认 5s）
  */
 
+import { useEffect, useState } from 'preact/hooks';
 import {
   MAX_RATE,
   MAX_SEEK_STEP_SEC,
@@ -11,8 +12,8 @@ import {
   RATE_PRESETS,
   SEEK_STEP_PRESETS,
   clampRate,
-  clampSeekStep,
   formatRate,
+  parseSeekStepDraft,
 } from '../core/playerEngine';
 
 interface SpeedSeekSheetProps {
@@ -32,6 +33,19 @@ export function SpeedSeekSheet({
   onSeekStepChange,
   onClose,
 }: SpeedSeekSheetProps) {
+  // 输入过程用本地字符串承接，避免「清空即被夹紧回 1」导致无法输入 10 / 15
+  const [stepDraft, setStepDraft] = useState(String(seekStepSec));
+
+  useEffect(() => {
+    setStepDraft(String(seekStepSec));
+  }, [seekStepSec]);
+
+  const commitStepDraft = (): void => {
+    const applied = parseSeekStepDraft(stepDraft, seekStepSec);
+    setStepDraft(String(applied));
+    if (applied !== seekStepSec) onSeekStepChange(applied);
+  };
+
   if (!open) return null;
 
   return (
@@ -96,25 +110,33 @@ export function SpeedSeekSheet({
             <input
               class="num-input"
               type="number"
+              inputMode="numeric"
               min={MIN_SEEK_STEP_SEC}
               max={MAX_SEEK_STEP_SEC}
-              value={seekStepSec}
+              value={stepDraft}
               aria-label="自定义快进秒数"
-              onInput={(event) => {
-                const raw = Number(event.currentTarget.value);
-                if (!Number.isFinite(raw)) return;
-                onSeekStepChange(clampSeekStep(raw));
+              onInput={(event) => setStepDraft(event.currentTarget.value)}
+              onBlur={commitStepDraft}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') event.currentTarget.blur();
               }}
             />
           </div>
-          <p class="sheet__hint">可输入 1–60 秒；非法输入会自动夹紧到有效区间。</p>
+          <p class="sheet__hint">可输入 1–60 秒，回车或失焦后生效；非法输入会自动夹紧到有效区间。</p>
         </section>
 
         <p class="sheet__hint sheet__hint--accent">
           系统离线音色不支持句内定位，快进 / 快退会切换整句；倍速上限为 2.0x。
         </p>
 
-        <button type="button" class="btn btn--primary btn--block" onClick={onClose}>
+        <button
+          type="button"
+          class="btn btn--primary btn--block"
+          onClick={() => {
+            commitStepDraft();
+            onClose();
+          }}
+        >
           完成
         </button>
       </div>

@@ -4,6 +4,7 @@ import {
   clearAudioCache,
   deleteBook,
   getBook,
+  getChapterByIndex,
   getStoreStats,
   listBooks,
   listChapters,
@@ -120,6 +121,15 @@ describe('books / chapters CRUD', () => {
 
   it('不存在的书更新进度时安全返回', async () => {
     await expect(updateReadingProgress('missing', 3, 3)).resolves.toBeUndefined();
+  });
+
+  it('按书 + 章序号直接取章', async () => {
+    await saveBookWithChapters(makeBook('b6'), [makeChapter('b6', 0), makeChapter('b6', 1)]);
+
+    expect((await getChapterByIndex('b6', 1))?.title).toBe('第 2 章');
+    expect(await getChapterByIndex('b6', 9)).toBeUndefined();
+    expect(await getChapterByIndex('b6', -1)).toBeUndefined();
+    expect(await getChapterByIndex('missing', 0)).toBeUndefined();
   });
 });
 

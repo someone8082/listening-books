@@ -9,7 +9,7 @@ import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, SoundWaveIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import { play } from '../state/player';
-import { selectChapter, useAppStore } from '../state/store';
+import { selectChapter, resumeFromProgress, useAppStore } from '../state/store';
 
 const numberFormat = new Intl.NumberFormat('zh-CN');
 
@@ -48,7 +48,11 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
 
   const totalLines = chapters.reduce((sum, chapter) => sum + chapter.lines.length, 0);
   const initial = book.title.trim().charAt(0) || '书';
+  const resumeIndex = Math.min(Math.max(0, book.lastChapterIndex), Math.max(0, chapters.length - 1));
+  const resumeLineIndex = Math.max(0, book.lastLineIndex);
+  const hasProgress = book.lastChapterIndex > 0 || resumeLineIndex > 0;
 
+  /** 点击章节：从本章第 1 句开始 */
   const startFrom = async (index: number): Promise<void> => {
     if (starting) return;
     setStarting(true);
@@ -59,6 +63,13 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     } finally {
       setStarting(false);
     }
+  };
+
+  /** 主按钮：保留已听到的句子位置继续 */
+  const continuePlayback = (): void => {
+    resumeFromProgress();
+    play();
+    onNavigate('player');
   };
 
   return (
@@ -94,13 +105,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
         <button
           type="button"
           class="btn btn--primary btn--block"
-          disabled={starting || chapters.length === 0}
-          onClick={() => void startFrom(activeIndex)}
+          disabled={chapters.length === 0}
+          onClick={continuePlayback}
         >
           <PlayIcon size={16} />
           {chapters.length === 0
             ? '没有可朗读的章节'
-            : `从第 ${activeIndex + 1} 章开始朗读`}
+            : hasProgress
+              ? `继续朗读 · 第 ${resumeIndex + 1} 章第 ${resumeLineIndex + 1} 句`
+              : '从第 1 章开始朗读'}
         </button>
 
         <div class="section-head">
@@ -125,6 +138,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                     <span class="chapter-title">{chapter.title}</span>
                     <span class="chapter-meta">
                       {formatChars(chapter.charCount)} · {chapter.lines.length} 句
+                      {active && resumeLineIndex > 0 ? ` · 已听到第 ${resumeLineIndex + 1} 句` : ''}
                     </span>
                   </span>
                   {active ? <span class="chip chip--accent">当前</span> : null}

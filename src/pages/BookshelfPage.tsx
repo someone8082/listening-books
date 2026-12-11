@@ -42,7 +42,8 @@ function progressOf(book: Book): { percent: number; label: string } {
     100,
     Math.round((book.lastChapterIndex / book.chapterCount) * 100),
   );
-  return { percent, label: `第 ${book.lastChapterIndex + 1} / ${book.chapterCount} 章` };
+  const linePart = book.lastLineIndex > 0 ? ` · 第 ${book.lastLineIndex + 1} 句` : '';
+  return { percent, label: `第 ${book.lastChapterIndex + 1}/${book.chapterCount} 章${linePart}` };
 }
 
 interface BookshelfPageProps {

@@ -59,6 +59,7 @@ export function buildBookFromText(
   });
 
   const totalChars = chapters.reduce((sum, c) => sum + c.charCount, 0);
+  const totalLines = chapters.reduce((sum, c) => sum + c.lines.length, 0);
 
   const book: Book = {
     id: bookId,
@@ -66,6 +67,7 @@ export function buildBookFromText(
     importedAt: deps.now(),
     chapterCount: chapters.length,
     totalChars,
+    totalLines,
     lastChapterIndex: 0,
     lastLineIndex: 0,
     castMode: 'multi',

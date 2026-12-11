@@ -2,7 +2,7 @@
  * 应用外壳：TopBar + 主内容区 + 4-Tab 导航 + 悬浮播放球 + Toast
  */
 
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { BookshelfPage } from './pages/BookshelfPage';
 import { BookDetailPage } from './pages/BookDetailPage';
 import { PlayerPage } from './pages/PlayerPage';
@@ -10,7 +10,7 @@ import { TabBar, type TabKey } from './components/TabBar';
 import { FloatingPlayer } from './components/FloatingPlayer';
 import { ToastHost } from './components/Overlay';
 import { MoonIcon, SunIcon } from './components/icons';
-import { toggleTheme, useAppStore } from './state/store';
+import { refreshBooks, toggleTheme, useAppStore } from './state/store';
 
 const TAB_META: Record<TabKey, { title: string; sub: string }> = {
   shelf: { title: '轻咕听书', sub: 'LOCAL FIRST' },
@@ -23,6 +23,11 @@ export function App() {
   const [tab, setTab] = useState<TabKey>('shelf');
   const theme = useAppStore((state) => state.theme);
   const meta = TAB_META[tab];
+
+  // 回到书架时刷新一次，让句级进度反映刚才听到的位置
+  useEffect(() => {
+    if (tab === 'shelf') void refreshBooks();
+  }, [tab]);
 
   return (
     <div class="app-shell">

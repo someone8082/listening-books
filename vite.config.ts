@@ -10,7 +10,7 @@ process.env.TMP = tmpDir;
 
 export default defineConfig({
   plugins: [preact()],
-  // Capacitor WebView 以 file:// 加载 dist，必须用相对路径引用资源
+  // Capacitor 默认以 https://localhost 提供页面，相对路径同时兼容本地预览与打包产物
   base: './',
   // 缓存统一写入项目内 tmp/，不外溢到系统临时目录（AGENTS.md §1.3）
   cacheDir: 'tmp/.vite',

@@ -20,6 +20,7 @@ describe('buildBookFromText', () => {
       id: 'book-fixed',
       title: '灯下长街',
       chapterCount: 2,
+      totalLines: 3,
       lastChapterIndex: 0,
       lastLineIndex: 0,
       castMode: 'multi',
