@@ -1,6 +1,12 @@
 /// <reference types="vitest" />
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import preact from '@preact/preset-vite';
+
+// vitest / vite-node 会往 os.tmpdir() 写 SSR 缓存，统一重定向到项目内 tmp/
+const tmpDir = fileURLToPath(new URL('./tmp', import.meta.url));
+process.env.TEMP = tmpDir;
+process.env.TMP = tmpDir;
 
 export default defineConfig({
   plugins: [preact()],
@@ -19,5 +25,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    // 串行执行：避免多 worker 并发写 SSR 缓存触发沙箱 EPERM
+    fileParallelism: false,
   },
 });

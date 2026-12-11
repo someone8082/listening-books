@@ -3,11 +3,11 @@
  */
 
 import { useState } from 'preact/hooks';
-import type { Book, Chapter } from '../types/models';
-import { listChapters } from '../storage/db';
+import type { Book } from '../types/models';
 import {
   importBookFile,
   importSampleBook,
+  openBook,
   removeBook,
   showToast,
   useAppStore,
@@ -45,11 +45,6 @@ function progressOf(book: Book): { percent: number; label: string } {
   return { percent, label: `第 ${book.lastChapterIndex + 1} / ${book.chapterCount} 章` };
 }
 
-interface PreviewState {
-  book: Book;
-  chapter: Chapter | undefined;
-}
-
 interface BookshelfPageProps {
   onNavigate: (tab: TabKey) => void;
 }
@@ -61,7 +56,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [pendingRemoval, setPendingRemoval] = useState<Book | null>(null);
-  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [openingId, setOpeningId] = useState<string | null>(null);
 
   const runImport = async (file: File | undefined): Promise<void> => {
     if (!file || busy) return;
@@ -87,13 +82,16 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
     }
   };
 
-  const openPreview = async (book: Book): Promise<void> => {
+  const openBookFromShelf = async (book: Book): Promise<void> => {
+    if (openingId) return;
+    setOpeningId(book.id);
     try {
-      const chapters = await listChapters(book.id);
-      const chapter = chapters.find((c) => c.index === book.lastChapterIndex) ?? chapters[0];
-      setPreview({ book, chapter });
+      await openBook(book.id);
+      onNavigate('book');
     } catch (error) {
-      showToast(error instanceof Error ? error.message : '读取章节失败', 'error');
+      showToast(error instanceof Error ? error.message : '打开书籍失败', 'error');
+    } finally {
+      setOpeningId(null);
     }
   };
 
@@ -231,14 +229,13 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
                   <button
                     type="button"
                     class="btn btn--primary"
-                    onClick={() => void openPreview(book)}
+                    disabled={openingId === book.id}
+                    onClick={() => void openBookFromShelf(book)}
                   >
-                    预览解析
+                    <PlayIcon size={14} />
+                    {openingId === book.id ? '正在打开…' : '打开本书'}
                   </button>
-                  <span class="chip">
-                    <span class="chip__dot" style={{ background: 'var(--warning)' }} />
-                    角色待解析
-                  </span>
+                  <span class="chip">{book.chapterCount} 章 · {label}</span>
                 </div>
               </div>
             </article>
@@ -256,42 +253,6 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
         >
           该书的章节、角色绑定与已缓存音频都会一并从本机删除，且无法撤销。
         </ConfirmDialog>
-      ) : null}
-
-      {preview ? (
-        <div class="scrim" role="presentation" onClick={() => setPreview(null)}>
-          <div
-            class="modal modal--wide"
-            role="dialog"
-            aria-modal="true"
-            aria-label="解析预览"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <h2 class="modal__title">{preview.chapter?.title ?? preview.book.title}</h2>
-            <p class="modal__body modal__body--tight">
-              共 {preview.chapter?.charCount ?? 0} 字 · {preview.chapter?.lines.length ?? 0} 句
-              {preview.chapter && preview.chapter.lines.length > 12 ? ' · 仅展示前 12 句' : ''}
-            </p>
-            <div class="peek-lines">
-              {(preview.chapter?.lines ?? []).slice(0, 12).map((line) => (
-                <div key={line.id} class="peek-line">
-                  <span class={`speaker-chip${line.isDialogue ? ' speaker-chip--dialogue' : ''}`}>
-                    {line.isDialogue ? '对白' : '旁白'}
-                  </span>
-                  <span class="peek-line__text">{line.text}</span>
-                </div>
-              ))}
-              {preview.chapter && preview.chapter.lines.length === 0 ? (
-                <p class="modal__body">本章没有可朗读的正文。</p>
-              ) : null}
-            </div>
-            <div class="modal__actions">
-              <button type="button" class="btn btn--ghost btn--sm" onClick={() => setPreview(null)}>
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
       ) : null}
 
       {books.length > 0 && !booksLoading ? (

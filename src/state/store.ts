@@ -3,15 +3,19 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { Book } from '../types/models';
+import type { Book, Chapter } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
 import {
   deleteBook as deleteBookRecord,
+  getBook,
   listBooks,
+  listChapters,
   saveBookWithChapters,
+  updateReadingProgress,
 } from '../storage/db';
 import { applyTheme, loadSettings, patchSettings } from '../storage/settings';
 import { SAMPLE_BOOK_TEXT, SAMPLE_BOOK_TITLE } from '../core/txtParser';
+import { loadChapter, releasePlaybackResources, setPlayerNotifier } from './player';
 
 export type Unsubscribe = () => void;
 export type ToastKind = 'info' | 'success' | 'error';
@@ -27,6 +31,12 @@ export interface AppState {
   books: Book[];
   booksLoading: boolean;
   toast: Toast | null;
+  /** 当前打开的书籍与章节（书 → 本书 → 播放三个 Tab 共用） */
+  activeBookId: string | null;
+  activeBook: Book | null;
+  activeChapters: Chapter[];
+  activeChapterIndex: number;
+  chaptersLoading: boolean;
 }
 
 export interface ReadableStore<T> {
@@ -62,6 +72,11 @@ export const appStore = createStore<AppState>({
   books: [],
   booksLoading: true,
   toast: null,
+  activeBookId: null,
+  activeBook: null,
+  activeChapters: [],
+  activeChapterIndex: 0,
+  chaptersLoading: false,
 });
 
 /** Preact 侧订阅 hook */
@@ -142,8 +157,78 @@ export async function importSampleBook(): Promise<Book> {
 
 export async function removeBook(bookId: string): Promise<void> {
   await deleteBookRecord(bookId);
+  if (appStore.get().activeBookId === bookId) {
+    clearActiveBook();
+    releasePlaybackResources();
+  }
   await refreshBooks();
   showToast('已从书架移除', 'success');
+}
+
+// ---------------------------------------------------------------------------
+// 当前书籍 / 章节
+// ---------------------------------------------------------------------------
+
+export function clearActiveBook(): void {
+  appStore.set((prev) => ({
+    ...prev,
+    activeBookId: null,
+    activeBook: null,
+    activeChapters: [],
+    activeChapterIndex: 0,
+  }));
+}
+
+/** 打开一本书：读取章节列表，并把句游标同步给播放引擎 */
+export async function openBook(bookId: string, chapterIndex?: number): Promise<void> {
+  appStore.set((prev) => ({ ...prev, chaptersLoading: true }));
+  try {
+    const book = await getBook(bookId);
+    if (!book) throw new Error('这本书已不在书架中');
+    const chapters = await listChapters(bookId);
+    if (chapters.length === 0) throw new Error('这本书没有可朗读的章节');
+
+    const targetIndex = Math.min(
+      Math.max(0, chapterIndex ?? book.lastChapterIndex),
+      chapters.length - 1,
+    );
+    const target = chapters[targetIndex];
+    if (!target) throw new Error('章节索引超出范围');
+
+    loadChapter(target, chapterIndex == null ? book.lastLineIndex : 0);
+
+    appStore.set((prev) => ({
+      ...prev,
+      activeBookId: bookId,
+      activeBook: book,
+      activeChapters: chapters,
+      activeChapterIndex: targetIndex,
+      chaptersLoading: false,
+    }));
+  } catch (error) {
+    appStore.set((prev) => ({ ...prev, chaptersLoading: false }));
+    showToast(error instanceof Error ? error.message : '打开书籍失败', 'error');
+  }
+}
+
+/** 切换到指定章节：从头开始朗读，并记住阅读进度 */
+export async function selectChapter(index: number): Promise<void> {
+  const { activeChapters, activeBookId } = appStore.get();
+  const chapter = activeChapters[index];
+  if (!chapter) return;
+
+  loadChapter(chapter, 0);
+  appStore.set((prev) => ({ ...prev, activeChapterIndex: index }));
+
+  if (!activeBookId) return;
+  try {
+    await updateReadingProgress(activeBookId, index, 0);
+    const book = await getBook(activeBookId);
+    if (book) appStore.set((prev) => ({ ...prev, activeBook: book }));
+    await refreshBooks();
+  } catch {
+    // 进度落库失败不影响朗读
+  }
 }
 
 export function toggleTheme(): void {
@@ -155,6 +240,7 @@ export function toggleTheme(): void {
 
 /** 应用启动：加载设置 → 应用主题 → 载入书架 */
 export async function initApp(): Promise<void> {
+  setPlayerNotifier((text, kind) => showToast(text, kind ?? 'info'));
   const settings = loadSettings();
   applyTheme(settings.theme);
   appStore.set((prev) => ({ ...prev, theme: settings.theme }));

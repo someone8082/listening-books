@@ -133,6 +133,69 @@ export function CheckIcon({ size }: { size?: number }) {
   );
 }
 
+export function PauseIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M9 5.5v13M15 5.5v13" stroke-width="2.2" />
+    </Svg>
+  );
+}
+
+export function SkipBackIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M18.5 6.2v11.6L8.6 12 18.5 6.2Z" />
+      <path d="M5.6 5.5v13" />
+    </Svg>
+  );
+}
+
+export function SkipForwardIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M5.5 6.2v11.6L15.4 12 5.5 6.2Z" />
+      <path d="M18.4 5.5v13" />
+    </Svg>
+  );
+}
+
+export function RewindIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M4 10.4A8 8 0 1 1 5.6 16" />
+      <path d="M4 4.6v5.8h5.8" />
+    </Svg>
+  );
+}
+
+export function ForwardIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M20 10.4A8 8 0 1 0 18.4 16" />
+      <path d="M20 4.6v5.8h-5.8" />
+    </Svg>
+  );
+}
+
+export function AlarmIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <circle cx="12" cy="13.4" r="7.1" />
+      <path d="M12 9.8v3.9l2.6 1.6" />
+      <path d="M5 4.2 2.8 6.4M19 4.2l2.2 2.2" />
+      <path d="M6.4 21.2 5 19.8M17.6 21.2 19 19.8" />
+    </Svg>
+  );
+}
+
+export function ChevronLeftIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="m14.5 5.5-6.5 6.5 6.5 6.5" />
+    </Svg>
+  );
+}
+
 /** 空书架插画：一盏简笔灯笼 */
 export function LanternArt({ width = 120, height = 132 }: { width?: number; height?: number }) {
   return (

@@ -34,6 +34,9 @@
 
   /* 内容宽度 */
   --app-max-width: 480px;
+
+  /* 播放甲板高度（播放页据此留出底部空间） */
+  --deck-h: 116px;
 }
 
 :root[data-theme='dark'] {
