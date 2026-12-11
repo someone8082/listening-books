@@ -196,6 +196,62 @@ export function ChevronLeftIcon({ size }: { size?: number }) {
   );
 }
 
+export function MicIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <rect x="9" y="3.5" width="6" height="10.5" rx="3" />
+      <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7" />
+    </Svg>
+  );
+}
+
+export function StopIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" />
+    </Svg>
+  );
+}
+
+export function EyeIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M2.5 12s3.5-6.2 9.5-6.2S21.5 12 21.5 12s-3.5 6.2-9.5 6.2S2.5 12 2.5 12Z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </Svg>
+  );
+}
+
+export function EyeOffIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M3 3l18 18" />
+      <path d="M10.6 6.2A9.7 9.7 0 0 1 12 6c6 0 9.5 6 9.5 6a16.8 16.8 0 0 1-3.3 4" />
+      <path d="M6.4 6.7C3.8 8.6 2.5 12 2.5 12s3.5 6 9.5 6c1.5 0 2.9-.3 4.1-.9" />
+    </Svg>
+  );
+}
+
+export function SparklesIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18.3l-1.8-5.7-5.7-1.8L10.2 9 12 3.5Z" />
+      <path d="M18.5 3.5v3M17 5h3M5.5 17v3M4 18.5h3" />
+    </Svg>
+  );
+}
+
+export function StarIcon({ size, filled = false }: { size?: number; filled?: boolean }) {
+  return (
+    <Svg size={size}>
+      <path
+        d="m12 3.6 2.5 5.1 5.6.8-4.1 4 1 5.6L12 16.5l-5 2.6 1-5.6-4.1-4 5.6-.8L12 3.6Z"
+        fill={filled ? 'currentColor' : 'none'}
+      />
+    </Svg>
+  );
+}
+
 /** 空书架插画：一盏简笔灯笼 */
 export function LanternArt({ width = 120, height = 132 }: { width?: number; height?: number }) {
   return (

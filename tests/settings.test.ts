@@ -54,12 +54,18 @@ describe('DEFAULT_SETTINGS', () => {
     );
   });
 
-  it('默认值符合规格（倍速 1.0 / 快进步长 5s / 预取 2 句）', () => {
+  it('默认值符合规格 v1.1（倍速 1.0 / 快进 5s / MiMo 默认 api-key 与 30 RPM 节流）', () => {
     expect(DEFAULT_SETTINGS.theme).toBe('dark');
     expect(DEFAULT_SETTINGS.playback.rate).toBe(1);
     expect(DEFAULT_SETTINGS.playback.seekStepSec).toBe(5);
     expect(DEFAULT_SETTINGS.playback.prefetchCount).toBe(2);
+    expect(DEFAULT_SETTINGS.mimo.authHeader).toBe('api-key');
     expect(DEFAULT_SETTINGS.mimo.cloneModel).toBe('mimo-v2.5-tts-voiceclone');
+    expect(DEFAULT_SETTINGS.mimo.designModel).toBe('mimo-v2.5-tts-voicedesign');
+    expect(DEFAULT_SETTINGS.mimo.presetModel).toBe('mimo-v2.5-tts');
+    expect(DEFAULT_SETTINGS.mimo.globalStyle).toBe('自然、清晰地朗读');
+    expect(DEFAULT_SETTINGS.mimo.minIntervalMs).toBe(2000);
+    expect(DEFAULT_SETTINGS.mimo.rateLimitCooldownSec).toBe(90);
   });
 });
 

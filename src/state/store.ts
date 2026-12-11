@@ -3,19 +3,30 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { Book, Chapter } from '../types/models';
+import type { AppSettings, Book, Chapter, ClonedVoice } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
 import {
+  clearAudioCache as clearAudioCacheDb,
   deleteBook as deleteBookRecord,
+  deleteClonedVoice as deleteClonedVoiceRecord,
   getBook,
   listBooks,
   listChapters,
+  listClonedVoices,
+  putClonedVoice,
   saveBookWithChapters,
   updateReadingProgress,
 } from '../storage/db';
-import { applyTheme, loadSettings, patchSettings } from '../storage/settings';
+import {
+  DEFAULT_SETTINGS,
+  applyReadingFont,
+  applyTheme,
+  loadSettings,
+  patchSettings,
+} from '../storage/settings';
 import { SAMPLE_BOOK_TEXT, SAMPLE_BOOK_TITLE } from '../core/txtParser';
 import {
+  isChapterLoaded,
   loadChapter,
   releasePlaybackResources,
   setChapterAdvanceHandler,
@@ -34,8 +45,11 @@ export interface Toast {
 
 export interface AppState {
   theme: 'dark' | 'light';
+  settings: AppSettings;
   books: Book[];
   booksLoading: boolean;
+  clonedVoices: ClonedVoice[];
+  voicesLoading: boolean;
   toast: Toast | null;
   /** 当前打开的书籍与章节（书 → 本书 → 播放三个 Tab 共用） */
   activeBookId: string | null;
@@ -75,8 +89,11 @@ export function createStore<T>(initial: T): WritableStore<T> {
 
 export const appStore = createStore<AppState>({
   theme: 'dark',
+  settings: DEFAULT_SETTINGS,
   books: [],
   booksLoading: true,
+  clonedVoices: [],
+  voicesLoading: true,
   toast: null,
   activeBookId: null,
   activeBook: null,
@@ -217,20 +234,32 @@ export async function openBook(bookId: string, chapterIndex?: number): Promise<v
   }
 }
 
+/** 串行化阅读进度落库，防止切章与节流落盘并发覆盖 */
+let progressWriteChain: Promise<void> = Promise.resolve();
+
+function enqueueProgressWrite(task: () => Promise<void>): Promise<void> {
+  const next = progressWriteChain.then(task, task);
+  progressWriteChain = next.catch(() => {});
+  return next;
+}
+
 /** 切换到指定章节：从头开始朗读，并记住阅读进度 */
 export async function selectChapter(index: number): Promise<void> {
   const { activeChapters, activeBookId } = appStore.get();
   const chapter = activeChapters[index];
   if (!chapter) return;
 
-  loadChapter(chapter, 0);
+  // 主动切章跳过旧章 flush，避免旧章异步写库与下面 (index, 0) 写入竞态
+  loadChapter(chapter, 0, { skipFlush: true });
   appStore.set((prev) => ({ ...prev, activeChapterIndex: index }));
 
   if (!activeBookId) return;
   try {
-    await updateReadingProgress(activeBookId, index, 0);
-    const book = await getBook(activeBookId);
-    if (book) appStore.set((prev) => ({ ...prev, activeBook: book }));
+    await enqueueProgressWrite(async () => {
+      await updateReadingProgress(activeBookId, index, 0);
+      const book = await getBook(activeBookId);
+      if (book) appStore.set((prev) => ({ ...prev, activeBook: book }));
+    });
     await refreshBooks();
   } catch {
     // 进度落库失败不影响朗读
@@ -239,7 +268,7 @@ export async function selectChapter(index: number): Promise<void> {
 
 /**
  * 继续上次的位置朗读：保留 lastLineIndex，不重置到第 1 句。
- * 与 selectChapter（点击章节 = 从本章第 1 句开始）区分开。
+ * 若播放器当前已加载同一章（例如后台正在播放），不重载以免打断或倒退回旧节流位置。
  */
 export function resumeFromProgress(): void {
   const { activeBook, activeChapters, activeChapterIndex } = appStore.get();
@@ -252,6 +281,7 @@ export function resumeFromProgress(): void {
   if (index !== activeChapterIndex) {
     appStore.set((prev) => ({ ...prev, activeChapterIndex: index }));
   }
+  if (isChapterLoaded(chapter.id)) return;
   loadChapter(chapter, activeBook.lastLineIndex);
 }
 
@@ -265,26 +295,84 @@ async function persistPlaybackProgress(chapterId: string, lineIndex: number): Pr
   const chapterIndex = chapter?.index ?? state.activeChapterIndex;
 
   try {
-    await updateReadingProgress(bookId, chapterIndex, lineIndex);
-    appStore.set((prev) => {
-      const book = prev.activeBook;
-      if (!book || book.id !== bookId) return prev;
-      if (book.lastChapterIndex === chapterIndex && book.lastLineIndex === lineIndex) return prev;
-      return { ...prev, activeBook: { ...book, lastChapterIndex: chapterIndex, lastLineIndex: lineIndex } };
+    await enqueueProgressWrite(async () => {
+      await updateReadingProgress(bookId, chapterIndex, lineIndex);
+      appStore.set((prev) => {
+        const book = prev.activeBook;
+        if (!book || book.id !== bookId) return prev;
+        if (book.lastChapterIndex === chapterIndex && book.lastLineIndex === lineIndex) return prev;
+        return {
+          ...prev,
+          activeBook: { ...book, lastChapterIndex: chapterIndex, lastLineIndex: lineIndex },
+        };
+      });
     });
   } catch {
     // 存储失败不打断播放
   }
 }
 
-export function toggleTheme(): void {
-  const next = appStore.get().theme === 'dark' ? 'light' : 'dark';
-  applyTheme(next);
-  patchSettings({ theme: next });
-  appStore.set((prev) => ({ ...prev, theme: next }));
+// ---------------------------------------------------------------------------
+// 克隆音色库 & 全局设置
+// ---------------------------------------------------------------------------
+
+export async function refreshClonedVoices(): Promise<void> {
+  appStore.set((prev) => ({ ...prev, voicesLoading: true }));
+  try {
+    const clonedVoices = await listClonedVoices();
+    appStore.set((prev) => ({ ...prev, clonedVoices, voicesLoading: false }));
+  } catch (error) {
+    appStore.set((prev) => ({ ...prev, voicesLoading: false }));
+    showToast(error instanceof Error ? error.message : '读取克隆音色库失败', 'error');
+  }
 }
 
-/** 应用启动：加载设置 → 应用主题 → 载入书架 → 接线播放器 */
+export async function saveClonedVoice(
+  voice: ClonedVoice,
+  options: { setAsGlobalDefault?: boolean } = {},
+): Promise<void> {
+  await putClonedVoice(voice);
+  if (options.setAsGlobalDefault) {
+    updateAppSettings({ globalDefaultClonedVoiceId: voice.id });
+  }
+  await refreshClonedVoices();
+}
+
+export async function removeClonedVoice(voiceId: string): Promise<void> {
+  await deleteClonedVoiceRecord(voiceId);
+  if (appStore.get().settings.globalDefaultClonedVoiceId === voiceId) {
+    updateAppSettings({ globalDefaultClonedVoiceId: undefined });
+  }
+  await refreshClonedVoices();
+  showToast('已删除克隆音色', 'success');
+}
+
+export function setGlobalDefaultClonedVoice(voiceId: string | undefined): void {
+  updateAppSettings({ globalDefaultClonedVoiceId: voiceId });
+  showToast(voiceId ? '已设为全局默认克隆音色' : '已取消全局默认克隆音色', 'success');
+}
+
+export function updateAppSettings(
+  patch: Parameters<typeof patchSettings>[0],
+): AppSettings {
+  const next = patchSettings(patch);
+  applyTheme(next.theme);
+  applyReadingFont(next.readingFont);
+  appStore.set((prev) => ({ ...prev, theme: next.theme, settings: next }));
+  return next;
+}
+
+export async function clearAllAudioCache(): Promise<void> {
+  await clearAudioCacheDb();
+  showToast('已清空全部音频缓存', 'success');
+}
+
+export function toggleTheme(): void {
+  const next = appStore.get().theme === 'dark' ? 'light' : 'dark';
+  updateAppSettings({ theme: next });
+}
+
+/** 应用启动：加载设置 → 应用主题 → 载入书架与音色库 → 接线播放器 */
 export async function initApp(): Promise<void> {
   setPlayerNotifier((text, kind) => showToast(text, kind ?? 'info'));
   setProgressSink((chapterId, lineIndex) => {
@@ -301,6 +389,7 @@ export async function initApp(): Promise<void> {
 
   const settings = loadSettings();
   applyTheme(settings.theme);
-  appStore.set((prev) => ({ ...prev, theme: settings.theme }));
-  await refreshBooks();
+  applyReadingFont(settings.readingFont);
+  appStore.set((prev) => ({ ...prev, theme: settings.theme, settings }));
+  await Promise.all([refreshBooks(), refreshClonedVoices()]);
 }

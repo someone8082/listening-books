@@ -4,7 +4,7 @@
 
 export type GenderTag = 'male' | 'female' | 'child' | 'neutral';
 export type AgeTag = 'child' | 'teen' | 'youth' | 'middle' | 'elder';
-export type TtsEngine = 'mimo_clone' | 'mimo_preset' | 'custom_tts' | 'system_tts';
+export type TtsEngine = 'mimo_clone' | 'mimo_design' | 'mimo_preset' | 'custom_tts' | 'system_tts';
 export type AudioMimeType = 'audio/wav' | 'audio/mpeg';
 
 /** 固定内置说话人 ID */
@@ -55,6 +55,8 @@ export interface ScriptLine {
   speakerId: string;
   /** 如 '(低沉)' 或 '[轻笑]' */
   styleTag?: string;
+  /** 可选单句配音指导语（拼入 MiMo user role） */
+  directingHint?: string;
 }
 
 export interface Chapter {
@@ -81,6 +83,8 @@ export interface CharacterProfile {
   engine: TtsEngine;
   clonedVoiceId?: string;
   presetVoice?: string;
+  /** mimo_design 专用：1-4 句白描声音本身 */
+  designPrompt?: string;
   /** 声音设定（年龄/音色/语气/方言） */
   voiceDescription: string;
   sentenceCount: number;
@@ -113,11 +117,15 @@ export interface PlaybackSettings {
 export interface MimoSettings {
   apiKey: string;
   baseUrl: string;
-  authHeader: 'bearer' | 'api-key';
+  authHeader: 'api-key' | 'bearer';
   cloneModel: string;
+  designModel: string;
   presetModel: string;
   defaultPresetVoice: string;
+  globalStyle: string;
   outputFormat: 'mp3' | 'wav';
+  minIntervalMs: number;
+  rateLimitCooldownSec: number;
 }
 
 export interface CustomTtsSettings {

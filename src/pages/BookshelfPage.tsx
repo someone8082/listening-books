@@ -53,6 +53,10 @@ interface BookshelfPageProps {
 export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
   const books = useAppStore((state) => state.books);
   const booksLoading = useAppStore((state) => state.booksLoading);
+  const clonedVoices = useAppStore((state) => state.clonedVoices);
+  const defaultVoiceId = useAppStore((state) => state.settings.globalDefaultClonedVoiceId);
+
+  const defaultVoice = clonedVoices.find((v) => v.id === defaultVoiceId) ?? null;
 
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -116,8 +120,18 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
           </span>
           <span class="voice-strip__body">
             <span class="voice-strip__label">默认克隆音色</span>
-            <span class="voice-strip__value">尚未创建</span>
-            <span class="voice-strip__hint">克隆音色库将在下一阶段开放</span>
+            <span class="voice-strip__value">
+              {defaultVoice
+                ? defaultVoice.name
+                : clonedVoices.length > 0
+                  ? `已有 ${clonedVoices.length} 个音色 · 未设默认`
+                  : '尚未创建'}
+            </span>
+            <span class="voice-strip__hint">
+              {defaultVoice
+                ? `${defaultVoice.tags.slice(0, 3).join(' · ') || '点击管理音色库与 MiMo 试听'}`
+                : '点击前往设置上传或录制专属人声'}
+            </span>
           </span>
           <ChevronRightIcon size={17} />
         </button>

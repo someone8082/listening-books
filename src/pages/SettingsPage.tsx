@@ -1,0 +1,754 @@
+/**
+ * 设置页（阶段 2B-1）：
+ * 1. 我的克隆音色库（上传/录音、筛选、原声回放、MiMo 克隆真实试听、设为全局默认）
+ * 2. 小米 MiMo 三模型配置（api-key 默认鉴权、Base URL 归一化、preset/voicedesign 连通测试）
+ * 3. 外观与播放偏好（深/浅主题、字体、屏幕常亮、悬浮球、单音色通读）
+ * 4. 本地存储统计与清空音频缓存
+ */
+
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ClonedVoice } from '../types/models';
+import { getStoreStats, type StoreStat } from '../storage/db';
+import { joinEndpoint } from '../core/httpClient';
+import {
+  DEFAULT_GLOBAL_STYLE,
+  MIMO_BASE_URL_PRESETS,
+  MIMO_PRESET_VOICES,
+  mimoTtsClient,
+} from '../core/mimoTts';
+import {
+  createBlobFromBase64,
+  playAudioBlob,
+  type AudioPlaybackHandle,
+} from '../core/voiceRecorder';
+import {
+  clearAllAudioCache,
+  removeClonedVoice,
+  setGlobalDefaultClonedVoice,
+  showToast,
+  updateAppSettings,
+  useAppStore,
+} from '../state/store';
+import { ConfirmDialog } from '../components/Overlay';
+import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
+import {
+  EyeIcon,
+  EyeOffIcon,
+  PlayIcon,
+  PlusIcon,
+  SoundWaveIcon,
+  SparklesIcon,
+  StarIcon,
+  StopIcon,
+  TrashIcon,
+} from '../components/icons';
+
+const GENDER_LABEL: Record<ClonedVoice['gender'], string> = {
+  male: '男',
+  female: '女',
+  child: '童声',
+  neutral: '中性',
+};
+
+const AGE_LABEL: Record<ClonedVoice['ageGroup'], string> = {
+  child: '童年',
+  teen: '少年',
+  youth: '青年',
+  middle: '中年',
+  elder: '老年',
+};
+
+const STORE_LABELS: Record<StoreStat['name'], string> = {
+  books: '书籍',
+  chapters: '章节',
+  characters: '角色',
+  clonedVoices: '克隆音色',
+  audioCache: '音频缓存',
+  aiHistory: 'AI 记录',
+};
+
+function formatKb(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export function SettingsPage() {
+  const settings = useAppStore((state) => state.settings);
+  const clonedVoices = useAppStore((state) => state.clonedVoices);
+
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [filterText, setFilterText] = useState('');
+  const [testSentence, setTestSentence] = useState('风轻轻吹过长街，灯影里传来熟悉的声音。');
+  const [designSamplePrompt, setDesignSamplePrompt] = useState(
+    '一位二十多岁的年轻女性，声音清冷略带慵懒，语速舒缓克制，情感内敛。',
+  );
+
+  const [showKey, setShowKey] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<ClonedVoice | null>(null);
+  const [stats, setStats] = useState<StoreStat[]>([]);
+
+  // 当前正在播放或合成试听的标识（如 `raw:id` / `clone:id` / `preset` / `design`）
+  const [activePreviewKey, setActivePreviewKey] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const audioHandleRef = useRef<AudioPlaybackHandle | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const loadStats = async (): Promise<void> => {
+    try {
+      setStats(await getStoreStats());
+    } catch {
+      // 忽略统计失败
+    }
+  };
+
+  useEffect(() => {
+    void loadStats();
+  }, [clonedVoices.length]);
+
+  const stopAudioPreview = (): void => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    audioHandleRef.current?.stop();
+    audioHandleRef.current = null;
+    setActivePreviewKey(null);
+    setBusyKey(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      audioHandleRef.current?.stop();
+    };
+  }, []);
+
+  const playBlobWithKey = (key: string, blob: Blob): void => {
+    stopAudioPreview();
+    const handle = playAudioBlob(blob);
+    audioHandleRef.current = handle;
+    setActivePreviewKey(key);
+    void handle.finished
+      .catch((error: unknown) => {
+        showToast(error instanceof Error ? error.message : '音频播放失败', 'error');
+      })
+      .finally(() => {
+        if (audioHandleRef.current === handle) {
+          audioHandleRef.current = null;
+          setActivePreviewKey(null);
+        }
+      });
+  };
+
+  const handleRawPreview = (voice: ClonedVoice): void => {
+    const key = `raw:${voice.id}`;
+    if (activePreviewKey === key) {
+      stopAudioPreview();
+      return;
+    }
+    const blob = createBlobFromBase64(voice.base64Data, voice.mimeType);
+    playBlobWithKey(key, blob);
+  };
+
+  const runMimoTest = async (
+    key: string,
+    mode: 'mimo_clone' | 'mimo_design' | 'mimo_preset',
+    voice?: ClonedVoice,
+  ): Promise<void> => {
+    if (activePreviewKey === key || busyKey === key) {
+      stopAudioPreview();
+      return;
+    }
+    if (!settings.mimo.apiKey.trim()) {
+      showToast('请先在下方填写小米 MiMo API Key', 'error');
+      return;
+    }
+
+    stopAudioPreview();
+    const aborter = new AbortController();
+    abortRef.current = aborter;
+    setBusyKey(key);
+
+    try {
+      const result = await mimoTtsClient.synthesize(
+        {
+          mode,
+          text: testSentence.trim() || '你好，这是一段小米 MiMo 语音合成试听。',
+          clonedVoice: voice,
+          designPrompt: mode === 'mimo_design' ? designSamplePrompt : undefined,
+          presetVoice: mode === 'mimo_preset' ? settings.mimo.defaultPresetVoice : undefined,
+          priority: 'realtime',
+          signal: aborter.signal,
+        },
+        settings.mimo,
+      );
+      if (abortRef.current !== aborter) return;
+      setBusyKey(null);
+      showToast(`合成成功（${result.model} · ${formatKb(result.bytes.byteLength)}）`, 'success');
+      playBlobWithKey(key, result.blob);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') return;
+      setBusyKey(null);
+      showToast(error instanceof Error ? error.message : 'MiMo 试听失败', 'error');
+    } finally {
+      if (abortRef.current === aborter) abortRef.current = null;
+    }
+  };
+
+  const normalizedPreviewUrl = settings.mimo.baseUrl.trim()
+    ? joinEndpoint(settings.mimo.baseUrl, '/chat/completions')
+    : '未填写';
+
+  const query = filterText.trim().toLowerCase();
+  const filteredVoices = query
+    ? clonedVoices.filter((voice) => {
+        const hay = `${voice.name} ${voice.tags.join(' ')} ${GENDER_LABEL[voice.gender]} ${AGE_LABEL[voice.ageGroup]}`.toLowerCase();
+        return hay.includes(query);
+      })
+    : clonedVoices;
+
+  const confirmDeleteVoice = async (): Promise<void> => {
+    const target = pendingDelete;
+    setPendingDelete(null);
+    if (!target) return;
+    if (activePreviewKey === `raw:${target.id}` || activePreviewKey === `clone:${target.id}`) {
+      stopAudioPreview();
+    }
+    await removeClonedVoice(target.id);
+    await loadStats();
+  };
+
+  return (
+    <>
+      <div class="stack">
+        {/* 1. 我的克隆音色库 */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">我的克隆音色库</h2>
+              <p class="settings-card__sub">
+                共 {clonedVoices.length} 个音色 · 支持多人有声书多角色绑定
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn--primary"
+              onClick={() => setSheetOpen(true)}
+            >
+              <PlusIcon size={16} />
+              新建音色
+            </button>
+          </div>
+
+          <label class="field">
+            <span class="field__label">MiMo 克隆 / 连通性试听句</span>
+            <input
+              type="text"
+              class="text-input"
+              value={testSentence}
+              onInput={(event) => setTestSentence(event.currentTarget.value)}
+            />
+          </label>
+
+          {clonedVoices.length >= 2 ? (
+            <input
+              type="search"
+              class="text-input"
+              placeholder="按名称、性别、标签筛选音色…"
+              aria-label="筛选克隆音色"
+              value={filterText}
+              onInput={(event) => setFilterText(event.currentTarget.value)}
+            />
+          ) : null}
+
+          {clonedVoices.length === 0 ? (
+            <div class="voice-empty">
+              <SoundWaveIcon size={28} />
+              <p>还没有克隆音色。点击右上角「新建音色」，上传 MP3/WAV 或直接用麦克风录制 10–25 秒人声。</p>
+            </div>
+          ) : (
+            <div class="voice-list">
+              {filteredVoices.map((voice) => {
+                const isDefault = settings.globalDefaultClonedVoiceId === voice.id;
+                const rawKey = `raw:${voice.id}`;
+                const cloneKey = `clone:${voice.id}`;
+                const rawPlaying = activePreviewKey === rawKey;
+                const cloneBusy = busyKey === cloneKey;
+                const clonePlaying = activePreviewKey === cloneKey;
+
+                return (
+                  <article
+                    key={voice.id}
+                    class={`voice-card${isDefault ? ' is-default' : ''}`}
+                  >
+                    <div class="voice-card__top">
+                      <div class="voice-avatar" aria-hidden="true">
+                        {voice.name.charAt(0)}
+                      </div>
+                      <div class="voice-card__body">
+                        <div class="voice-card__title-row">
+                          <span class="voice-card__name">{voice.name}</span>
+                          {isDefault ? (
+                            <span class="chip chip--accent">
+                              <StarIcon size={11} filled />
+                              全局默认
+                            </span>
+                          ) : null}
+                        </div>
+                        <div class="voice-card__meta">
+                          <span>
+                            {GENDER_LABEL[voice.gender]} · {AGE_LABEL[voice.ageGroup]}
+                          </span>
+                          <span class="dot-sep">
+                            {voice.durationSec > 0 ? `${voice.durationSec}s · ` : ''}
+                            {formatKb(voice.sizeBytes)}
+                          </span>
+                          <span class="dot-sep">
+                            {voice.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV'}
+                          </span>
+                        </div>
+                        {voice.tags.length > 0 ? (
+                          <div class="voice-card__tags">
+                            {voice.tags.map((tag) => (
+                              <span key={tag} class="chip">
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        aria-label={`删除音色「${voice.name}」`}
+                        onClick={() => setPendingDelete(voice)}
+                      >
+                        <TrashIcon size={16} />
+                      </button>
+                    </div>
+
+                    <div class="voice-card__actions">
+                      <button
+                        type="button"
+                        class="btn btn--ghost btn--sm"
+                        onClick={() => handleRawPreview(voice)}
+                      >
+                        {rawPlaying ? <StopIcon size={13} /> : <PlayIcon size={13} />}
+                        {rawPlaying ? '停原声' : '原声'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn--primary btn--sm"
+                        onClick={() => void runMimoTest(cloneKey, 'mimo_clone', voice)}
+                      >
+                        {clonePlaying ? <StopIcon size={13} /> : <SparklesIcon size={14} />}
+                        {cloneBusy ? '合成中…' : clonePlaying ? '停止试听' : 'MiMo 试听'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn--ghost btn--sm"
+                        onClick={() =>
+                          setGlobalDefaultClonedVoice(isDefault ? undefined : voice.id)
+                        }
+                      >
+                        <StarIcon size={13} filled={isDefault} />
+                        {isDefault ? '取消默认' : '设为默认'}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* 2. 小米 MiMo 三模型配置 */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">小米 MiMo 语音合成</h2>
+              <p class="settings-card__sub">
+                免费支持克隆（voiceclone）/ 文字捏声（voicedesign）/ 4 个中文预置
+              </p>
+            </div>
+          </div>
+
+          <div class="field-stack">
+            <label class="field">
+              <span class="field__label">API Key（仅存本机，不上传）</span>
+              <div class="input-with-btn">
+                <input
+                  type={showKey ? 'text' : 'password'}
+                  class="text-input"
+                  placeholder="填写小米 MiMo API Key"
+                  autoComplete="off"
+                  value={settings.mimo.apiKey}
+                  onInput={(event) =>
+                    updateAppSettings({ mimo: { apiKey: event.currentTarget.value } })
+                  }
+                />
+                <button
+                  type="button"
+                  class="icon-btn"
+                  aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
+                  onClick={() => setShowKey((prev) => !prev)}
+                >
+                  {showKey ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
+                </button>
+              </div>
+            </label>
+
+            <div class="field">
+              <span class="field__label">接口地址（Base URL，自动归一化防 404）</span>
+              <div class="pill-row">
+                {MIMO_BASE_URL_PRESETS.map((preset) => (
+                  <button
+                    key={preset.url}
+                    type="button"
+                    class={`pill${settings.mimo.baseUrl === preset.url ? ' is-active' : ''}`}
+                    onClick={() => updateAppSettings({ mimo: { baseUrl: preset.url } })}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="url"
+                class="text-input"
+                value={settings.mimo.baseUrl}
+                onInput={(event) =>
+                  updateAppSettings({ mimo: { baseUrl: event.currentTarget.value } })
+                }
+              />
+              <span class="field__hint">实际请求：{normalizedPreviewUrl}</span>
+            </div>
+
+            <div class="field">
+              <span class="field__label">鉴权请求头</span>
+              <div class="segmented">
+                <button
+                  type="button"
+                  class={`segmented__item${settings.mimo.authHeader === 'api-key' ? ' is-active' : ''}`}
+                  onClick={() => updateAppSettings({ mimo: { authHeader: 'api-key' } })}
+                >
+                  api-key（推荐）
+                </button>
+                <button
+                  type="button"
+                  class={`segmented__item${settings.mimo.authHeader === 'bearer' ? ' is-active' : ''}`}
+                  onClick={() => updateAppSettings({ mimo: { authHeader: 'bearer' } })}
+                >
+                  Authorization Bearer
+                </button>
+              </div>
+            </div>
+
+            <div class="field-grid">
+              <label class="field">
+                <span class="field__label">默认预置音色</span>
+                <select
+                  class="select-input"
+                  value={settings.mimo.defaultPresetVoice}
+                  onChange={(event) =>
+                    updateAppSettings({
+                      mimo: { defaultPresetVoice: event.currentTarget.value },
+                    })
+                  }
+                >
+                  {MIMO_PRESET_VOICES.map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {voice.label} · {voice.desc}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label class="field">
+                <span class="field__label">输出格式</span>
+                <select
+                  class="select-input"
+                  value={settings.mimo.outputFormat}
+                  onChange={(event) =>
+                    updateAppSettings({
+                      mimo: { outputFormat: event.currentTarget.value as 'mp3' | 'wav' },
+                    })
+                  }
+                >
+                  <option value="mp3">MP3（推荐 · 省空间）</option>
+                  <option value="wav">WAV（无损）</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span class="field__label">全局兜底风格指令（确保克隆 user 不为空）</span>
+              <input
+                type="text"
+                class="text-input"
+                placeholder={DEFAULT_GLOBAL_STYLE}
+                value={settings.mimo.globalStyle}
+                onInput={(event) =>
+                  updateAppSettings({ mimo: { globalStyle: event.currentTarget.value } })
+                }
+              />
+            </label>
+
+            <details class="advanced-box">
+              <summary>高级模型名与防限流节流参数（30 RPM / 429 冷却）</summary>
+              <div class="field-stack" style={{ marginTop: '10px' }}>
+                <label class="field">
+                  <span class="field__label">克隆模型（voiceclone）</span>
+                  <input
+                    type="text"
+                    class="text-input"
+                    value={settings.mimo.cloneModel}
+                    onInput={(event) =>
+                      updateAppSettings({ mimo: { cloneModel: event.currentTarget.value } })
+                    }
+                  />
+                </label>
+                <label class="field">
+                  <span class="field__label">文字捏声模型（voicedesign）</span>
+                  <input
+                    type="text"
+                    class="text-input"
+                    value={settings.mimo.designModel}
+                    onInput={(event) =>
+                      updateAppSettings({ mimo: { designModel: event.currentTarget.value } })
+                    }
+                  />
+                </label>
+                <label class="field">
+                  <span class="field__label">预置模型（preset）</span>
+                  <input
+                    type="text"
+                    class="text-input"
+                    value={settings.mimo.presetModel}
+                    onInput={(event) =>
+                      updateAppSettings({ mimo: { presetModel: event.currentTarget.value } })
+                    }
+                  />
+                </label>
+                <div class="field-grid">
+                  <label class="field">
+                    <span class="field__label">请求最小间隔 (ms)</span>
+                    <input
+                      type="number"
+                      class="text-input"
+                      min={0}
+                      max={10000}
+                      step={250}
+                      value={settings.mimo.minIntervalMs}
+                      onChange={(event) =>
+                        updateAppSettings({
+                          mimo: {
+                            minIntervalMs: Math.max(0, Math.round(Number(event.currentTarget.value) || 0)),
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">429 冷却秒数 (s)</span>
+                    <input
+                      type="number"
+                      class="text-input"
+                      min={10}
+                      max={300}
+                      step={10}
+                      value={settings.mimo.rateLimitCooldownSec}
+                      onChange={(event) =>
+                        updateAppSettings({
+                          mimo: {
+                            rateLimitCooldownSec: Math.max(
+                              10,
+                              Math.round(Number(event.currentTarget.value) || 90),
+                            ),
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div class="test-panel">
+              <label class="field">
+                <span class="field__label">
+                  文字捏声试听提示词（1–4 句白描声音本身，不写剧情与抽象词）
+                </span>
+                <textarea
+                  class="text-input text-area"
+                  rows={2}
+                  value={designSamplePrompt}
+                  onInput={(event) => setDesignSamplePrompt(event.currentTarget.value)}
+                />
+              </label>
+
+              <div class="test-panel__actions">
+                <button
+                  type="button"
+                  class="btn btn--ghost"
+                  onClick={() => void runMimoTest('preset', 'mimo_preset')}
+                >
+                  {activePreviewKey === 'preset' ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+                  {busyKey === 'preset'
+                    ? '合成中…'
+                    : activePreviewKey === 'preset'
+                      ? '停止预置试听'
+                      : '测试预置音色'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn--primary"
+                  onClick={() => void runMimoTest('design', 'mimo_design')}
+                >
+                  {activePreviewKey === 'design' ? (
+                    <StopIcon size={14} />
+                  ) : (
+                    <SparklesIcon size={15} />
+                  )}
+                  {busyKey === 'design'
+                    ? '捏声中…'
+                    : activePreviewKey === 'design'
+                      ? '停止捏声试听'
+                      : '测试文字捏声'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 3. 外观与播放偏好 */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <h2 class="settings-card__title">外观与播放偏好</h2>
+          </div>
+
+          <div class="field-stack">
+            <div class="field">
+              <span class="field__label">主题风格（Claude Desktop 温润编辑风）</span>
+              <div class="segmented">
+                <button
+                  type="button"
+                  class={`segmented__item${settings.theme === 'dark' ? ' is-active' : ''}`}
+                  onClick={() => updateAppSettings({ theme: 'dark' })}
+                >
+                  深色炭黑
+                </button>
+                <button
+                  type="button"
+                  class={`segmented__item${settings.theme === 'light' ? ' is-active' : ''}`}
+                  onClick={() => updateAppSettings({ theme: 'light' })}
+                >
+                  浅色宣纸
+                </button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field__label">正文剧本字体</span>
+              <div class="segmented">
+                <button
+                  type="button"
+                  class={`segmented__item${settings.readingFont === 'serif' ? ' is-active' : ''}`}
+                  onClick={() => updateAppSettings({ readingFont: 'serif' })}
+                >
+                  温润宋体
+                </button>
+                <button
+                  type="button"
+                  class={`segmented__item${settings.readingFont === 'sans' ? ' is-active' : ''}`}
+                  onClick={() => updateAppSettings({ readingFont: 'sans' })}
+                >
+                  简洁无衬线
+                </button>
+              </div>
+            </div>
+
+            <label class="switch-row">
+              <span>播放时保持屏幕常亮（Wake Lock）</span>
+              <input
+                type="checkbox"
+                checked={settings.playback.keepAwake}
+                onChange={(event) =>
+                  updateAppSettings({ playback: { keepAwake: event.currentTarget.checked } })
+                }
+              />
+            </label>
+
+            <label class="switch-row">
+              <span>显示跨页悬浮播放球</span>
+              <input
+                type="checkbox"
+                checked={settings.playback.floatingPill}
+                onChange={(event) =>
+                  updateAppSettings({ playback: { floatingPill: event.currentTarget.checked } })
+                }
+              />
+            </label>
+
+            <label class="switch-row">
+              <span>全书单音色通读（忽略角色分声）</span>
+              <input
+                type="checkbox"
+                checked={settings.playback.forceSingleVoice}
+                onChange={(event) =>
+                  updateAppSettings({
+                    playback: { forceSingleVoice: event.currentTarget.checked },
+                  })
+                }
+              />
+            </label>
+          </div>
+        </section>
+
+        {/* 4. 本地存储概览 */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">本机存储概览</h2>
+              <p class="settings-card__sub">全部书籍、克隆音色与音频缓存均保存在本机 IndexedDB</p>
+            </div>
+          </div>
+
+          <div class="stat-grid">
+            {stats.map((item) => (
+              <div key={item.name} class="stat-cell">
+                <span class="stat-cell__num">{item.count}</span>
+                <span class="stat-cell__label">{STORE_LABELS[item.name]}</span>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            class="btn btn--ghost btn--block"
+            onClick={() => {
+              void clearAllAudioCache().then(() => loadStats());
+            }}
+          >
+            清空全部音频缓存
+          </button>
+        </section>
+      </div>
+
+      <VoiceCloneSheet
+        open={sheetOpen}
+        hasGlobalDefault={Boolean(settings.globalDefaultClonedVoiceId)}
+        onClose={() => setSheetOpen(false)}
+      />
+
+      {pendingDelete ? (
+        <ConfirmDialog
+          title={`删除音色「${pendingDelete.name}」？`}
+          confirmText="删除"
+          danger
+          onConfirm={() => void confirmDeleteVoice()}
+          onCancel={() => setPendingDelete(null)}
+        >
+          该克隆参考音频将从本机移除；绑定该音色的角色后续会自动回退到默认或预置音色。
+        </ConfirmDialog>
+      ) : null}
+    </>
+  );
+}

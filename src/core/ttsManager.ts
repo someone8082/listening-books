@@ -54,6 +54,7 @@ export interface SpeakOutcome {
 
 const ENGINE_LABELS: Record<TtsEngine, string> = {
   mimo_clone: '小米 MiMo 克隆音色',
+  mimo_design: '小米 MiMo 文字捏声',
   mimo_preset: '小米 MiMo 预设音色',
   custom_tts: '自定义 TTS',
   system_tts: '系统离线音色',
@@ -88,6 +89,7 @@ export class TtsManager {
     return [
       { engine: 'system_tts', label: ENGINE_LABELS.system_tts, available: systemAvailable },
       { engine: 'mimo_clone', label: ENGINE_LABELS.mimo_clone, available: false, reason: MIMO_NOT_READY },
+      { engine: 'mimo_design', label: ENGINE_LABELS.mimo_design, available: false, reason: MIMO_NOT_READY },
       { engine: 'mimo_preset', label: ENGINE_LABELS.mimo_preset, available: false, reason: MIMO_NOT_READY },
       { engine: 'custom_tts', label: ENGINE_LABELS.custom_tts, available: false, reason: CUSTOM_NOT_READY },
     ];

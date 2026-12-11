@@ -3,21 +3,27 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   clearAudioCache,
   deleteBook,
+  deleteClonedVoice,
+  getAudioCache,
   getBook,
   getChapterByIndex,
+  getClonedVoice,
   getStoreStats,
   listBooks,
   listChapters,
   listCharacters,
+  listClonedVoices,
   openDb,
+  putAudioCache,
   putBook,
   putCharacter,
+  putClonedVoice,
   resetDbCacheForTest,
   saveBookWithChapters,
   updateReadingProgress,
   type StoreName,
 } from '../src/storage/db';
-import type { Book, Chapter, CharacterProfile } from '../src/types/models';
+import type { Book, Chapter, CharacterProfile, ClonedVoice } from '../src/types/models';
 
 const ALL_STORES: StoreName[] = [
   'books',
@@ -161,5 +167,52 @@ describe('存储统计', () => {
     await putBook(makeBook('b5'));
     await clearAudioCache();
     expect(await getBook('b5')).toBeDefined();
+  });
+});
+
+describe('克隆音色与音频缓存 CRUD', () => {
+  it('克隆音色写入、倒序列表、读取与删除', async () => {
+    const v1: ClonedVoice = {
+      id: 'v1',
+      name: '旧音色',
+      gender: 'male',
+      ageGroup: 'youth',
+      tags: ['旁白'],
+      defaultStyle: '自然朗读',
+      mimeType: 'audio/wav',
+      base64Data: 'UklGRg==',
+      durationSec: 10.5,
+      sizeBytes: 512000,
+      createdAt: 1000,
+    };
+    const v2: ClonedVoice = { ...v1, id: 'v2', name: '新音色', createdAt: 2000 };
+
+    await putClonedVoice(v1);
+    await putClonedVoice(v2);
+
+    const list = await listClonedVoices();
+    expect(list.map((v) => v.id)).toEqual(['v2', 'v1']);
+    expect((await getClonedVoice('v1'))?.name).toBe('旧音色');
+
+    await deleteClonedVoice('v1');
+    expect(await getClonedVoice('v1')).toBeUndefined();
+    expect((await listClonedVoices()).map((v) => v.id)).toEqual(['v2']);
+  });
+
+  it('音频缓存写入读取与清空', async () => {
+    await putAudioCache({
+      key: 'k1',
+      bookId: 'b1',
+      mimeType: 'audio/mpeg',
+      blob: new Blob([new Uint8Array([0x49, 0x44, 0x33])], { type: 'audio/mpeg' }),
+      sizeBytes: 3,
+      createdAt: 100,
+    });
+    const cached = await getAudioCache('k1');
+    expect(cached?.key).toBe('k1');
+    expect(cached?.sizeBytes).toBe(3);
+
+    await clearAudioCache();
+    expect(await getAudioCache('k1')).toBeUndefined();
   });
 });

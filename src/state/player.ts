@@ -204,10 +204,28 @@ async function speakCurrentLine(): Promise<void> {
   }
 }
 
+/** 判断当前引擎是否已加载指定章节（避免后台播放时重复重载打断） */
+export function isChapterLoaded(chapterId: string): boolean {
+  return playerEngine.getSnapshot().chapterId === chapterId;
+}
+
 /** 载入待朗读章节（不自动开始播放） */
-export function loadChapter(chapter: Chapter, startLineIndex = 0): void {
-  // 切章前先把旧章最后位置落盘，避免被新章的进度覆盖
-  persistProgressNow();
+export function loadChapter(
+  chapter: Chapter,
+  startLineIndex = 0,
+  options: { skipFlush?: boolean } = {},
+): void {
+  if (options.skipFlush) {
+    if (progressTimer !== null) {
+      clearTimeout(progressTimer);
+      progressTimer = null;
+    }
+    lastPersistedKey = `${chapter.id}:${startLineIndex}`;
+    observedKey = lastPersistedKey;
+  } else {
+    // 切章前先把旧章最后位置落盘，避免被新章的进度覆盖
+    persistProgressNow();
+  }
   bumpGeneration();
   playerEngine.loadChapter(chapter, startLineIndex);
   if (playerEngine.getSnapshot().sleepTimer.mode === 'duration') ensureTicker();

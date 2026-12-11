@@ -46,10 +46,15 @@ export function SpeedSeekSheet({
     if (applied !== seekStepSec) onSeekStepChange(applied);
   };
 
+  const handleClose = (): void => {
+    commitStepDraft();
+    onClose();
+  };
+
   if (!open) return null;
 
   return (
-    <div class="scrim scrim--bottom" role="presentation" onClick={onClose}>
+    <div class="scrim scrim--bottom" role="presentation" onClick={handleClose}>
       <div
         class="sheet"
         role="dialog"

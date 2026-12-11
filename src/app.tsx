@@ -6,6 +6,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { BookshelfPage } from './pages/BookshelfPage';
 import { BookDetailPage } from './pages/BookDetailPage';
 import { PlayerPage } from './pages/PlayerPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { TabBar, type TabKey } from './components/TabBar';
 import { FloatingPlayer } from './components/FloatingPlayer';
 import { ToastHost } from './components/Overlay';
@@ -53,25 +54,13 @@ export function App() {
         {tab === 'shelf' ? <BookshelfPage onNavigate={setTab} /> : null}
         {tab === 'book' ? <BookDetailPage onNavigate={setTab} /> : null}
         {tab === 'player' ? <PlayerPage onNavigate={setTab} /> : null}
-        {tab === 'settings' ? <UpcomingSettings /> : null}
+        {tab === 'settings' ? <SettingsPage /> : null}
       </main>
 
       <FloatingPlayer hidden={tab === 'player'} onOpen={() => setTab('player')} />
 
       <TabBar active={tab} onChange={setTab} />
       <ToastHost />
-    </div>
-  );
-}
-
-function UpcomingSettings() {
-  return (
-    <div class="placeholder">
-      <span class="placeholder__badge">阶段 2B</span>
-      <h2 class="empty-state__title">设置：克隆音色库与引擎</h2>
-      <p class="empty-state__desc">
-        上传或现场录制克隆音色、MiMo / 自定义 TTS / 系统离线 TTS 配置、存储管理，将在阶段 2B 接入。
-      </p>
     </div>
   );
 }

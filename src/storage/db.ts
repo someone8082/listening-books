@@ -3,7 +3,7 @@
  * 数据库：qinggu_tts_db v1 —— 对齐设计规格书 §4.2
  */
 
-import type { Book, Chapter, ClonedVoice, CharacterProfile } from '../types/models';
+import type { AudioCacheEntry, Book, Chapter, ClonedVoice, CharacterProfile } from '../types/models';
 
 export const DB_NAME = 'qinggu_tts_db';
 export const DB_VERSION = 1;
@@ -211,6 +211,45 @@ export async function listClonedVoices(): Promise<ClonedVoice[]> {
   return rows.sort((a, b) => b.createdAt - a.createdAt);
 }
 
+export async function getClonedVoice(id: string): Promise<ClonedVoice | undefined> {
+  const db = await openDb();
+  return wrapRequest<ClonedVoice | undefined>(
+    db.transaction('clonedVoices').objectStore('clonedVoices').get(id) as IDBRequest<
+      ClonedVoice | undefined
+    >,
+  );
+}
+
+export async function putClonedVoice(voice: ClonedVoice): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('clonedVoices', 'readwrite');
+  tx.objectStore('clonedVoices').put(voice);
+  await wrapTransaction(tx);
+}
+
+export async function deleteClonedVoice(id: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('clonedVoices', 'readwrite');
+  tx.objectStore('clonedVoices').delete(id);
+  await wrapTransaction(tx);
+}
+
+export async function getAudioCache(key: string): Promise<AudioCacheEntry | undefined> {
+  const db = await openDb();
+  return wrapRequest<AudioCacheEntry | undefined>(
+    db.transaction('audioCache').objectStore('audioCache').get(key) as IDBRequest<
+      AudioCacheEntry | undefined
+    >,
+  );
+}
+
+export async function putAudioCache(entry: AudioCacheEntry): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('audioCache', 'readwrite');
+  tx.objectStore('audioCache').put(entry);
+  await wrapTransaction(tx);
+}
+
 // ---------------------------------------------------------------------------
 // 存储统计与清理
 // ---------------------------------------------------------------------------
@@ -245,5 +284,12 @@ export async function clearAudioCacheByBook(bookId: string): Promise<void> {
   const db = await openDb();
   const tx = db.transaction('audioCache', 'readwrite');
   await deleteByIndex(tx.objectStore('audioCache').index('by_bookId'), bookId);
+  await wrapTransaction(tx);
+}
+
+export async function clearAllStores(): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction([...STORE_NAMES], 'readwrite');
+  for (const name of STORE_NAMES) tx.objectStore(name).clear();
   await wrapTransaction(tx);
 }

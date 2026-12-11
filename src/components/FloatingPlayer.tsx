@@ -4,7 +4,7 @@
 
 import { PauseIcon, PlayIcon, SoundWaveIcon } from './icons';
 import { pause, play, usePlayerSnapshot } from '../state/player';
-import { loadSettings } from '../storage/settings';
+import { useAppStore } from '../state/store';
 
 interface FloatingPlayerProps {
   /** 已在播放页时隐藏，避免遮挡甲板 */
@@ -14,7 +14,7 @@ interface FloatingPlayerProps {
 
 export function FloatingPlayer({ hidden, onOpen }: FloatingPlayerProps) {
   const snapshot = usePlayerSnapshot();
-  const enabled = loadSettings().playback.floatingPill;
+  const enabled = useAppStore((state) => state.settings.playback.floatingPill);
 
   if (!enabled || hidden) return null;
   if (snapshot.lines.length === 0) return null;

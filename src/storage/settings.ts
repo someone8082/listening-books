@@ -23,11 +23,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mimo: {
     apiKey: '',
     baseUrl: 'https://api.xiaomimimo.com/v1',
-    authHeader: 'bearer',
+    authHeader: 'api-key',
     cloneModel: 'mimo-v2.5-tts-voiceclone',
+    designModel: 'mimo-v2.5-tts-voicedesign',
     presetModel: 'mimo-v2.5-tts',
     defaultPresetVoice: 'mimo_default',
+    globalStyle: '自然、清晰地朗读',
     outputFormat: 'mp3',
+    minIntervalMs: 2000,
+    rateLimitCooldownSec: 90,
   },
   customTts: {
     enabled: false,
@@ -126,4 +130,10 @@ export function applyTheme(theme: 'dark' | 'light'): void {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', theme === 'dark' ? '#1C1B19' : '#FAF9F5');
+}
+
+/** 把阅读字体偏好写入 <html data-font="..."> */
+export function applyReadingFont(font: 'sans' | 'serif'): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.font = font;
 }

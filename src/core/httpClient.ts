@@ -1,0 +1,205 @@
+/**
+ * 统一外部 HTTP 请求层（AGENTS.md §6.4）
+ *
+ * 路由策略：
+ * 1. Android Capacitor 原生环境：走 CapacitorHttp.request() 直连外部 API（零 CORS）
+ * 2. Web 本地开发（vite dev）：外部域名走内置 /api/cors-proxy 中间件绕过浏览器 CORS
+ * 3. 其他环境 / 单元测试：走标准 fetch（支持依赖注入 transport）
+ *
+ * 重要约定：非 2xx（含 HTTP 429）不抛出网络异常，而是如实返回 status/headers/text，
+ * 交由上层协议模块显式区分 429 限流、401 鉴权与 5xx 瞬时错。
+ */
+
+export const LOCAL_CORS_PROXY_PATH = '/api/cors-proxy';
+
+export interface HttpRequest {
+  url: string;
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+}
+
+export interface HttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  text: string;
+}
+
+export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>;
+
+interface CapacitorHttpPluginLike {
+  request(options: {
+    url: string;
+    method: string;
+    headers?: Record<string, string>;
+    data?: unknown;
+    responseType?: 'text' | 'json';
+  }): Promise<{
+    status: number;
+    headers?: Record<string, string>;
+    data: unknown;
+  }>;
+}
+
+interface CapacitorGlobalLike {
+  isNativePlatform?: () => boolean;
+  Plugins?: {
+    CapacitorHttp?: CapacitorHttpPluginLike;
+  };
+}
+
+/**
+ * 归一化 OpenAI 兼容 Base URL：
+ * - 去除首尾空白与结尾斜杠
+ * - 剔除用户误粘贴的结尾 `/chat/completions`，杜绝双重拼接 404
+ */
+export function normalizeBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  return trimmed
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/+$/, '');
+}
+
+/** 拼接归一化后的 Base URL 与接口路径 */
+export function joinEndpoint(baseUrl: string, path: string): string {
+  const normalized = normalizeBaseUrl(baseUrl);
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  return `${normalized}${cleanPath}`;
+}
+
+/** 大小写无关读取响应头 */
+export function getHeader(headers: Record<string, string>, name: string): string | undefined {
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+/** 解析 Retry-After（支持秒数或 HTTP-date），非法则返回 null */
+export function parseRetryAfterSec(value: string | undefined, nowMs = Date.now()): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return Math.ceil(numeric);
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.max(0, Math.ceil((parsedDate - nowMs) / 1000));
+  }
+  return null;
+}
+
+function getCapacitorHttp(): CapacitorHttpPluginLike | null {
+  const cap = (globalThis as { Capacitor?: CapacitorGlobalLike }).Capacitor;
+  if (!cap?.isNativePlatform?.()) return null;
+  return cap.Plugins?.CapacitorHttp ?? null;
+}
+
+function isDevBrowserProxyEligible(url: string): boolean {
+  if (typeof window === 'undefined') return false;
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+    if (!isDev) return false;
+    return new URL(url).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function headersToRecord(headers: Headers): Record<string, string> {
+  const record: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    record[key.toLowerCase()] = value;
+  });
+  return record;
+}
+
+async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginLike): Promise<HttpResponse> {
+  if (req.signal?.aborted) {
+    throw new DOMException('请求已取消', 'AbortError');
+  }
+  let data: unknown = req.body;
+  if (typeof req.body === 'string' && (req.headers?.['Content-Type'] ?? '').includes('application/json')) {
+    try {
+      data = JSON.parse(req.body);
+    } catch {
+      data = req.body;
+    }
+  }
+  const response = await plugin.request({
+    url: req.url,
+    method: req.method ?? 'POST',
+    headers: req.headers,
+    data,
+    responseType: 'text',
+  });
+  const text =
+    typeof response.data === 'string'
+      ? response.data
+      : response.data == null
+        ? ''
+        : JSON.stringify(response.data);
+  const normalizedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(response.headers ?? {})) {
+    normalizedHeaders[k.toLowerCase()] = String(v);
+  }
+  return { status: response.status, headers: normalizedHeaders, text };
+}
+
+export const defaultHttpTransport: HttpTransport = async (req: HttpRequest): Promise<HttpResponse> => {
+  const capHttp = getCapacitorHttp();
+  if (capHttp) {
+    return capacitorTransport(req, capHttp);
+  }
+
+  const method = req.method ?? 'POST';
+  const headers: Record<string, string> = { ...(req.headers ?? {}) };
+  let targetUrl = req.url;
+
+  if (isDevBrowserProxyEligible(req.url)) {
+    targetUrl = LOCAL_CORS_PROXY_PATH;
+    headers['X-Proxy-Target'] = req.url;
+  }
+
+  const response = await fetch(targetUrl, {
+    method,
+    headers,
+    body: method === 'GET' ? undefined : req.body,
+    signal: req.signal,
+  });
+
+  const text = await response.text();
+  return {
+    status: response.status,
+    headers: headersToRecord(response.headers),
+    text,
+  };
+};
+
+export async function httpRequest(
+  request: HttpRequest,
+  transport: HttpTransport = defaultHttpTransport,
+): Promise<HttpResponse> {
+  return transport(request);
+}
+
+/** 脱敏请求头（用于诊断日志，严禁输出真实 API Key） */
+export function maskSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+  const masked: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === 'authorization' || lower === 'api-key' || lower === 'x-api-key') {
+      masked[key] = value.length <= 8 ? '***' : `${value.slice(0, 4)}***${value.slice(-4)}`;
+    } else {
+      masked[key] = value;
+    }
+  }
+  return masked;
+}
