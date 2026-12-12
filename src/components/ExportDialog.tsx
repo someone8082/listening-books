@@ -46,6 +46,8 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
     setDone(0);
     setCached(0);
     setMessage('');
+    // 上次冷却中途被取消时这里会残留旧秒数，重开必须清零
+    setCooldownSec(0);
 
     void (async () => {
       try {

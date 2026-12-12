@@ -11,6 +11,7 @@ import {
   formatRemaining,
   formatSeekStep,
   parseSeekStepDraft,
+  resolveRateChangeAction,
   resolveSeek,
 } from '../src/core/playerEngine';
 import type { Chapter } from '../src/types/models';
@@ -379,5 +380,31 @@ describe('PlayerEngine', () => {
     unsubscribe();
     engine.pause();
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('resolveRateChangeAction', () => {
+  it('音频已就绪时实时变速，不打断当前句', () => {
+    expect(
+      resolveRateChangeAction({ status: 'playing', audioAvailable: true, audioPending: false }),
+    ).toBe('in-place');
+  });
+
+  it('在线音色还在等合成时也不重启（开播时读最新倍速）', () => {
+    expect(
+      resolveRateChangeAction({ status: 'playing', audioAvailable: false, audioPending: true }),
+    ).toBe('in-place');
+  });
+
+  it('系统离线 TTS 只能重读本句', () => {
+    expect(
+      resolveRateChangeAction({ status: 'playing', audioAvailable: false, audioPending: false }),
+    ).toBe('restart');
+  });
+
+  it('未在播放时只更新设置', () => {
+    expect(
+      resolveRateChangeAction({ status: 'paused', audioAvailable: true, audioPending: false }),
+    ).toBe('noop');
   });
 });

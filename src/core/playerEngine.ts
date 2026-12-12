@@ -95,6 +95,26 @@ export function formatRate(rate: number): string {
   return `${text}x`;
 }
 
+/** 改倍速时的处理策略 */
+export type RateChangeAction = 'noop' | 'in-place' | 'restart';
+
+/**
+ * 决定改倍速时是「实时生效」还是「从本句开头重读」。
+ *
+ * - 音频元素已就绪：直接改 playbackRate，不打断
+ * - 在线音色还在等 MiMo 返回（audioPending）：也不重启，等开播时读最新倍速
+ * - 仅系统离线 TTS 才需要重读本句（它无法中途变速）
+ */
+export function resolveRateChangeAction(input: {
+  status: PlaybackStatus;
+  audioAvailable: boolean;
+  audioPending: boolean;
+}): RateChangeAction {
+  if (input.status !== 'playing') return 'noop';
+  if (input.audioAvailable || input.audioPending) return 'in-place';
+  return 'restart';
+}
+
 export function formatSeekStep(seconds: number, withSign = false): string {
   const safe = clampSeekStep(seconds);
   return `${withSign ? '+' : ''}${safe}s`;

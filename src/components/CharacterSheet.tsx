@@ -255,7 +255,9 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
             <span class="field__label">
               {engine === 'mimo_design'
                 ? '声音描述（1–4 句白描声音本身，捏声必填）'
-                : '声音设定（可选：语气 / 年龄 / 方言，会拼进指令）'}
+                : sceneMode === 'pure'
+                  ? '声音设定（纯原声模式不会下发；切到场景预设或自定义才生效）'
+                  : '声音设定（可选：语气 / 节奏 / 场景；会追加在场景文案之后，别写性别与音高）'}
             </span>
             <textarea
               class="text-input text-area"

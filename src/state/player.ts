@@ -17,6 +17,7 @@ import type {
 import {
   PlayerEngine,
   formatRate,
+  resolveRateChangeAction,
   type PlayerSnapshot,
   type SkipResult,
   type SleepTimerMode,
@@ -24,6 +25,7 @@ import {
 import { audioBackend } from '../core/audioBackend';
 import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
 import { mimoTtsClient, type MimoMode } from '../core/mimoTts';
+import { SynthesisHub } from '../core/synthesisHub';
 import { ttsManager } from '../core/ttsManager';
 import { requestWakeLock, type WakeLockHandle } from '../core/wakeLock';
 import { loadSettings, patchSettings } from '../storage/settings';
@@ -126,6 +128,11 @@ let controller: AbortController | null = null;
 let wakeLock: WakeLockHandle | null = null;
 let ticker: ReturnType<typeof setInterval> | null = null;
 let rateWarned = false;
+/**
+ * 当前句是否走音频链路（含「已发起请求、还在等 MiMo 返回」这段窗口）。
+ * 这段窗口里 audioBackend 尚不可用，但改倍速绝不能取消合成重启本句。
+ */
+let audioLineActive = false;
 
 // --- 阅读进度落盘（节流 1s，暂停 / 章末立即 flush） ---
 
@@ -169,6 +176,8 @@ playerEngine.subscribe((snapshot) => {
 
 function bumpGeneration(): void {
   generation += 1;
+  // 任何「换句 / 暂停 / 跳转」都意味着当前音频链路已被拆除
+  audioLineActive = false;
   controller?.abort();
   controller = null;
   ttsManager.cancel();
@@ -217,8 +226,8 @@ interface SynthesizeOptions {
 
 type SynthResult = { bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav' };
 
-/** 同 cacheKey 的在途合成去重，避免预取与正式播放对同一句发两次请求 */
-const inFlightSynthesis = new Map<string, Promise<SynthResult>>();
+/** 同 cacheKey 的在途合成共享（等待者计数，见 synthesisHub 注释） */
+const synthesisHub = new SynthesisHub<SynthResult>();
 
 function synthesizeLine(
   plan: VoicePlan,
@@ -250,42 +259,43 @@ function synthesizeLine(
     .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
 }
 
-function synthesizeOnce(
+/**
+ * 申请一次合成：命中在途请求则挂载为等待者，否则发起新请求。
+ * 调用方的 signal 只取消自己这一份等待，不会连带杀掉别人需要的请求。
+ */
+function requestSynthesis(
   key: string,
   plan: VoicePlan,
   line: ScriptLine,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   options: SynthesizeOptions = {},
 ): Promise<SynthResult> {
-  const existing = inFlightSynthesis.get(key);
-  if (existing) return existing;
+  return synthesisHub.request(key, (inner) => synthesizeLine(plan, line, inner, options), signal);
+}
 
-  const promise = synthesizeLine(plan, line, signal, options).finally(() => {
-    inFlightSynthesis.delete(key);
+function cacheKeyFor(plan: VoicePlan, line: ScriptLine): string {
+  return buildCacheKey({
+    engine: plan.engine,
+    voiceKey: plan.voiceKey,
+    style: plan.styleKey,
+    text: line.text,
   });
-  inFlightSynthesis.set(key, promise);
-  return promise;
 }
 
 /** 走 HTMLAudio：缓存命中零消耗，未命中现合成并回写缓存 */
 async function playLineWithAudio(
   plan: VoicePlan,
   line: ScriptLine,
-  rate: number,
+  lineIndex: number,
   startAtSec: number,
   aborter: AbortController,
 ): Promise<void> {
-  const key = buildCacheKey({
-    engine: plan.engine,
-    voiceKey: plan.voiceKey,
-    style: plan.styleKey,
-    text: line.text,
-  });
+  const key = cacheKeyFor(plan, line);
 
   let entry = await getCachedAudio(key);
   const cached = Boolean(entry);
   if (!entry) {
-    const result = await synthesizeOnce(key, plan, line, aborter.signal);
+    const result = await requestSynthesis(key, plan, line, aborter.signal);
     entry = await putCachedAudio({
       key,
       bookId: plan.bookId || 'unknown',
@@ -294,6 +304,10 @@ async function playLineWithAudio(
     });
   }
   if (aborter.signal.aborted) return;
+
+  // 当前句音频已就绪、即将出声，此时才排下一句的预取：
+  // 保证当前句永远先进入串行链，不会被预取抢队头，也不会被后续预取取消牵连
+  schedulePrefetch(lineIndex + 1);
 
   playerEngine.setSupportsPreciseSeek(true);
   playbackProgress.set({ positionSec: startAtSec, durationSec: null, engine: plan.engine, cached });
@@ -311,7 +325,9 @@ async function playLineWithAudio(
   aborter.signal.addEventListener('abort', onAbort, { once: true });
 
   try {
-    await audioBackend.play(entry.blob, { rate, startAtSec });
+    // 合成等待期间用户可能拖过倍速：开播时读最新值，而不是发起时捕获的旧值
+    const liveRate = playerEngine.getSnapshot().rate;
+    await audioBackend.play(entry.blob, { rate: liveRate, startAtSec });
   } finally {
     clearInterval(progressTimer);
     aborter.signal.removeEventListener('abort', onAbort);
@@ -319,50 +335,62 @@ async function playLineWithAudio(
   }
 }
 
-let prefetchAborter: AbortController | null = null;
+/** 在途预取任务：key → 该任务独占的取消句柄（不影响正在被播放复用的请求） */
+const prefetchTasks = new Map<string, AbortController>();
 
-/** 后台串行预取后续句子；失败（含 429）静默，真正播到时会重试并提示 */
+function cancelPrefetches(): void {
+  for (const controller of prefetchTasks.values()) controller.abort();
+  prefetchTasks.clear();
+}
+
+/**
+ * 后台串行预取后续句子。
+ * - 只提交「目标集合」内的任务；离开集合的预取立即取消，不再消耗配额
+ * - 失败（含 429 冷却与主动取消）静默，真正播到时会重试并提示
+ */
 function schedulePrefetch(fromIndex: number): void {
   const prefetchCount = Math.max(0, Math.min(3, loadSettings().playback.prefetchCount));
-  if (prefetchCount === 0) return;
-
   const snapshot = playerEngine.getSnapshot();
-  const targets = snapshot.lines.slice(fromIndex, fromIndex + prefetchCount);
-  if (targets.length === 0) return;
+  const wanted = new Map<string, { plan: VoicePlan; line: ScriptLine }>();
 
-  prefetchAborter?.abort();
-  const aborter = new AbortController();
-  prefetchAborter = aborter;
+  if (prefetchCount > 0) {
+    for (const line of snapshot.lines.slice(fromIndex, fromIndex + prefetchCount)) {
+      const plan = voiceResolver(line);
+      if (!engineToMode(plan.engine)) continue;
+      wanted.set(cacheKeyFor(plan, line), { plan, line });
+    }
+  }
 
-  void (async () => {
-    try {
-      for (const line of targets) {
-        if (aborter.signal.aborted) return;
-        const plan = voiceResolver(line);
-        if (!engineToMode(plan.engine)) continue;
-        const key = buildCacheKey({
-          engine: plan.engine,
-          voiceKey: plan.voiceKey,
-          style: plan.styleKey,
-          text: line.text,
-        });
-        if (await getCachedAudio(key)) continue;
-        const result = await synthesizeOnce(key, plan, line, aborter.signal, {
+  for (const [key, controller] of prefetchTasks) {
+    if (wanted.has(key)) continue;
+    controller.abort();
+    prefetchTasks.delete(key);
+  }
+
+  for (const [key, job] of wanted) {
+    if (prefetchTasks.has(key)) continue;
+    const controller = new AbortController();
+    prefetchTasks.set(key, controller);
+
+    void (async () => {
+      try {
+        if (await getCachedAudio(key)) return;
+        const result = await requestSynthesis(key, job.plan, job.line, controller.signal, {
           priority: 'batch',
         });
         await putCachedAudio({
           key,
-          bookId: plan.bookId || 'unknown',
+          bookId: job.plan.bookId || 'unknown',
           bytes: result.bytes,
           mimeType: result.mimeType,
         });
+      } catch {
+        // 预取失败不影响当前播放
+      } finally {
+        if (prefetchTasks.get(key) === controller) prefetchTasks.delete(key);
       }
-    } catch {
-      // 预取失败不影响当前播放
-    } finally {
-      if (prefetchAborter === aborter) prefetchAborter = null;
-    }
-  })();
+    })();
+  }
 }
 
 /** 导出用：取一句音频（缓存优先，未命中现合成并回写），走 batch 冷却策略 */
@@ -377,12 +405,7 @@ export async function synthesizeLineAudio(
     throw new Error('当前离线音色无法导出音频，请先为角色绑定 MiMo 克隆 / 预置音色');
   }
 
-  const key = buildCacheKey({
-    engine: plan.engine,
-    voiceKey: plan.voiceKey,
-    style: plan.styleKey,
-    text: line.text,
-  });
+  const key = cacheKeyFor(plan, line);
 
   const hit = await getCachedAudio(key);
   if (hit) {
@@ -390,7 +413,7 @@ export async function synthesizeLineAudio(
     return { bytes, mimeType: hit.mimeType as 'audio/mpeg' | 'audio/wav', cached: true };
   }
 
-  const result = await synthesizeOnce(key, plan, line, signal, {
+  const result = await requestSynthesis(key, plan, line, signal, {
     priority: 'batch',
     onRateLimitCooldown,
   });
@@ -408,7 +431,11 @@ export function seekWithinLine(ratio: number): void {
   if (!playerEngine.supportsPreciseSeek || !audioBackend.available) return;
   const duration = audioBackend.durationSec;
   if (duration <= 0) return;
-  audioBackend.seek(duration * Math.min(1, Math.max(0, ratio)));
+  const target = duration * Math.min(1, Math.max(0, ratio));
+  audioBackend.seek(target);
+  // 立刻回写进度：200ms 采样间隔会让点击后的 UI 明显滞后
+  const current = playbackProgress.get();
+  playbackProgress.set({ ...current, positionSec: target, durationSec: duration });
 }
 
 async function speakCurrentLine(startAtSec = 0): Promise<void> {
@@ -426,10 +453,11 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
 
   try {
     if (useAudio) {
-      // 先挂预取再去合成当前句：预取排在串行链后面，当前句一开播它就能继续吃满额度
-      schedulePrefetch(snapshot.lineIndex + 1);
-      await playLineWithAudio(plan, line, snapshot.rate, startAtSec, aborter);
+      // 合成等待期也属于「本条正在用音频链路」：此时改倍速不应重启本句
+      audioLineActive = true;
+      await playLineWithAudio(plan, line, snapshot.lineIndex, startAtSec, aborter);
     } else {
+      audioLineActive = false;
       playerEngine.setSupportsPreciseSeek(false);
       const outcome = await ttsManager.speak(
         {
@@ -467,6 +495,7 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
 
       // 切章后旧 speak 链已失效，重新起播下一章
       bumpGeneration();
+      cancelPrefetches();
       playerEngine.loadChapter(next.chapter, 0);
       playerEngine.play();
       notify(`已连播：${next.chapter.title}`, 'info');
@@ -485,7 +514,10 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     releaseWakeLock();
     notify(error instanceof Error ? error.message : '语音合成失败，请重试', 'error');
   } finally {
-    if (controller === aborter) controller = null;
+    if (controller === aborter) {
+      controller = null;
+      audioLineActive = false;
+    }
   }
 }
 
@@ -512,6 +544,8 @@ export function loadChapter(
     persistProgressNow();
   }
   bumpGeneration();
+  cancelPrefetches();
+  audioLineActive = false;
   playerEngine.loadChapter(chapter, startLineIndex);
   if (playerEngine.getSnapshot().sleepTimer.mode === 'duration') ensureTicker();
 }
@@ -531,6 +565,9 @@ export function play(): void {
 export function pause(): void {
   if (playerEngine.getSnapshot().status !== 'playing') return;
   bumpGeneration();
+  // 暂停后后台不应继续消耗合成额度
+  cancelPrefetches();
+  audioLineActive = false;
   audioBackend.stop();
   playerEngine.pause();
   persistProgressNow();
@@ -601,15 +638,20 @@ export function setRate(rate: number): number {
   const applied = playerEngine.setRate(rate);
   patchSettings({ playback: { rate: applied } });
 
-  if (playerEngine.getSnapshot().status === 'playing') {
-    if (audioBackend.available) {
-      // 音频后端可实时变速，绝不打断当前句
-      audioBackend.setRate(applied);
-    } else {
-      // 系统离线 TTS 无法中途变速，只能从本句开头按新倍速重读
-      bumpGeneration();
-      void speakCurrentLine();
-    }
+  const action = resolveRateChangeAction({
+    status: playerEngine.getSnapshot().status,
+    audioAvailable: audioBackend.available,
+    audioPending: audioLineActive,
+  });
+
+  if (action === 'in-place') {
+    // 音频链路可实时变速（含「合成中」窗口）：绝不打断当前句。
+    // 合成中的那句会在 audioBackend.play() 时读取最新倍速。
+    audioBackend.setRate(applied);
+  } else if (action === 'restart') {
+    // 系统离线 TTS 无法中途变速，只能从本句开头按新倍速重读
+    bumpGeneration();
+    void speakCurrentLine();
   }
   return applied;
 }
@@ -629,8 +671,8 @@ export function setSleepTimer(mode: SleepTimerMode, minutes?: number): void {
 export function releasePlaybackResources(): void {
   persistProgressNow();
   bumpGeneration();
-  prefetchAborter?.abort();
-  prefetchAborter = null;
+  cancelPrefetches();
+  audioLineActive = false;
   audioBackend.stop();
   releaseWakeLock();
   stopTicker();

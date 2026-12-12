@@ -37,6 +37,10 @@ class FakeAudioElement {
     this.listeners.set(type, listener);
   }
 
+  removeEventListener(type: string): void {
+    this.listeners.delete(type);
+  }
+
   emit(type: string): void {
     this.listeners.get(type)?.();
     this.listeners.delete(type);
@@ -128,5 +132,40 @@ describe('HtmlAudioBackend', () => {
     expect(element?.currentTime).toBe(10);
 
     backend.stop();
+  });
+
+  it('旧 play 的 loadedmetadata 定位不会串味到下一句', async () => {
+    const backend = new HtmlAudioBackend();
+    const first = backend.play(new Blob(['a']), { rate: 1, startAtSec: 4 });
+    // 元数据还没加载就切句：监听必须被摘掉
+    backend.stop();
+    await first;
+
+    const second = backend.play(new Blob(['b']), { rate: 1 });
+    const element = FakeAudioElement.instances[0];
+    element.readyState = 1;
+    element.emit('loadedmetadata');
+
+    expect(element.currentTime).toBe(0);
+
+    element.onended?.();
+    await second;
+  });
+
+  it('并发 play 时旧调用的 finally 不会清掉新句的 src', async () => {
+    let seq = 0;
+    URL.createObjectURL = () => `blob:${(seq += 1)}`;
+
+    const backend = new HtmlAudioBackend();
+    const first = backend.play(new Blob(['a']), { rate: 1 });
+    const second = backend.play(new Blob(['b']), { rate: 1 });
+
+    await first;
+    const element = FakeAudioElement.instances[0];
+    expect(element?.src).toBe('blob:2');
+    expect(backend.available).toBe(true);
+
+    element?.onended?.();
+    await second;
   });
 });

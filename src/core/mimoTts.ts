@@ -63,10 +63,22 @@ export const CLONE_SCENE_OPTIONS: readonly CloneSceneOption[] = [
 ];
 
 /** 场景 → 实际下发的 user 指令（pure 返回空串） */
-export function resolveCloneScenePrompt(mode: CloneSceneMode, customStyle = ''): string {
+/**
+ * 场景提示词。
+ * - pure：不发 user 指令
+ * - custom：用自定义文案（缺省回落到音色默认文案）
+ * - 预设：导演式文案 + 角色补充设定（只追加，不覆盖音色本体描述）
+ */
+export function resolveCloneScenePrompt(
+  mode: CloneSceneMode,
+  customStyle = '',
+  extraStyle = '',
+): string {
   if (mode === 'pure') return '';
-  if (mode === 'custom') return customStyle.trim();
-  return CLONE_SCENE_PRESETS[mode];
+  const extra = extraStyle.trim();
+  if (mode === 'custom') return customStyle.trim() || extra;
+  const preset = CLONE_SCENE_PRESETS[mode];
+  return extra && !preset.includes(extra) ? `${preset}。${extra}` : preset;
 }
 
 export const MIMO_BASE_URL_PRESETS = [
@@ -279,7 +291,11 @@ export function buildMimoPayload(
       sceneMode === 'pure'
         ? ''
         : composeUserContent({
-            roleStyle: resolveCloneScenePrompt(sceneMode, request.roleStyle || voice.defaultStyle),
+            roleStyle: resolveCloneScenePrompt(
+              sceneMode,
+              request.roleStyle || voice.defaultStyle,
+              request.roleStyle,
+            ),
             directingHint: request.directingHint,
             globalStyle: settings.globalStyle,
           });

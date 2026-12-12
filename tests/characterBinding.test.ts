@@ -219,6 +219,45 @@ describe('resolveVoiceForLine', () => {
     expect(after.voiceKey).not.toBe(before.voiceKey);
   });
 
+  it('单句 directingHint 会透传并进入缓存键', () => {
+    const base = {
+      book: makeBook(),
+      characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+      clonedVoices: voices,
+      settings: makeSettings(),
+    };
+    const plain = resolveVoiceForLine({ ...base, line: makeLine('c1') });
+    const hinted = resolveVoiceForLine({
+      ...base,
+      line: { ...makeLine('c1'), directingHint: '压低声音，放慢' },
+    });
+
+    expect(plain.directingHint).toBeUndefined();
+    expect(hinted.directingHint).toBe('压低声音，放慢');
+    expect(hinted.styleKey).not.toBe(plain.styleKey);
+  });
+
+  it('音色默认场景 / 全局风格 / 输出格式变化都会让缓存键失效', () => {
+    const character = makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' });
+    const resolve = (settings: AppSettings, withScene = false) =>
+      resolveVoiceForLine({
+        line: makeLine('c1'),
+        book: makeBook(),
+        characters: [narrator, character],
+        // 未在角色上覆盖场景 → 实际生效的是音色自身的默认场景
+        clonedVoices: [
+          voices[0] as ClonedVoice,
+          withScene ? { ...(voices[1] as ClonedVoice), styleMode: 'dialogue' } : (voices[1] as ClonedVoice),
+        ],
+        settings,
+      });
+
+    const base = resolve(makeSettings());
+    expect(resolve(makeSettings(), true).styleKey).not.toBe(base.styleKey);
+    expect(resolve(makeSettings({ globalStyle: '压低声音' })).styleKey).not.toBe(base.styleKey);
+    expect(resolve(makeSettings({ outputFormat: 'wav' })).styleKey).not.toBe(base.styleKey);
+  });
+
   it('文字捏声角色用声音设定作为 designPrompt', () => {
     const resolved = resolveVoiceForLine({
       line: makeLine('c1'),

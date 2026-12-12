@@ -68,35 +68,52 @@ export class HtmlAudioBackend {
     const url = URL.createObjectURL(blob);
     this.objectUrl = url;
     const element = this.ensureElement();
+    // 元素是复用单例：先清 src 再赋新值，避免上一次已撤销的 URL 干扰元数据
+    element.removeAttribute('src');
     element.src = url;
     element.playbackRate = clamp(options.rate, 0.5, 3);
+
+    const self = this;
 
     try {
       await new Promise<void>((resolve, reject) => {
         let settled = false;
+        /** 本次 play 注册的 loadedmetadata 监听（stop / 结算时必须摘除，否则会串味到下一句） */
+        let seekListener: (() => void) | null = null;
 
-        const cleanup = (): void => {
+        function cleanup(): void {
           element.onended = null;
           element.onerror = null;
-          this.pendingResolve = null;
-        };
+          if (seekListener) {
+            element.removeEventListener('loadedmetadata', seekListener);
+            seekListener = null;
+          }
+          // 只清理自己挂的结算句柄，避免旧 play 的 finally 抹掉新 play 的
+          if (self.pendingResolve === settleFromStop) self.pendingResolve = null;
+        }
 
-        const settle = (error?: Error): void => {
+        function settle(error?: Error): void {
           if (settled) return;
           settled = true;
           cleanup();
           if (error) reject(error);
           else resolve();
-        };
+        }
 
-        this.pendingResolve = () => settle();
+        /** stop() 通过它结算：按「正常结束」返回，让调用方 finally 照常清理 */
+        function settleFromStop(): void {
+          settle();
+        }
+
+        self.pendingResolve = settleFromStop;
 
         element.onended = () => settle();
         element.onerror = () => settle(new Error('音频播放失败，可能是格式不受支持'));
 
         const startAt = options.startAtSec ?? 0;
         if (startAt > 0) {
-          const applySeek = (): void => {
+          seekListener = (): void => {
+            seekListener = null;
             try {
               element.currentTime = startAt;
             } catch {
@@ -104,8 +121,8 @@ export class HtmlAudioBackend {
             }
           };
           // readyState === 0 时直接赋值会被浏览器忽略，必须等元数据
-          if (element.readyState >= 1) applySeek();
-          else element.addEventListener('loadedmetadata', applySeek, { once: true });
+          if (element.readyState >= 1) seekListener();
+          else element.addEventListener('loadedmetadata', seekListener, { once: true });
         }
 
         element.play().catch((error: unknown) => {
@@ -113,10 +130,11 @@ export class HtmlAudioBackend {
         });
       });
     } finally {
-      this.releaseUrl();
-      if (this.element) {
-        this.element.removeAttribute('src');
-        this.element.load();
+      // 只有仍持有本次 Blob 时才清理：并发 play() 时旧调用的 finally 不能清掉新句的 src
+      if (this.objectUrl === url) {
+        this.releaseUrl();
+        element.removeAttribute('src');
+        element.load();
       }
     }
   }
@@ -152,6 +170,10 @@ export class HtmlAudioBackend {
     this.pendingResolve = null;
     resolve?.();
     this.releaseUrl();
+    if (element) {
+      element.removeAttribute('src');
+      element.load();
+    }
   }
 
   private releaseUrl(): void {

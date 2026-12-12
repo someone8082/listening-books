@@ -47,6 +47,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const loading = useAppStore((state) => state.chaptersLoading);
   const characters = useAppStore((state) => state.characters);
   const clonedVoices = useAppStore((state) => state.clonedVoices);
+  const forceSingleVoice = useAppStore((state) => state.settings.playback.forceSingleVoice);
+  // 设置页的全局单音色开关会覆盖书籍级设置，角标必须跟着显示真实生效的模式
+  const singleVoice = book ? book.castMode === 'single' || forceSingleVoice : false;
 
   const [view, setView] = useState<'chapters' | 'cast'>('chapters');
   const [previewChapter, setPreviewChapter] = useState<Chapter | null>(null);
@@ -144,7 +147,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
             <div class="book-hero__chips">
               <span class="chip chip--accent">
                 <span class="chip__dot" />
-                {book.castMode === 'single' ? '单音色通读' : '多人配音'}
+                {singleVoice ? '单音色通读' : '多人配音'}
               </span>
               <span class="chip">
                 <span class="chip__dot" style={{ background: 'var(--warning)' }} />
@@ -261,9 +264,11 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 </button>
               </div>
               <p class="sheet__hint">
-                {book.castMode === 'single'
-                  ? '全书统一使用书籍默认克隆音色，角色绑定暂不生效。'
-                  : '旁白与各角色分别绑定音色；未指派的台词自动归旁白。'}
+                {forceSingleVoice
+                  ? '设置页已开启「全书单音色通读」，此处的多人配音开关暂不生效。'
+                  : book.castMode === 'single'
+                    ? '全书统一使用书籍默认克隆音色，角色绑定暂不生效。'
+                    : '旁白与各角色分别绑定音色；未指派的台词自动归旁白。'}
               </p>
             </div>
 
