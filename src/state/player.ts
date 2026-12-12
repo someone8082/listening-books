@@ -200,6 +200,8 @@ function ensureTicker(): void {
     const { fired } = playerEngine.tick();
     if (!fired) return;
     bumpGeneration();
+    // 定时关闭：后台预取不再需要，立即释放以节省额度
+    cancelPrefetches();
     releaseWakeLock();
     notify('定时关闭已到，播放已暂停', 'info');
     stopTicker();
@@ -598,6 +600,8 @@ export function prev(): void {
 export function jumpToLine(index: number): void {
   const wasPlaying = playerEngine.getSnapshot().status === 'playing';
   bumpGeneration();
+  // 任意跳句：原位置的预取目标已失效，先释放再开播，避免新句排到旧预取之后
+  cancelPrefetches();
   playerEngine.goToLine(index);
   if (wasPlaying) void speakCurrentLine();
 }
@@ -624,11 +628,14 @@ export function skipBy(deltaSec: number, positionSec = 0): SkipResult {
     }
 
     bumpGeneration();
+    // 跨句跳转（含大幅快进/回退）：旧预取队列已失效，先释放
+    cancelPrefetches();
     if (wasPlaying) void speakCurrentLine(result.plan.offsetSec);
     return result;
   }
 
   bumpGeneration();
+  cancelPrefetches();
   const result = playerEngine.skip(deltaSec, [], positionSec);
   if (wasPlaying) void speakCurrentLine();
   return result;

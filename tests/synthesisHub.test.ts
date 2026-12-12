@@ -121,9 +121,9 @@ describe('SynthesisHub', () => {
     controller.abort();
 
     await expect(hub.request('k', start, controller.signal)).rejects.toThrow('请求已取消');
-    // 任务被立即清理，不会留下空跑的在途请求
+    // 预取消的 signal 不进链：既不创建任务，也不启动底层请求
     expect(hub.inFlightCount).toBe(0);
-    expect(started).toBe(1);
+    expect(started).toBe(0);
   });
 
   it('cancelAll 中止全部在途任务', async () => {

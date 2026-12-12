@@ -38,6 +38,11 @@ export class SynthesisHub<T> {
    * 每个调用方的 signal 只影响自己这一份等待。
    */
   request(key: string, start: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    // 调用方 signal 已取消：直接拒绝，既不创建任务也不启动底层请求（省一次额度）
+    if (signal?.aborted) {
+      return Promise.reject(abortError());
+    }
+
     let task = this.tasks.get(key);
     if (!task) {
       const controller = new AbortController();
@@ -71,10 +76,6 @@ export class SynthesisHub<T> {
         reject(abortError());
       };
 
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
       signal?.addEventListener('abort', onAbort, { once: true });
 
       current.promise.then(
