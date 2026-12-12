@@ -4,6 +4,7 @@ import {
   joinForSpeech,
   lineAtRatio,
   lineStartRatio,
+  resolveSegmentSkip,
   segmentIndexOf,
   type LineSegment,
 } from '../src/core/segmentPlanner';
@@ -116,5 +117,59 @@ describe('段内行映射', () => {
     expect(lineAtRatio(seg, 0.34)).toBe(4); // 5.1 → 第2句
     expect(lineAtRatio(seg, 0.7)).toBe(5);
     expect(lineAtRatio(seg, 1)).toBe(5);
+  });
+});
+
+describe('resolveSegmentSkip 段内秒级快进/快退', () => {
+  const segA: LineSegment = {
+    startIndex: 0,
+    endIndex: 4,
+    lines: [],
+    text: '',
+    charCounts: [1, 1, 1, 1, 1],
+    totalChars: 5,
+  };
+  const segB: LineSegment = {
+    startIndex: 5,
+    endIndex: 9,
+    lines: [],
+    text: '',
+    charCounts: [1, 1, 1, 1, 1],
+    totalChars: 5,
+  };
+  const segments = [segA, segB];
+
+  it('段内正向/负向原地 seek（不跨段）', () => {
+    const fwd = resolveSegmentSkip({ segments, segmentIndex: 0, positionSec: 10, deltaSec: 5, durationSec: 30 });
+    expect(fwd.kind).toBe('seek');
+    expect(fwd.seekSec).toBe(15);
+    const back = resolveSegmentSkip({ segments, segmentIndex: 0, positionSec: 28, deltaSec: -5, durationSec: 30 });
+    expect(back.kind).toBe('seek');
+    expect(back.seekSec).toBe(23);
+  });
+
+  it('前越段末 → 跨到下一段起点并携带溢出秒', () => {
+    const p = resolveSegmentSkip({ segments, segmentIndex: 0, positionSec: 28, deltaSec: 5, durationSec: 30 });
+    expect(p.kind).toBe('next-segment');
+    expect(p.targetLineIndex).toBe(segB.startIndex);
+    expect(p.offsetSec).toBe(3);
+  });
+
+  it('末段前越 → end（停在段末）', () => {
+    const p = resolveSegmentSkip({ segments, segmentIndex: 1, positionSec: 28, deltaSec: 5, durationSec: 30 });
+    expect(p.kind).toBe('end');
+    expect(p.targetLineIndex).toBe(segB.endIndex);
+  });
+
+  it('后越段首 → 跨回上一段末句', () => {
+    const p = resolveSegmentSkip({ segments, segmentIndex: 1, positionSec: 2, deltaSec: -5, durationSec: 30 });
+    expect(p.kind).toBe('prev-segment');
+    expect(p.targetLineIndex).toBe(segA.endIndex);
+  });
+
+  it('首段后越 → 回到段首 0s', () => {
+    const p = resolveSegmentSkip({ segments, segmentIndex: 0, positionSec: 2, deltaSec: -5, durationSec: 30 });
+    expect(p.kind).toBe('seek');
+    expect(p.seekSec).toBe(0);
   });
 });

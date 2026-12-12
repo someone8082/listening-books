@@ -90,6 +90,7 @@ export class HtmlAudioBackend {
             element.removeEventListener('loadedmetadata', seekListener);
             seekListener = null;
           }
+          element.muted = false;
           // 只清理自己挂的结算句柄，避免旧 play 的 finally 抹掉新 play 的
           if (self.pendingResolve === settleFromStop) self.pendingResolve = null;
         }
@@ -114,7 +115,8 @@ export class HtmlAudioBackend {
 
         const startAt = options.startAtSec ?? 0;
         const startFraction = options.startAtFraction ?? 0;
-        if (startAt > 0 || startFraction > 0) {
+        const needsSeek = startAt > 0 || startFraction > 0;
+        if (needsSeek) {
           seekListener = (): void => {
             seekListener = null;
             try {
@@ -126,12 +128,16 @@ export class HtmlAudioBackend {
               }
             } catch {
               // 极短音频可能无法定位到末尾，忽略
+            } finally {
+              element.muted = false;
             }
           };
           // readyState === 0 时直接赋值会被浏览器忽略，必须等元数据
           if (element.readyState >= 1) seekListener();
           else element.addEventListener('loadedmetadata', seekListener, { once: true });
         }
+        // 段内中途起播：元数据就绪前先静音，避免漏出段首几十毫秒声音（保留用户手势不触发 autoplay 拦截）
+        if (needsSeek && element.readyState < 1) element.muted = true;
 
         element.play().catch((error: unknown) => {
           settle(error instanceof Error ? error : new Error('音频播放被浏览器拒绝'));
@@ -172,6 +178,7 @@ export class HtmlAudioBackend {
       element.pause();
       element.onended = null;
       element.onerror = null;
+      element.muted = false;
     }
     // 主动结束挂起的 play()，让调用方 finally 正常清理定时器与进度 store
     const resolve = this.pendingResolve;

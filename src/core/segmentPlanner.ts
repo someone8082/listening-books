@@ -136,3 +136,65 @@ export function lineAtRatio(segment: LineSegment, ratio: number): number {
   }
   return segment.endIndex;
 }
+
+export type SegmentSkipKind = 'seek' | 'next-segment' | 'prev-segment' | 'end' | 'noop';
+
+export interface SegmentSkipPlan {
+  kind: SegmentSkipKind;
+  /** kind === 'seek'：当前段内目标播放秒数 */
+  seekSec: number;
+  /** 跨段 / 到末段时：目标行下标（跨段为下一段首句 / 上一段末句） */
+  targetLineIndex: number;
+  /** kind === 'next-segment'：溢出到下一段的起播秒数 */
+  offsetSec: number;
+}
+
+/**
+ * 合并段内的秒级快进 / 快退落点计算（纯函数）。
+ *
+ * 按「段边界」而非「单句」结算，避免把整段时长误当成单句时长导致的跳错/倒退：
+ * - 段内：[0, duration) 原地 seek
+ * - 前越（pos+delta ≥ duration）：跨到下一段起点（末段则到段末）
+ * - 后越（pos+delta < 0）：跨回上一段末句（首段则回到段首 0s）
+ */
+export function resolveSegmentSkip(input: {
+  segments: readonly LineSegment[];
+  segmentIndex: number;
+  positionSec: number;
+  deltaSec: number;
+  durationSec: number;
+}): SegmentSkipPlan {
+  const { segments, durationSec } = input;
+  const pos = Math.max(0, input.positionSec);
+  const idx = Math.min(Math.max(0, input.segmentIndex), Math.max(0, segments.length - 1));
+  const current = segments[idx];
+
+  if (!current || !Number.isFinite(input.deltaSec) || input.deltaSec === 0 || durationSec <= 0) {
+    return { kind: 'seek', seekSec: pos, targetLineIndex: current?.startIndex ?? 0, offsetSec: 0 };
+  }
+
+  const target = pos + input.deltaSec;
+
+  if (target >= 0 && target < durationSec) {
+    return { kind: 'seek', seekSec: target, targetLineIndex: current.startIndex, offsetSec: 0 };
+  }
+
+  if (target >= durationSec) {
+    const overflow = target - durationSec;
+    if (idx + 1 < segments.length) {
+      return {
+        kind: 'next-segment',
+        seekSec: 0,
+        targetLineIndex: segments[idx + 1].startIndex,
+        offsetSec: overflow,
+      };
+    }
+    return { kind: 'end', seekSec: durationSec, targetLineIndex: current.endIndex, offsetSec: 0 };
+  }
+
+  // target < 0
+  if (idx > 0) {
+    return { kind: 'prev-segment', seekSec: 0, targetLineIndex: segments[idx - 1].endIndex, offsetSec: 0 };
+  }
+  return { kind: 'seek', seekSec: 0, targetLineIndex: current.startIndex, offsetSec: 0 };
+}
