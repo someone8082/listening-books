@@ -7,7 +7,13 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { Chapter } from '../types/models';
+import type {
+  Chapter,
+  CloneSceneMode,
+  ClonedVoice,
+  ScriptLine,
+  TtsEngine,
+} from '../types/models';
 import {
   PlayerEngine,
   formatRate,
@@ -15,9 +21,13 @@ import {
   type SkipResult,
   type SleepTimerMode,
 } from '../core/playerEngine';
+import { audioBackend } from '../core/audioBackend';
+import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
+import { mimoTtsClient, type MimoMode } from '../core/mimoTts';
 import { ttsManager } from '../core/ttsManager';
 import { requestWakeLock, type WakeLockHandle } from '../core/wakeLock';
 import { loadSettings, patchSettings } from '../storage/settings';
+import { createStore } from './signal';
 
 export type PlayerNotifyKind = 'info' | 'success' | 'error';
 type Notifier = (text: string, kind?: PlayerNotifyKind) => void;
@@ -40,6 +50,58 @@ export function setProgressSink(fn: ProgressSink): void {
 /** 由 store 注入：返回下一章（最后一章返回 null） */
 export function setChapterAdvanceHandler(fn: ChapterAdvanceHandler): void {
   advanceHandler = fn;
+}
+
+// ---------------------------------------------------------------------------
+// 每句的配音计划（由 store 依据角色绑定与设置解析）
+// ---------------------------------------------------------------------------
+
+export interface VoicePlan {
+  engine: TtsEngine;
+  bookId: string;
+  clonedVoice?: ClonedVoice;
+  presetVoice?: string;
+  designPrompt?: string;
+  /** 角色级场景覆盖 */
+  sceneMode?: CloneSceneMode;
+  /** 缓存键：音色标识（克隆 id / 预设名 / 捏声文案） */
+  voiceKey: string;
+  /** 缓存键：风格标识 */
+  styleKey: string;
+}
+
+type VoiceResolver = (line: ScriptLine) => VoicePlan;
+
+let voiceResolver: VoiceResolver = () => ({
+  engine: 'system_tts',
+  bookId: '',
+  voiceKey: 'system',
+  styleKey: '',
+});
+
+export function setVoiceResolver(fn: VoiceResolver): void {
+  voiceResolver = fn;
+}
+
+/** 句内播放进度（独立 store，避免 100ms 级刷新重渲染整页句子列表） */
+export interface PlaybackProgress {
+  positionSec: number;
+  durationSec: number | null;
+  engine: TtsEngine | null;
+  cached: boolean;
+}
+
+export const playbackProgress = createStore<PlaybackProgress>({
+  positionSec: 0,
+  durationSec: null,
+  engine: null,
+  cached: false,
+});
+
+export function usePlaybackProgress(): PlaybackProgress {
+  const [value, setValue] = useState<PlaybackProgress>(() => playbackProgress.get());
+  useEffect(() => playbackProgress.subscribe(() => setValue(playbackProgress.get())), []);
+  return value;
 }
 
 function notify(text: string, kind: PlayerNotifyKind = 'info'): void {
@@ -137,7 +199,167 @@ function stopTicker(): void {
   ticker = null;
 }
 
-async function speakCurrentLine(): Promise<void> {
+function engineToMode(engine: TtsEngine): MimoMode | null {
+  if (engine === 'mimo_clone') return 'mimo_clone';
+  if (engine === 'mimo_design') return 'mimo_design';
+  if (engine === 'mimo_preset') return 'mimo_preset';
+  return null;
+}
+
+async function synthesizeLine(
+  plan: VoicePlan,
+  text: string,
+  signal: AbortSignal,
+): Promise<{ bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav' }> {
+  const mode = engineToMode(plan.engine);
+  if (!mode) throw new Error('当前音色不支持在线合成');
+  const result = await mimoTtsClient.synthesize(
+    {
+      mode,
+      text,
+      clonedVoice: plan.clonedVoice,
+      presetVoice: plan.presetVoice,
+      designPrompt: plan.designPrompt,
+      sceneMode: plan.sceneMode,
+      priority: 'realtime',
+      signal,
+    },
+    loadSettings().mimo,
+  );
+  return { bytes: result.bytes, mimeType: result.mimeType };
+}
+
+/** 走 HTMLAudio：缓存命中零消耗，未命中现合成并回写缓存 */
+async function playLineWithAudio(
+  plan: VoicePlan,
+  text: string,
+  rate: number,
+  startAtSec: number,
+  aborter: AbortController,
+): Promise<void> {
+  const key = buildCacheKey({
+    engine: plan.engine,
+    voiceKey: plan.voiceKey,
+    style: plan.styleKey,
+    text,
+  });
+
+  let entry = await getCachedAudio(key);
+  const cached = Boolean(entry);
+  if (!entry) {
+    const result = await synthesizeLine(plan, text, aborter.signal);
+    entry = await putCachedAudio({
+      key,
+      bookId: plan.bookId || 'unknown',
+      bytes: result.bytes,
+      mimeType: result.mimeType,
+    });
+  }
+  if (aborter.signal.aborted) return;
+
+  playerEngine.setSupportsPreciseSeek(true);
+  playbackProgress.set({ positionSec: startAtSec, durationSec: null, engine: plan.engine, cached });
+
+  const progressTimer = setInterval(() => {
+    playbackProgress.set({
+      positionSec: audioBackend.positionSec,
+      durationSec: audioBackend.durationSec || null,
+      engine: plan.engine,
+      cached,
+    });
+  }, 200);
+
+  const onAbort = (): void => audioBackend.stop();
+  aborter.signal.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    await audioBackend.play(entry.blob, { rate, startAtSec });
+  } finally {
+    clearInterval(progressTimer);
+    aborter.signal.removeEventListener('abort', onAbort);
+    playbackProgress.set({ positionSec: 0, durationSec: null, engine: null, cached: false });
+  }
+}
+
+let prefetchAborter: AbortController | null = null;
+
+/** 后台串行预取后续句子；失败（含 429）静默，真正播到时会重试并提示 */
+function schedulePrefetch(fromIndex: number): void {
+  const prefetchCount = Math.max(0, Math.min(3, loadSettings().playback.prefetchCount));
+  if (prefetchCount === 0) return;
+
+  const snapshot = playerEngine.getSnapshot();
+  const targets = snapshot.lines.slice(fromIndex, fromIndex + prefetchCount);
+  if (targets.length === 0) return;
+
+  prefetchAborter?.abort();
+  const aborter = new AbortController();
+  prefetchAborter = aborter;
+
+  void (async () => {
+    try {
+      for (const line of targets) {
+        if (aborter.signal.aborted) return;
+        const plan = voiceResolver(line);
+        if (!engineToMode(plan.engine)) continue;
+        const key = buildCacheKey({
+          engine: plan.engine,
+          voiceKey: plan.voiceKey,
+          style: plan.styleKey,
+          text: line.text,
+        });
+        if (await getCachedAudio(key)) continue;
+        const result = await synthesizeLine(plan, line.text, aborter.signal);
+        await putCachedAudio({
+          key,
+          bookId: plan.bookId || 'unknown',
+          bytes: result.bytes,
+          mimeType: result.mimeType,
+        });
+      }
+    } catch {
+      // 预取失败不影响当前播放
+    } finally {
+      if (prefetchAborter === aborter) prefetchAborter = null;
+    }
+  })();
+}
+
+/** 导出用：取一句音频（缓存优先，未命中现合成并回写） */
+export async function synthesizeLineAudio(
+  line: ScriptLine,
+  signal: AbortSignal,
+): Promise<{ bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav'; cached: boolean }> {
+  const plan = voiceResolver(line);
+  const mode = engineToMode(plan.engine);
+  if (!mode) {
+    throw new Error('当前离线音色无法导出音频，请先为角色绑定 MiMo 克隆 / 预置音色');
+  }
+
+  const key = buildCacheKey({
+    engine: plan.engine,
+    voiceKey: plan.voiceKey,
+    style: plan.styleKey,
+    text: line.text,
+  });
+
+  const hit = await getCachedAudio(key);
+  if (hit) {
+    const bytes = new Uint8Array(await hit.blob.arrayBuffer());
+    return { bytes, mimeType: hit.mimeType as 'audio/mpeg' | 'audio/wav', cached: true };
+  }
+
+  const result = await synthesizeLine(plan, line.text, signal);
+  await putCachedAudio({
+    key,
+    bookId: plan.bookId || 'unknown',
+    bytes: result.bytes,
+    mimeType: result.mimeType,
+  });
+  return { ...result, cached: false };
+}
+
+async function speakCurrentLine(startAtSec = 0): Promise<void> {
   const snapshot = playerEngine.getSnapshot();
   if (snapshot.status !== 'playing' || !snapshot.currentLine) return;
 
@@ -146,22 +368,33 @@ async function speakCurrentLine(): Promise<void> {
   controller?.abort();
   controller = aborter;
 
+  const line = snapshot.currentLine;
+  const plan = voiceResolver(line);
+  const useAudio = engineToMode(plan.engine) !== null;
+
   try {
-    const outcome = await ttsManager.speak(
-      {
-        text: snapshot.currentLine.text,
-        engine: 'system_tts',
-        rate: snapshot.rate,
-      },
-      aborter.signal,
-    );
+    if (useAudio) {
+      await playLineWithAudio(plan, line.text, snapshot.rate, startAtSec, aborter);
+    } else {
+      playerEngine.setSupportsPreciseSeek(false);
+      const outcome = await ttsManager.speak(
+        {
+          text: line.text,
+          engine: 'system_tts',
+          rate: snapshot.rate,
+        },
+        aborter.signal,
+      );
+
+      if (!rateWarned && outcome.effectiveRate !== snapshot.rate) {
+        rateWarned = true;
+        notify(`系统离线音色最高支持 ${formatRate(outcome.effectiveRate)}，已自动夹紧`, 'info');
+      }
+    }
 
     if (myGeneration !== generation) return;
 
-    if (!rateWarned && outcome.effectiveRate !== snapshot.rate) {
-      rateWarned = true;
-      notify(`系统离线音色最高支持 ${formatRate(outcome.effectiveRate)}，已自动夹紧`, 'info');
-    }
+    if (useAudio) schedulePrefetch(snapshot.lineIndex + 1);
 
     const finished = playerEngine.finishCurrentLine();
 
@@ -246,6 +479,7 @@ export function play(): void {
 export function pause(): void {
   if (playerEngine.getSnapshot().status !== 'playing') return;
   bumpGeneration();
+  audioBackend.stop();
   playerEngine.pause();
   persistProgressNow();
   releaseWakeLock();
@@ -279,9 +513,32 @@ export function jumpToLine(index: number): void {
   if (wasPlaying) void speakCurrentLine();
 }
 
-/** 时间位移：系统离线 TTS 下由引擎降级为切句 */
+/** 时间位移：音频模式走真·秒级定位，系统离线 TTS 降级为切句 */
 export function skipBy(deltaSec: number, positionSec = 0): SkipResult {
-  const wasPlaying = playerEngine.getSnapshot().status === 'playing';
+  const snapshot = playerEngine.getSnapshot();
+  const wasPlaying = snapshot.status === 'playing';
+  const duration = audioBackend.durationSec;
+  const canPrecise =
+    playerEngine.supportsPreciseSeek && audioBackend.available && duration > 0;
+
+  if (canPrecise) {
+    const position = audioBackend.positionSec || positionSec;
+    const durations = snapshot.lines.map((_, index) =>
+      index === snapshot.lineIndex ? duration : null,
+    );
+    const result = playerEngine.skip(deltaSec, durations, position);
+
+    if (result.plan.lineIndex === snapshot.lineIndex) {
+      // 句内位移：直接 seek，不打断播放
+      audioBackend.seek(result.plan.offsetSec);
+      return result;
+    }
+
+    bumpGeneration();
+    if (wasPlaying) void speakCurrentLine(result.plan.offsetSec);
+    return result;
+  }
+
   bumpGeneration();
   const result = playerEngine.skip(deltaSec, [], positionSec);
   if (wasPlaying) void speakCurrentLine();
@@ -315,6 +572,9 @@ export function setSleepTimer(mode: SleepTimerMode, minutes?: number): void {
 export function releasePlaybackResources(): void {
   persistProgressNow();
   bumpGeneration();
+  prefetchAborter?.abort();
+  prefetchAborter = null;
+  audioBackend.stop();
   releaseWakeLock();
   stopTicker();
 }

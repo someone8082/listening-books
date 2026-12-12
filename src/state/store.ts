@@ -3,16 +3,29 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { AppSettings, Book, Chapter, ClonedVoice } from '../types/models';
+import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
+import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
+import {
+  computeSentenceCounts,
+  makeCharacterProfile,
+  makeNarratorCharacter,
+  remapSpeakerId,
+  resolveVoiceForLine,
+} from '../core/characterBinding';
 import {
   clearAudioCache as clearAudioCacheDb,
   deleteBook as deleteBookRecord,
+  deleteCharacter as deleteCharacterRecord,
   deleteClonedVoice as deleteClonedVoiceRecord,
   getBook,
   listBooks,
   listChapters,
+  listCharacters,
   listClonedVoices,
+  putBook,
+  putChapter,
+  putCharacter,
   putClonedVoice,
   saveBookWithChapters,
   updateReadingProgress,
@@ -32,7 +45,12 @@ import {
   setChapterAdvanceHandler,
   setPlayerNotifier,
   setProgressSink,
+  setVoiceResolver,
 } from './player';
+
+import { createStore, type WritableStore } from './signal';
+
+export type { WritableStore };
 
 export type Unsubscribe = () => void;
 export type ToastKind = 'info' | 'success' | 'error';
@@ -57,34 +75,14 @@ export interface AppState {
   activeChapters: Chapter[];
   activeChapterIndex: number;
   chaptersLoading: boolean;
+  /** 当前书的角色与配音绑定 */
+  characters: CharacterProfile[];
+  charactersLoading: boolean;
 }
 
 export interface ReadableStore<T> {
   get(): T;
   subscribe(listener: () => void): Unsubscribe;
-}
-
-export interface WritableStore<T> extends ReadableStore<T> {
-  set(next: T | ((prev: T) => T)): void;
-}
-
-export function createStore<T>(initial: T): WritableStore<T> {
-  let value = initial;
-  const listeners = new Set<() => void>();
-
-  return {
-    get: () => value,
-    set(next) {
-      const resolved = typeof next === 'function' ? (next as (prev: T) => T)(value) : next;
-      if (Object.is(resolved, value)) return;
-      value = resolved;
-      for (const listener of listeners) listener();
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
 }
 
 export const appStore = createStore<AppState>({
@@ -100,6 +98,8 @@ export const appStore = createStore<AppState>({
   activeChapters: [],
   activeChapterIndex: 0,
   chaptersLoading: false,
+  characters: [],
+  charactersLoading: false,
 });
 
 /** Preact 侧订阅 hook */
@@ -199,6 +199,7 @@ export function clearActiveBook(): void {
     activeBook: null,
     activeChapters: [],
     activeChapterIndex: 0,
+    characters: [],
   }));
 }
 
@@ -220,6 +221,16 @@ export async function openBook(bookId: string, chapterIndex?: number): Promise<v
 
     loadChapter(target, chapterIndex == null ? book.lastLineIndex : 0);
 
+    // 每本书首次打开时自动创建旁白角色
+    let characters = await listCharacters(bookId);
+    if (!characters.some((character) => character.isNarrator)) {
+      const narrator = makeNarratorCharacter(bookId, {
+        clonedVoiceId: appStore.get().settings.globalDefaultClonedVoiceId,
+      });
+      await putCharacter(narrator);
+      characters = [narrator, ...characters];
+    }
+
     appStore.set((prev) => ({
       ...prev,
       activeBookId: bookId,
@@ -227,6 +238,8 @@ export async function openBook(bookId: string, chapterIndex?: number): Promise<v
       activeChapters: chapters,
       activeChapterIndex: targetIndex,
       chaptersLoading: false,
+      characters,
+      charactersLoading: false,
     }));
   } catch (error) {
     appStore.set((prev) => ({ ...prev, chaptersLoading: false }));
@@ -283,6 +296,141 @@ export function resumeFromProgress(): void {
   }
   if (isChapterLoaded(chapter.id)) return;
   loadChapter(chapter, activeBook.lastLineIndex);
+}
+
+// ---------------------------------------------------------------------------
+// 角色与配音绑定
+// ---------------------------------------------------------------------------
+
+export async function refreshCharacters(): Promise<void> {
+  const bookId = appStore.get().activeBookId;
+  if (!bookId) return;
+  const characters = await listCharacters(bookId);
+  appStore.set((prev) => ({ ...prev, characters }));
+}
+
+/** 重算每个角色的台词句数并落库（旁白 / unknown / 失效 id 归并到旁白） */
+async function recalcSentenceCounts(): Promise<void> {
+  const state = appStore.get();
+  if (state.characters.length === 0) return;
+  const counts = computeSentenceCounts(state.activeChapters, state.characters);
+  const next = state.characters.map((character) => ({
+    ...character,
+    sentenceCount: counts.get(character.id) ?? 0,
+  }));
+  appStore.set((prev) => ({ ...prev, characters: next }));
+  await Promise.all(next.map((character) => putCharacter(character)));
+}
+
+export async function saveCharacterProfile(profile: CharacterProfile): Promise<void> {
+  await putCharacter(profile);
+  await refreshCharacters();
+  await recalcSentenceCounts();
+}
+
+export async function addCharacter(name: string): Promise<CharacterProfile | null> {
+  const { activeBookId, characters } = appStore.get();
+  if (!activeBookId) return null;
+  const trimmed = name.trim();
+  if (!trimmed) {
+    showToast('请填写角色名', 'error');
+    return null;
+  }
+  const profile = makeCharacterProfile(activeBookId, trimmed, characters.length);
+  await putCharacter(profile);
+  await refreshCharacters();
+  return profile;
+}
+
+/** 删除角色：其台词统一归回旁白，避免出现「哑句」 */
+export async function deleteCharacterProfile(characterId: string): Promise<void> {
+  const { activeChapters, characters, activeBookId } = appStore.get();
+  if (!activeBookId) return;
+  const target = characters.find((character) => character.id === characterId);
+  if (!target || target.isNarrator) return;
+
+  const chapters = activeChapters.map((chapter) => {
+    let changed = false;
+    const lines = chapter.lines.map((line) => {
+      if (line.speakerId !== characterId) return line;
+      changed = true;
+      return { ...line, speakerId: NARRATOR_ID };
+    });
+    return changed ? { ...chapter, lines } : chapter;
+  });
+
+  appStore.set((prev) => ({ ...prev, activeChapters: chapters }));
+  await Promise.all(chapters.map((chapter) => putChapter(chapter)));
+  await deleteCharacterRecord(characterId);
+  await refreshCharacters();
+  await recalcSentenceCounts();
+}
+
+/** 合并角色：sourceIds 的台词改派到 targetId 后删除源角色 */
+export async function mergeCharacters(targetId: string, sourceIds: readonly string[]): Promise<number> {
+  const { activeChapters } = appStore.get();
+  const sources = new Set(sourceIds.filter((id) => id && id !== targetId));
+  if (sources.size === 0) return 0;
+
+  let moved = 0;
+  const chapters = activeChapters.map((chapter) => {
+    let changed = false;
+    const lines = chapter.lines.map((line) => {
+      const nextSpeaker = remapSpeakerId(line.speakerId, targetId, sources);
+      if (nextSpeaker === line.speakerId) return line;
+      changed = true;
+      moved += 1;
+      return { ...line, speakerId: nextSpeaker };
+    });
+    return changed ? { ...chapter, lines } : chapter;
+  });
+
+  appStore.set((prev) => ({ ...prev, activeChapters: chapters }));
+  await Promise.all(chapters.map((chapter) => putChapter(chapter)));
+  await Promise.all([...sources].map((id) => deleteCharacterRecord(id)));
+  await refreshCharacters();
+  await recalcSentenceCounts();
+  return moved;
+}
+
+/** 播放页即时改派单句说话人；返回更新后的章节供播放器重载 */
+export async function assignLineSpeaker(
+  chapterId: string,
+  lineId: string,
+  speakerId: string,
+): Promise<Chapter | null> {
+  const { activeChapters } = appStore.get();
+  const index = activeChapters.findIndex((chapter) => chapter.id === chapterId);
+  const chapter = activeChapters[index];
+  if (!chapter) return null;
+
+  let changed = false;
+  const lines = chapter.lines.map((line) => {
+    if (line.id !== lineId || line.speakerId === speakerId) return line;
+    changed = true;
+    return { ...line, speakerId };
+  });
+  if (!changed) return chapter;
+
+  const next = { ...chapter, lines };
+  const chapters = [...activeChapters];
+  chapters[index] = next;
+  appStore.set((prev) => ({ ...prev, activeChapters: chapters }));
+
+  await putChapter(next);
+  await recalcSentenceCounts();
+  return next;
+}
+
+/** 多人配音 / 单音色通读 */
+export async function setCastMode(mode: 'multi' | 'single'): Promise<void> {
+  const { activeBookId, activeBook } = appStore.get();
+  if (!activeBookId || !activeBook || activeBook.castMode === mode) return;
+
+  const next = { ...activeBook, castMode: mode };
+  await putBook(next);
+  appStore.set((prev) => ({ ...prev, activeBook: next }));
+  await refreshBooks();
 }
 
 /** 播放器回调：把「当前章节 + 句号」落盘，并同步内存中的 Book 进度 */
@@ -385,6 +533,22 @@ export async function initApp(): Promise<void> {
     if (!next) return null;
     appStore.set((prev) => ({ ...prev, activeChapterIndex: nextIndex }));
     return { chapter: next, index: nextIndex };
+  });
+
+  // 每句开播前解析「该用哪个引擎 / 哪个音色 / 哪个场景」
+  setVoiceResolver((line) => {
+    const state = appStore.get();
+    const book = state.activeBook;
+    if (!book) {
+      return { engine: 'system_tts', bookId: '', voiceKey: 'system', styleKey: '' };
+    }
+    return resolveVoiceForLine({
+      line,
+      book,
+      characters: state.characters,
+      clonedVoices: state.clonedVoices,
+      settings: state.settings,
+    });
   });
 
   const settings = loadSettings();

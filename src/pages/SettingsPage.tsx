@@ -293,7 +293,11 @@ export function SettingsPage() {
           <div class="scene-bar">
             <div class="scene-bar__head">
               <span class="scene-bar__label">试听场景</span>
-              <span class="scene-bar__hint">只改语气节奏，不改音色本体</span>
+              {cloneScene !== 'voice' ? (
+                <span class="chip chip--accent">临时覆盖 · 不改音色设置</span>
+              ) : (
+                <span class="scene-bar__hint">跟随音色</span>
+              )}
             </div>
             <div class="pill-row">
               {SCENE_CHOICES.map((option) => (
@@ -432,16 +436,13 @@ export function SettingsPage() {
                         {sceneOption || voice.tags.length > 0 ? (
                           <div class="voice-card__tags">
                             {sceneOption ? (
-                              <span
-                                class={`chip${sceneOption.id === 'pure' ? ' chip--success' : ''}`}
-                                title={sceneOption.hint}
-                              >
-                                {sceneOption.label}
+                              <span class="chip chip--scene" title={sceneOption.hint}>
+                                默认场景 · {sceneOption.label}
                               </span>
                             ) : null}
                             {voice.tags.map((tag) => (
-                              <span key={tag} class="chip">
-                                {tag}
+                              <span key={tag} class="chip chip--tag">
+                                #{tag}
                               </span>
                             ))}
                           </div>

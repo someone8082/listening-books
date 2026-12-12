@@ -5,6 +5,8 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ScriptLine } from '../types/models';
+import { findSpeakerCharacter, speakerColorVar } from '../core/characterBinding';
 import { formatRate, formatSeekStep, formatRemaining } from '../core/playerEngine';
 import {
   AlarmIcon,
@@ -19,10 +21,12 @@ import {
   SoundWaveIcon,
 } from '../components/icons';
 import { SleepTimerModal } from '../components/SleepTimerModal';
+import { ExportDialog } from '../components/ExportDialog';
 import { SpeedSeekSheet } from '../components/SpeedSeekSheet';
 import type { TabKey } from '../components/TabBar';
 import {
   jumpToLine,
+  loadChapter,
   next,
   pause,
   play,
@@ -33,8 +37,7 @@ import {
   skipBy,
   usePlayerSnapshot,
 } from '../state/player';
-import { selectChapter, showToast, useAppStore } from '../state/store';
-
+import { assignLineSpeaker, selectChapter, showToast, useAppStore } from '../state/store';
 interface PlayerPageProps {
   onNavigate: (tab: TabKey) => void;
 }
@@ -44,10 +47,37 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const book = useAppStore((state) => state.activeBook);
   const chapters = useAppStore((state) => state.activeChapters);
   const chapterIndex = useAppStore((state) => state.activeChapterIndex);
+  const characters = useAppStore((state) => state.characters);
+  const chapterForExport = chapters[chapterIndex] ?? null;
 
   const [speedSheetOpen, setSpeedSheetOpen] = useState(false);
   const [timerOpen, setTimerOpen] = useState(false);
+  const [assignTarget, setAssignTarget] = useState<ScriptLine | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+
+  const speakerLabel = (speakerId: string): string => {
+    const character = findSpeakerCharacter(characters, speakerId);
+    if (!character || character.isNarrator) return '旁白';
+    return character.name;
+  };
+
+  const speakerColor = (speakerId: string): string => {
+    const character = findSpeakerCharacter(characters, speakerId);
+    return speakerColorVar(character?.colorIndex ?? 0);
+  };
+
+  const applyAssignment = async (speakerId: string): Promise<void> => {
+    const target = assignTarget;
+    setAssignTarget(null);
+    if (!target) return;
+    const wasPlaying = snapshot.status === 'playing';
+    const updated = await assignLineSpeaker(snapshot.chapterId, target.id, speakerId);
+    if (!updated) return;
+    loadChapter(updated, snapshot.lineIndex);
+    if (wasPlaying) play();
+    showToast(`已改派给「${speakerLabel(speakerId)}」`, 'success');
+  };
 
   const { lines, lineIndex, status } = snapshot;
   const hasContent = lines.length > 0;
@@ -139,27 +169,41 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
           </button>
         </div>
 
+        <div class="player-tools">
+          <button type="button" class="btn btn--ghost btn--sm" onClick={() => setExportOpen(true)}>
+            导出本章音频
+          </button>
+        </div>
+
         <div class="script-list" ref={listRef}>
           {lines.map((line, index) => {
             const active = index === lineIndex;
             return (
-              <button
-                type="button"
+              <div
                 key={line.id}
                 data-line-index={index}
-                class={`script-line${active ? ' is-active' : ''}${
-                  line.isDialogue ? ' is-dialogue' : ''
-                }`}
+                class={`script-line${active ? ' is-active' : ''}`}
                 aria-current={active ? 'true' : undefined}
-                onClick={() => jumpToLine(index)}
               >
                 <span class="script-line__no">{index + 1}</span>
-                <span class={`speaker-chip${line.isDialogue ? ' speaker-chip--dialogue' : ''}`}>
-                  {line.isDialogue ? '对白' : '旁白'}
-                </span>
-                <span class="script-line__text">{line.text}</span>
+                <button
+                  type="button"
+                  class="speaker-chip speaker-chip--button"
+                  style={{ color: speakerColor(line.speakerId) }}
+                  title="点击改派说话人"
+                  onClick={() => setAssignTarget(line)}
+                >
+                  {speakerLabel(line.speakerId)}
+                </button>
+                <button
+                  type="button"
+                  class="script-line__text-btn"
+                  onClick={() => jumpToLine(index)}
+                >
+                  <span class="script-line__text">{line.text}</span>
+                </button>
                 {active && playing ? <span class="script-line__pulse" aria-hidden="true" /> : null}
-              </button>
+              </div>
             );
           })}
           <p class="script-end">本章已排到末尾</p>
@@ -234,6 +278,53 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
           </button>
         </div>
       </section>
+
+      {assignTarget ? (
+        <div class="scrim" role="presentation" onClick={() => setAssignTarget(null)}>
+          <div
+            class="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="改派说话人"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 class="modal__title">这句由谁读？</h2>
+            <p class="modal__body">
+              「{assignTarget.text.slice(0, 36)}
+              {assignTarget.text.length > 36 ? '…' : ''}」
+            </p>
+            <div class="pill-row" style={{ marginTop: '12px' }}>
+              {characters.map((character) => (
+                <button
+                  key={character.id}
+                  type="button"
+                  class="pill"
+                  style={{ color: speakerColorVar(character.colorIndex) }}
+                  onClick={() => void applyAssignment(character.id)}
+                >
+                  {character.name}
+                </button>
+              ))}
+            </div>
+            <div class="modal__actions">
+              <button
+                type="button"
+                class="btn btn--ghost btn--sm"
+                onClick={() => setAssignTarget(null)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <ExportDialog
+        open={exportOpen}
+        chapter={chapterForExport}
+        bookTitle={book?.title ?? '未命名'}
+        onClose={() => setExportOpen(false)}
+      />
 
       <SpeedSeekSheet
         open={speedSheetOpen}

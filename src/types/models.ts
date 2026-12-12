@@ -93,6 +93,8 @@ export interface CharacterProfile {
   presetVoice?: string;
   /** mimo_design 专用：1-4 句白描声音本身 */
   designPrompt?: string;
+  /** 角色级场景覆盖：同一克隆音色可在不同角色处演不同风格 */
+  sceneMode?: CloneSceneMode;
   /** 声音设定（年龄/音色/语气/方言） */
   voiceDescription: string;
   sentenceCount: number;

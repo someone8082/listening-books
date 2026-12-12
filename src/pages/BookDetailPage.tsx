@@ -4,12 +4,30 @@
  */
 
 import { useState } from 'preact/hooks';
-import type { Chapter } from '../types/models';
+import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
-import { BookOpenIcon, ChevronRightIcon, PlayIcon, SoundWaveIcon } from '../components/icons';
+import { CharacterSheet } from '../components/CharacterSheet';
+import { speakerColorVar } from '../core/characterBinding';
+import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import { play } from '../state/player';
-import { selectChapter, resumeFromProgress, useAppStore } from '../state/store';
+import {
+  addCharacter,
+  mergeCharacters,
+  resumeFromProgress,
+  selectChapter,
+  setCastMode,
+  showToast,
+  useAppStore,
+} from '../state/store';
+
+const ENGINE_LABEL: Record<CharacterProfile['engine'], string> = {
+  mimo_clone: '克隆',
+  mimo_design: '捏声',
+  mimo_preset: '预置',
+  custom_tts: '自定义',
+  system_tts: '离线',
+};
 
 const numberFormat = new Intl.NumberFormat('zh-CN');
 
@@ -27,9 +45,18 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const chapters = useAppStore((state) => state.activeChapters);
   const activeIndex = useAppStore((state) => state.activeChapterIndex);
   const loading = useAppStore((state) => state.chaptersLoading);
+  const characters = useAppStore((state) => state.characters);
+  const clonedVoices = useAppStore((state) => state.clonedVoices);
 
+  const [view, setView] = useState<'chapters' | 'cast'>('chapters');
   const [previewChapter, setPreviewChapter] = useState<Chapter | null>(null);
   const [starting, setStarting] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
+  const [newCharacterName, setNewCharacterName] = useState('');
+  const [mergeMode, setMergeMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [mergeTarget, setMergeTarget] = useState('');
 
   if (!book) {
     return (
@@ -72,6 +99,36 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     onNavigate('player');
   };
 
+  const voiceLabelFor = (character: CharacterProfile): string => {
+    if (character.engine === 'mimo_clone') {
+      const voice = clonedVoices.find((item) => item.id === character.clonedVoiceId);
+      return voice?.name ?? '未绑定音色';
+    }
+    if (character.engine === 'mimo_preset') return character.presetVoice ?? '默认预置';
+    if (character.engine === 'mimo_design') return '文字捏声';
+    return '系统离线';
+  };
+
+  const openCharacterSheet = (character: CharacterProfile): void => {
+    setEditingCharacter(character);
+    setSheetOpen(true);
+  };
+
+  const handleAddCharacter = async (): Promise<void> => {
+    const created = await addCharacter(newCharacterName);
+    if (!created) return;
+    setNewCharacterName('');
+    openCharacterSheet(created);
+  };
+
+  const confirmMerge = async (): Promise<void> => {
+    if (!mergeTarget || selectedIds.length === 0) return;
+    const moved = await mergeCharacters(mergeTarget, selectedIds);
+    showToast(`已合并 ${selectedIds.length} 个角色，改派 ${moved} 句台词`, 'success');
+    setSelectedIds([]);
+    setMergeMode(false);
+  };
+
   return (
     <>
       <div class="stack">
@@ -97,6 +154,29 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           </div>
         </section>
 
+        <div class="segmented" role="tablist" aria-label="本书视图">
+          <button
+            type="button"
+            role="tab"
+            class={`segmented__item${view === 'chapters' ? ' is-active' : ''}`}
+            aria-selected={view === 'chapters'}
+            onClick={() => setView('chapters')}
+          >
+            章节目录
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class={`segmented__item${view === 'cast' ? ' is-active' : ''}`}
+            aria-selected={view === 'cast'}
+            onClick={() => setView('cast')}
+          >
+            角色与音色
+          </button>
+        </div>
+
+        {view === 'chapters' ? (
+          <>
         <div class="engine-note">
           <SoundWaveIcon size={15} />
           <span>当前使用系统离线音色，零 Key 即可试听；克隆音色将在阶段 2B 接入。</span>
@@ -157,7 +237,154 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
             );
           })}
         </ul>
+          </>
+        ) : (
+          <div class="stack">
+            <div class="field">
+              <span class="field__label">配音模式</span>
+              <div class="segmented">
+                <button
+                  type="button"
+                  class={`segmented__item${book.castMode === 'multi' ? ' is-active' : ''}`}
+                  onClick={() => void setCastMode('multi')}
+                >
+                  多人配音
+                </button>
+                <button
+                  type="button"
+                  class={`segmented__item${book.castMode === 'single' ? ' is-active' : ''}`}
+                  onClick={() => void setCastMode('single')}
+                >
+                  单音色通读
+                </button>
+              </div>
+              <p class="sheet__hint">
+                {book.castMode === 'single'
+                  ? '全书统一使用书籍默认克隆音色，角色绑定暂不生效。'
+                  : '旁白与各角色分别绑定音色；未指派的台词自动归旁白。'}
+              </p>
+            </div>
+
+            <div class="section-head">
+              <h2 class="section-head__title">角色与音色</h2>
+              <span class="section-head__meta">{characters.length} 个</span>
+            </div>
+
+            <ul class="character-list">
+              {characters.map((character) => {
+                const selected = selectedIds.includes(character.id);
+                return (
+                  <li
+                    key={character.id}
+                    class={`character-item${character.isNarrator ? ' is-narrator' : ''}`}
+                    style={{ '--char-color': speakerColorVar(character.colorIndex) }}
+                  >
+                    {mergeMode && !character.isNarrator ? (
+                      <input
+                        type="checkbox"
+                        class="character-item__check"
+                        aria-label={`选择合并 ${character.name}`}
+                        checked={selected}
+                        onChange={(event) => {
+                          setSelectedIds((prev) =>
+                            event.currentTarget.checked
+                              ? [...prev, character.id]
+                              : prev.filter((id) => id !== character.id),
+                          );
+                          if (!mergeTarget) setMergeTarget(character.id);
+                        }}
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      class="character-item__main"
+                      onClick={() => openCharacterSheet(character)}
+                    >
+                      <span class="character-avatar">{character.name.charAt(0)}</span>
+                      <span class="character-item__text">
+                        <span class="character-name">
+                          {character.name}
+                          {character.isNarrator && character.name !== '旁白' ? '（旁白）' : ''}
+                        </span>
+                        <span class="character-meta">
+                          {ENGINE_LABEL[character.engine]} · {voiceLabelFor(character)} ·{' '}
+                          {character.sentenceCount} 句
+                          {character.sceneMode ? ' · 已覆盖场景' : ''}
+                        </span>
+                      </span>
+                      <ChevronRightIcon size={15} />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+
+            <div class="cast-actions">
+              <input
+                type="text"
+                class="text-input"
+                placeholder="新角色名，如：阿棠 / 老陶"
+                value={newCharacterName}
+                onInput={(event) => setNewCharacterName(event.currentTarget.value)}
+              />
+              <button type="button" class="btn btn--primary" onClick={() => void handleAddCharacter()}>
+                <PlusIcon size={14} />
+                角色
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="btn btn--ghost btn--block"
+              onClick={() => {
+                setMergeMode((prev) => !prev);
+                setSelectedIds([]);
+              }}
+            >
+              {mergeMode ? '退出合并模式' : '合并角色（别名归并）'}
+            </button>
+
+            {mergeMode && selectedIds.length > 0 ? (
+              <div class="merge-bar">
+                <select
+                  class="select-input"
+                  value={mergeTarget}
+                  onChange={(event) => setMergeTarget(event.currentTarget.value)}
+                >
+                  {characters
+                    .filter((character) => selectedIds.includes(character.id))
+                    .map((character) => (
+                      <option key={character.id} value={character.id}>
+                        合并到：{character.name}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  class="btn btn--danger"
+                  disabled={selectedIds.length < 2}
+                  onClick={() => void confirmMerge()}
+                >
+                  合并 {selectedIds.length} 个
+                </button>
+              </div>
+            ) : null}
+
+            <p class="shelf-footnote">
+              <SoundWaveIcon size={12} /> 一份克隆录音可绑给多个角色，各自覆盖场景互不影响
+            </p>
+          </div>
+        )}
       </div>
+
+      <CharacterSheet
+        open={sheetOpen}
+        character={editingCharacter}
+        onClose={() => {
+          setSheetOpen(false);
+          setEditingCharacter(null);
+        }}
+      />
 
       <ChapterPreviewDialog chapter={previewChapter} onClose={() => setPreviewChapter(null)} />
     </>

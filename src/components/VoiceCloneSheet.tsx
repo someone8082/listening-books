@@ -86,7 +86,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
   const [name, setName] = useState('');
   const [gender, setGender] = useState<GenderTag>('female');
   const [ageGroup, setAgeGroup] = useState<AgeTag>('youth');
-  const [tagsText, setTagsText] = useState('旁白, 自然');
+  const [tagsText, setTagsText] = useState('');
   const [styleMode, setStyleMode] = useState<CloneSceneMode>('pure');
   const [defaultStyle, setDefaultStyle] = useState('');
   const [setAsDefault, setSetAsDefault] = useState(!hasGlobalDefault);
@@ -99,7 +99,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
     setName(editing?.name ?? '');
     setGender(editing?.gender ?? 'female');
     setAgeGroup(editing?.ageGroup ?? 'youth');
-    setTagsText(editing && editing.tags.length > 0 ? editing.tags.join(', ') : '旁白, 自然');
+    setTagsText(editing && editing.tags.length > 0 ? editing.tags.join(', ') : '');
     setStyleMode(editing?.styleMode ?? 'pure');
     setDefaultStyle(editing?.defaultStyle ?? '');
     setSetAsDefault(editing ? false : !hasGlobalDefault);
@@ -133,7 +133,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
     setPrepared(null);
     setSourceFileName('');
     setName('');
-    setTagsText('旁白, 自然');
+    setTagsText('');
     setStyleMode('pure');
     setDefaultStyle('');
     onClose();

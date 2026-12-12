@@ -137,6 +137,14 @@ export async function getChapterByIndex(
   return getChapter(`${bookId}:${index}`);
 }
 
+/** 单章覆盖写入（改派台词 / 合并角色后回写） */
+export async function putChapter(chapter: Chapter): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('chapters', 'readwrite');
+  tx.objectStore('chapters').put(chapter);
+  await wrapTransaction(tx);
+}
+
 export async function updateReadingProgress(
   bookId: string,
   chapterIndex: number,
@@ -200,6 +208,13 @@ export async function putCharacter(character: CharacterProfile): Promise<void> {
   const db = await openDb();
   const tx = db.transaction('characters', 'readwrite');
   tx.objectStore('characters').put(character);
+  await wrapTransaction(tx);
+}
+
+export async function deleteCharacter(id: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('characters', 'readwrite');
+  tx.objectStore('characters').delete(id);
   await wrapTransaction(tx);
 }
 

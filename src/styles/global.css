@@ -932,6 +932,19 @@ p {
   word-break: break-word;
 }
 
+/* 场景标签与检索标签视觉分组：场景是设置，标签是检索词 */
+.chip--scene {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.chip--tag {
+  background: transparent;
+  border: 1px dashed var(--border-hairline);
+  color: var(--text-muted);
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -2029,6 +2042,133 @@ p {
   font-size: 11.5px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- 角色与音色 */
+
+.script-line__text-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+.speaker-chip--button {
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast);
+}
+
+.speaker-chip--button:hover {
+  border-color: currentColor;
+  background: var(--bg-subtle);
+}
+
+.character-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.character-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.character-item.is-narrator {
+  background: linear-gradient(90deg, var(--accent-soft), transparent 60%), var(--bg-surface);
+}
+
+.character-item__check {
+  margin-left: 10px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.character-item__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 10px;
+  text-align: left;
+  color: var(--text-secondary);
+}
+
+.character-avatar {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--char-color, var(--accent));
+  background: color-mix(in srgb, var(--char-color, var(--accent)) 22%, transparent);
+}
+
+.character-item__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.character-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.character-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cast-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cast-actions .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.merge-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+}
+
+.merge-bar .select-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.player-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {
