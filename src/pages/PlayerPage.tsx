@@ -88,7 +88,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     return '离线';
   };
 
-  const applyAssignment = async (speakerId: string): Promise<void> => {
+  const applyAssignment = async (speakerId: string, labelOverride?: string): Promise<void> => {
     const target = assignTarget;
     setAssignTarget(null);
     if (!target) return;
@@ -97,7 +97,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     if (!updated) return;
     loadChapter(updated, snapshot.lineIndex);
     if (wasPlaying) play();
-    showToast(`已改派给「${speakerLabel(speakerId)}」`, 'success');
+    showToast(`已改派给「${labelOverride ?? speakerLabel(speakerId)}」`, 'success');
   };
 
   const createAndAssign = async (): Promise<void> => {
@@ -108,7 +108,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     const created = await addCharacter(newAssignName.trim());
     if (!created) return;
     setNewAssignName('');
-    await applyAssignment(created.id);
+    await applyAssignment(created.id, created.name);
   };
 
   const { lines, lineIndex, status } = snapshot;

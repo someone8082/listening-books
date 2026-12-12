@@ -97,4 +97,19 @@ describe('buildScriptBook 构建书籍/角色/跳过', () => {
     expect(gu?.engine).toBe('mimo_clone');
     expect(gu?.clonedVoiceId).toBe('v1');
   });
+
+  it('旁白继承全局默认克隆音色；头部注释 presetVoice 激活预置引擎', () => {
+    const { characters } = buildScriptBook(V4, '夜市.txt', {
+      bookId: 'b3',
+      now: 1,
+      clonedVoices: [{ id: 'gv', name: '全局默认' }],
+      globalDefaultClonedVoiceId: 'gv',
+    });
+    const narrator = characters.find((c) => c.isNarrator);
+    expect(narrator?.engine).toBe('mimo_clone');
+    expect(narrator?.clonedVoiceId).toBe('gv');
+    const gu = characters.find((c) => c.name === '顾念');
+    expect(gu?.engine).toBe('mimo_preset');
+    expect(gu?.presetVoice).toBe('冰糖');
+  });
 });

@@ -51,6 +51,32 @@ export interface ParsedScript {
   characters: ScriptCharacterHint[];
 }
 
+/** 无章节标题的长剧本兜底：单「正文」章超 ~3500 字时按 ~3000 字切「第 N 部分」 */
+function splitOversizeChapter(chapters: ParsedScriptChapter[]): ParsedScriptChapter[] {
+  if (chapters.length !== 1) return chapters;
+  const only = chapters[0];
+  if (only.title !== '正文') return chapters;
+  const total = only.lines.reduce((sum, line) => sum + line.text.length, 0);
+  if (total <= 3500) return chapters;
+
+  const parts: ParsedScriptChapter[] = [];
+  let bucket: ParsedScriptLine[] = [];
+  let bucketChars = 0;
+  let partNo = 1;
+  for (const line of only.lines) {
+    if (bucket.length > 0 && bucketChars + line.text.length > 3000) {
+      parts.push({ title: `第 ${partNo} 部分`, lines: bucket });
+      partNo += 1;
+      bucket = [];
+      bucketChars = 0;
+    }
+    bucket.push(line);
+    bucketChars += line.text.length;
+  }
+  if (bucket.length > 0) parts.push({ title: `第 ${partNo} 部分`, lines: bucket });
+  return parts.length > 1 ? parts : chapters;
+}
+
 const PUNCT_ONLY = /^[\s\p{P}\p{S}]+$/u;
 const CHAPTER_TITLE = /^第[零一二三四五六七八九十百千万两0-9]+[章节回卷部篇集]/;
 const BRACKET_SPEAKER = /^[\[［]([^\]］]+)[\]］]\s*(.*)$/;
@@ -178,9 +204,11 @@ export function parseScriptContent(rawText: string): ParsedScript {
     ensureChapter().lines.push(parsed);
   }
 
+  const normalizedChapters = splitOversizeChapter(chapters);
+
   // 收集角色名（排除旁白 / 音效）
   const names = new Set<string>();
-  for (const chapter of chapters) {
+  for (const chapter of normalizedChapters) {
     for (const line of chapter.lines) {
       if (line.speakerName && line.speakerName !== '旁白' && line.speakerName !== '音效') {
         names.add(line.speakerName);
@@ -191,13 +219,15 @@ export function parseScriptContent(rawText: string): ParsedScript {
     (name) => hints.get(name) ?? { name },
   );
 
-  return { format: detectScriptFormat(rawText) ?? 'standard', chapters, characters };
+  return { format: detectScriptFormat(rawText) ?? 'standard', chapters: normalizedChapters, characters };
 }
 
 export interface BuildScriptBookOptions {
   bookId: string;
   now: number;
   clonedVoices?: ReadonlyArray<Pick<ClonedVoice, 'id' | 'name'>>;
+  /** 全局默认克隆音色：旁白无同名音色时继承它 */
+  globalDefaultClonedVoiceId?: string;
 }
 
 function inferScriptBookTitle(fileName: string | undefined, parsed: ParsedScript): string {
@@ -216,6 +246,9 @@ export function buildScriptBook(
   const parsed = parseScriptContent(rawText);
   const { bookId, now } = options;
   const cloned = options.clonedVoices ?? [];
+  const narratorVoice =
+    cloned.find((v) => v.name.trim() === '旁白') ??
+    cloned.find((v) => v.id === options.globalDefaultClonedVoiceId);
 
   const characters: CharacterProfile[] = [];
   const byName = new Map<string, CharacterProfile>();
@@ -227,7 +260,8 @@ export function buildScriptBook(
     aliases: [],
     isNarrator: true,
     colorIndex: 0,
-    engine: 'system_tts',
+    engine: narratorVoice ? 'mimo_clone' : 'system_tts',
+    clonedVoiceId: narratorVoice?.id,
     voiceDescription: '',
     sentenceCount: 0,
   };
@@ -250,7 +284,7 @@ export function buildScriptBook(
     colorIndex: ((colorSeq - 1) % 5) + 1,
       gender: hint?.gender,
       ageGroup: hint?.ageGroup,
-      engine: sameNameVoice ? 'mimo_clone' : 'system_tts',
+      engine: sameNameVoice ? 'mimo_clone' : hint?.presetVoice ? 'mimo_preset' : 'system_tts',
       clonedVoiceId: sameNameVoice?.id,
       presetVoice: hint?.presetVoice,
       voiceDescription: hint?.voiceDescription ?? '',

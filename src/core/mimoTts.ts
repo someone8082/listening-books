@@ -287,7 +287,7 @@ export function buildMimoHeaders(
   settings: Pick<MimoSettings, 'apiKey' | 'authHeader'>,
   apiKeyOverride?: string,
 ): Record<string, string> {
-  const apiKey = (apiKeyOverride ?? settings.apiKey).trim();
+  const apiKey = (apiKeyOverride ?? parseApiKeys(settings.apiKey)[0] ?? settings.apiKey).trim();
   if (!apiKey) {
     throw new Error('请先在设置中填写小米 MiMo API Key');
   }
@@ -487,6 +487,10 @@ export class MimoTtsClient {
   private readonly poolCooldown = new Map<string, number>();
   /** 最近一次解析出的 Key 列表（供冷却查询 / 诊断，不暴露明文） */
   private lastKeys: string[] = [];
+  /** 多 Key 轮询游标（实例态，跨请求持续轮转） */
+  private poolCursor = 0;
+  /** 多 Key 池：`${指纹}:${mode}` → 该 Key 上次调用结束时刻（按 Key 独立节流） */
+  private readonly poolLastEnded = new Map<string, number>();
   private serialChain: Promise<void> = Promise.resolve();
 
   constructor(deps: MimoClientDeps = {}) {
@@ -504,23 +508,23 @@ export class MimoTtsClient {
     const keys = this.lastKeys;
 
     if (keys.length > 1) {
-      const modes: MimoMode[] = mode
-        ? [mode]
-        : ['mimo_clone', 'mimo_design', 'mimo_preset'];
-      const usable = keys.some((key) =>
-        modes.some(
-          (m) => (this.poolCooldown.get(`${keyFingerprint(key)}:${m}`) ?? 0) <= now,
-        ),
-      );
-      if (usable) return 0;
-      let minUntil = Number.POSITIVE_INFINITY;
-      for (const key of keys) {
-        for (const m of modes) {
+      const modeRemaining = (m: MimoMode): number => {
+        const usable = keys.some((key) => (this.poolCooldown.get(`${keyFingerprint(key)}:${m}`) ?? 0) <= now);
+        if (usable) return 0;
+        let minUntil = Number.POSITIVE_INFINITY;
+        for (const key of keys) {
           const until = this.poolCooldown.get(`${keyFingerprint(key)}:${m}`) ?? 0;
           if (until > now) minUntil = Math.min(minUntil, until);
         }
-      }
-      return Number.isFinite(minUntil) ? Math.ceil((minUntil - now) / 1000) : 0;
+        return Number.isFinite(minUntil) ? Math.ceil((minUntil - now) / 1000) : 0;
+      };
+      if (mode) return modeRemaining(mode);
+      // 无参：与单 Key 语义一致，取各模型冷却剩余的最大值
+      return Math.max(
+        modeRemaining('mimo_clone'),
+        modeRemaining('mimo_design'),
+        modeRemaining('mimo_preset'),
+      );
     }
 
     if (mode) {
@@ -551,6 +555,14 @@ export class MimoTtsClient {
 
   private clearModeCooldown(mode: MimoMode): void {
     this.cooldownUntilByMode.delete(mode);
+  }
+
+  /** 清掉某模型下已过期的池冷却（等待结束后清理，保留仍有效的） */
+  private clearExpiredPoolCooldown(mode: MimoMode): void {
+    const now = this.now();
+    for (const [key, until] of [...this.poolCooldown]) {
+      if (key.endsWith(`:${mode}`) && until <= now) this.poolCooldown.delete(key);
+    }
   }
 
   /** 串行调度（全局并发度 = 1，遵守 AGENTS §6.4），并强制遵守 429 冷却与节流 */
@@ -588,20 +600,24 @@ export class MimoTtsClient {
         // 连播 / 批量导出：排队等待冷却结束（不连坐、不报错），并回传倒计时
         request.onRateLimitCooldown?.(cooldownRemain, 0);
         await this.sleep(cooldownRemain * 1000, request.signal);
-        this.clearModeCooldown(request.mode);
+        if (keys.length > 1) this.clearExpiredPoolCooldown(request.mode);
+        else this.clearModeCooldown(request.mode);
       }
 
-      const baseMinInterval = Math.max(0, settings.minIntervalMs ?? 2000);
-      // 克隆模式每次都要重传参考音频、更易触发限流，单独拉宽间隔
-      const minInterval =
-        request.mode === 'mimo_clone'
-          ? Math.max(baseMinInterval, settings.cloneMinIntervalMs ?? 4000)
-          : baseMinInterval;
-      const lastEnded = this.lastCallEndedByMode.get(request.mode) ?? 0;
-      if (lastEnded > 0 && minInterval > 0) {
-        const elapsed = this.now() - lastEnded;
-        if (elapsed < minInterval) {
-          await this.sleep(minInterval - elapsed, request.signal);
+      // 单 Key：按模型节流（原行为）；多 Key：节流在 executeWithKeyPool 内按「该 Key 自己」计时
+      if (keys.length <= 1) {
+        const baseMinInterval = Math.max(0, settings.minIntervalMs ?? 2000);
+        // 克隆模式每次都要重传参考音频、更易触发限流，单独拉宽间隔
+        const minInterval =
+          request.mode === 'mimo_clone'
+            ? Math.max(baseMinInterval, settings.cloneMinIntervalMs ?? 4000)
+            : baseMinInterval;
+        const lastEnded = this.lastCallEndedByMode.get(request.mode) ?? 0;
+        if (lastEnded > 0 && minInterval > 0) {
+          const elapsed = this.now() - lastEnded;
+          if (elapsed < minInterval) {
+            await this.sleep(minInterval - elapsed, request.signal);
+          }
         }
       }
 
@@ -769,7 +785,6 @@ export class MimoTtsClient {
 
     let transientAttempts = 0;
     let rateLimitAttempts = 0;
-    let cursor = 0;
 
     const cooling = (key: string): boolean =>
       (this.poolCooldown.get(`${keyFingerprint(key)}:${mode}`) ?? 0) > this.now();
@@ -781,10 +796,10 @@ export class MimoTtsClient {
 
       let chosen: string | null = null;
       for (let j = 0; j < keys.length; j += 1) {
-        const candidate = keys[(cursor + j) % keys.length];
+        const candidate = keys[(this.poolCursor + j) % keys.length];
         if (!cooling(candidate)) {
           chosen = candidate;
-          cursor = (cursor + j + 1) % keys.length;
+          this.poolCursor = (this.poolCursor + j + 1) % keys.length;
           break;
         }
       }
@@ -812,6 +827,20 @@ export class MimoTtsClient {
         continue;
       }
 
+      // 按「该 Key 自己」的上次调用时间节流（多 Key 才能真实提速；仍受全局串行约束）
+      const keySlot = `${keyFingerprint(chosen)}:${mode}`;
+      const baseMin = Math.max(0, settings.minIntervalMs ?? 2000);
+      const minInterval =
+        mode === 'mimo_clone' ? Math.max(baseMin, settings.cloneMinIntervalMs ?? 4000) : baseMin;
+      const lastEnded = this.poolLastEnded.get(keySlot) ?? 0;
+      if (lastEnded > 0 && minInterval > 0) {
+        const elapsed = this.now() - lastEnded;
+        if (elapsed < minInterval) {
+          await this.sleep(minInterval - elapsed, request.signal);
+          if (request.signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
+        }
+      }
+
       const headers = buildMimoHeaders(settings, chosen);
       let response;
       try {
@@ -820,6 +849,7 @@ export class MimoTtsClient {
           this.transport,
         );
       } catch (error) {
+        this.poolLastEnded.set(keySlot, this.now());
         if (request.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
           throw error;
         }
@@ -832,6 +862,7 @@ export class MimoTtsClient {
           `连接小米 MiMo 失败：${error instanceof Error ? error.message : '网络异常'}`,
         );
       }
+      this.poolLastEnded.set(keySlot, this.now());
 
       if (response.status === 200) {
         let parsed: unknown;
@@ -882,14 +913,12 @@ export class MimoTtsClient {
         }
         if (priority === 'realtime') {
           const ladder = REALTIME_COOLDOWN_LADDER_SEC;
-          const wait = Math.max(
-            5,
-            Math.min(waitSec, ladder[Math.min(rateLimitAttempts, ladder.length - 1)]),
-          );
+          const ladderWait = ladder[Math.min(rateLimitAttempts, ladder.length - 1)];
+          const wait = Math.max(5, retryAfter ?? ladderWait);
           rateLimitAttempts += 1;
           request.onRateLimitCooldown?.(wait, rateLimitAttempts);
           await this.sleep(wait * 1000, request.signal);
-          if (rateLimitAttempts > ladder.length) throw new MimoRateLimitError(wait);
+          if (rateLimitAttempts >= ladder.length) throw new MimoRateLimitError(wait);
           continue;
         }
         throw new MimoRateLimitError(waitSec);

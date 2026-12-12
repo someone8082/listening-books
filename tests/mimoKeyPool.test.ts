@@ -92,4 +92,53 @@ describe('多 Key 轮询池', () => {
     expect(result.mimeType).toBe('audio/mpeg');
     expect(calls).toBe(1);
   });
+
+  it('跨请求轮询：连续两次 independent 请求分别用 kA、kB', async () => {
+    const seen: string[] = [];
+    const client = new MimoTtsClient({
+      transport: async (req): Promise<HttpResponse> => {
+        seen.push(req.headers?.['api-key'] ?? '');
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({ choices: [{ message: { audio: { data: fakeMp3() } } }] }),
+        };
+      },
+      now: () => 0,
+      sleep: async () => {},
+    });
+    const settings = makeSettings({ apiKey: 'kA\nkB', minIntervalMs: 0, cloneMinIntervalMs: 0 });
+    await client.synthesize({ mode: 'mimo_preset', text: '一', priority: 'realtime' }, settings);
+    await client.synthesize({ mode: 'mimo_preset', text: '二', priority: 'realtime' }, settings);
+    expect(seen).toEqual(['kA', 'kB']);
+  });
+
+  it('按 Key 独立节流：大间隔下不同 Key 各自计时、不打满模式级等待', async () => {
+    const seen: string[] = [];
+    const sleeps: number[] = [];
+    const client = new MimoTtsClient({
+      transport: async (req): Promise<HttpResponse> => {
+        seen.push(req.headers?.['api-key'] ?? '');
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({ choices: [{ message: { audio: { data: fakeMp3() } } }] }),
+        };
+      },
+      now: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const settings = makeSettings({
+      apiKey: 'kA\nkB',
+      minIntervalMs: 100000,
+      cloneMinIntervalMs: 100000,
+    });
+    await client.synthesize({ mode: 'mimo_preset', text: '一', priority: 'realtime' }, settings);
+    await client.synthesize({ mode: 'mimo_preset', text: '二', priority: 'realtime' }, settings);
+    expect(seen).toEqual(['kA', 'kB']);
+    // 两把 Key 各自上次调用为 0，无需等满 100000ms
+    expect(sleeps).toEqual([]);
+  });
 });

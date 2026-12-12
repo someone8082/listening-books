@@ -162,7 +162,13 @@ export async function importBookFile(file: File): Promise<Book> {
   }
 
   const buffer = await file.arrayBuffer();
-  const result = buildBookFromBuffer(buffer, name, undefined, appStore.get().clonedVoices);
+  const result = buildBookFromBuffer(
+    buffer,
+    name,
+    undefined,
+    appStore.get().clonedVoices,
+    appStore.get().settings.globalDefaultClonedVoiceId,
+  );
   await persistImport(result);
   showToast(
     `已导入《${result.book.title}》· ${result.book.chapterCount} 章 · ${result.book.totalChars} 字`,
@@ -178,6 +184,7 @@ export async function importSampleBook(): Promise<Book> {
     `${SAMPLE_BOOK_TITLE}.txt`,
     undefined,
     appStore.get().clonedVoices,
+    appStore.get().settings.globalDefaultClonedVoiceId,
   );
   await persistImport(result);
   showToast(`示例小说已加入书架 · ${result.book.chapterCount} 章`, 'success');

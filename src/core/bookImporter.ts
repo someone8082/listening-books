@@ -89,6 +89,7 @@ export function buildBookFromBuffer(
   fileName: string | undefined,
   deps: ImportDeps = defaultImportDeps,
   clonedVoices: ReadonlyArray<Pick<ClonedVoice, 'id' | 'name'>> = [],
+  globalDefaultClonedVoiceId?: string,
 ): ImportResult {
   const decoded = decodeTxtBuffer(buffer);
   if (detectScriptFormat(decoded.text)) {
@@ -96,6 +97,7 @@ export function buildBookFromBuffer(
       bookId: deps.newBookId(),
       now: deps.now(),
       clonedVoices,
+      globalDefaultClonedVoiceId,
     });
     return { ...built, encoding: decoded.encoding, hadBom: decoded.hadBom };
   }
