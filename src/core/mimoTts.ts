@@ -913,13 +913,14 @@ export class MimoTtsClient {
         }
         if (priority === 'realtime') {
           const ladder = REALTIME_COOLDOWN_LADDER_SEC;
-          const ladderWait = ladder[Math.min(rateLimitAttempts, ladder.length - 1)];
-          const wait = Math.max(5, retryAfter ?? ladderWait);
-          rateLimitAttempts += 1;
-          request.onRateLimitCooldown?.(wait, rateLimitAttempts);
-          await this.sleep(wait * 1000, request.signal);
-          if (rateLimitAttempts >= ladder.length) throw new MimoRateLimitError(wait);
-          continue;
+          if (rateLimitAttempts < ladder.length) {
+            const wait = Math.max(5, retryAfter ?? ladder[rateLimitAttempts]);
+            rateLimitAttempts += 1;
+            request.onRateLimitCooldown?.(wait, rateLimitAttempts);
+            await this.sleep(wait * 1000, request.signal);
+            continue;
+          }
+          throw new MimoRateLimitError(waitSec);
         }
         throw new MimoRateLimitError(waitSec);
       }

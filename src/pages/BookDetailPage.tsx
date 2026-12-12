@@ -8,11 +8,14 @@ import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { CharacterSheet } from '../components/CharacterSheet';
 import { speakerColorVar } from '../core/characterBinding';
+import { annotateChapter, matchVoicesToCharacters } from '../core/aiService';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import { play } from '../state/player';
 import {
   addCharacter,
+  applyAnnotation,
+  applyVoiceMatches,
   mergeCharacters,
   resumeFromProgress,
   selectChapter,
@@ -47,6 +50,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const loading = useAppStore((state) => state.chaptersLoading);
   const characters = useAppStore((state) => state.characters);
   const clonedVoices = useAppStore((state) => state.clonedVoices);
+  const settings = useAppStore((state) => state.settings);
   const forceSingleVoice = useAppStore((state) => state.settings.playback.forceSingleVoice);
   // 设置页的全局单音色开关会覆盖书籍级设置，角标必须跟着显示真实生效的模式
   const singleVoice = book ? book.castMode === 'single' || forceSingleVoice : false;
@@ -60,6 +64,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [mergeMode, setMergeMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeTarget, setMergeTarget] = useState('');
+  const [detailedDirecting, setDetailedDirecting] = useState(false);
+  const [aiBusy, setAiBusy] = useState<'chapter' | 'all' | 'match' | null>(null);
+  const [aiProgress, setAiProgress] = useState('');
 
   if (!book) {
     return (
@@ -81,6 +88,68 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const resumeIndex = Math.min(Math.max(0, book.lastChapterIndex), Math.max(0, chapters.length - 1));
   const resumeLineIndex = Math.max(0, book.lastLineIndex);
   const hasProgress = book.lastChapterIndex > 0 || resumeLineIndex > 0;
+
+  const ensureLlm = (): boolean => {
+    if (!settings.llm.apiKey.trim() || !settings.llm.baseUrl.trim() || !settings.llm.model.trim()) {
+      showToast('请先在设置页填写 AI 解析模型（LLM）', 'error');
+      return false;
+    }
+    return true;
+  };
+
+  const annotateOne = async (chIndex: number): Promise<void> => {
+    const chapter = chapters[chIndex];
+    if (!chapter) return;
+    const result = await annotateChapter(settings.llm, {
+      lines: chapter.lines.map((l) => l.text),
+      knownNames: characters.map((c) => c.name),
+      detailedDirecting,
+    });
+    await applyAnnotation(book.id, chapter.id, result);
+  };
+
+  const runAnnotateChapter = async (): Promise<void> => {
+    if (!ensureLlm()) return;
+    setAiBusy('chapter');
+    setAiProgress(`AI 解析第 ${activeIndex + 1} 章…`);
+    try {
+      await annotateOne(activeIndex);
+      showToast(`已解析第 ${activeIndex + 1} 章`, 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
+    } finally {
+      setAiBusy(null);
+      setAiProgress('');
+    }
+  };
+
+  const runAnnotateAll = async (): Promise<void> => {
+    if (!ensureLlm()) return;
+    setAiBusy('all');
+    try {
+      for (let i = 0; i < chapters.length; i += 1) {
+        setAiProgress(`AI 解析 ${i + 1}/${chapters.length} 章…`);
+        await annotateOne(i);
+      }
+      showToast(`已解析全书 ${chapters.length} 章`, 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
+    } finally {
+      setAiBusy(null);
+      setAiProgress('');
+    }
+  };
+
+  const runMatchVoices = async (): Promise<void> => {
+    setAiBusy('match');
+    try {
+      const matches = matchVoicesToCharacters(characters, clonedVoices);
+      const moved = await applyVoiceMatches(matches);
+      showToast(moved > 0 ? `已为 ${moved} 个角色智能匹配音色` : '没有可匹配的角色', 'success');
+    } finally {
+      setAiBusy(null);
+    }
+  };
 
   /** 点击章节：从本章第 1 句开始 */
   const startFrom = async (index: number): Promise<void> => {
@@ -149,9 +218,14 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 <span class="chip__dot" />
                 {singleVoice ? '单音色通读' : '多人配音'}
               </span>
-              <span class="chip">
-                <span class="chip__dot" style={{ background: 'var(--warning)' }} />
-                角色待解析
+              <span class={`chip${book.aiParsedChapters > 0 ? ' chip--accent' : ''}`}>
+                <span
+                  class="chip__dot"
+                  style={{ background: book.aiParsedChapters > 0 ? 'var(--success)' : 'var(--warning)' }}
+                />
+                {book.aiParsedChapters > 0
+                  ? `已解析 ${book.aiParsedChapters}/${book.chapterCount} 章`
+                  : '角色待解析'}
               </span>
             </div>
           </div>
@@ -251,6 +325,48 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
             class={`detail-col detail-col--cast${view === 'cast' ? ' is-mobile-active' : ''}`}
           >
           <div class="stack">
+            <div class="field">
+              <span class="field__label">AI 角色解析（BYOK）</span>
+              <div class="pill-row">
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  disabled={aiBusy !== null}
+                  onClick={() => void runAnnotateChapter()}
+                >
+                  AI 解析本章
+                </button>
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  disabled={aiBusy !== null}
+                  onClick={() => void runAnnotateAll()}
+                >
+                  AI 解析全书
+                </button>
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  disabled={aiBusy !== null}
+                  onClick={() => void runMatchVoices()}
+                >
+                  一键智能匹配音色
+                </button>
+              </div>
+              <label class="check-row">
+                <input
+                  type="checkbox"
+                  checked={detailedDirecting}
+                  onChange={(event) => setDetailedDirecting(event.currentTarget.checked)}
+                />
+                <span>精标导演模式（逐句填语气/动作，会打散旁白合并省流）</span>
+              </label>
+              {aiProgress ? <p class="sheet__hint">{aiProgress}</p> : null}
+              <p class="sheet__hint">
+                解析只回填说话人与情绪标签，不改写原文；先在设置页配置 AI 模型（BYOK）。
+              </p>
+            </div>
+
             <div class="field">
               <span class="field__label">配音模式</span>
               <div class="segmented">

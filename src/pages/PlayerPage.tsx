@@ -24,6 +24,8 @@ import { SleepTimerModal } from '../components/SleepTimerModal';
 import { ExportDialog } from '../components/ExportDialog';
 import { SpeedSeekSheet } from '../components/SpeedSeekSheet';
 import { CharacterSheet } from '../components/CharacterSheet';
+import { AiReaderModal } from '../components/AiReaderModal';
+import { annotateChapter } from '../core/aiService';
 import type { TabKey } from '../components/TabBar';
 import {
   jumpToLine,
@@ -42,7 +44,14 @@ import {
   usePlayerSnapshot,
   useRealtimeCooldown,
 } from '../state/player';
-import { addCharacter, assignLineSpeaker, selectChapter, showToast, useAppStore } from '../state/store';
+import {
+  addCharacter,
+  applyAnnotation,
+  assignLineSpeaker,
+  selectChapter,
+  showToast,
+  useAppStore,
+} from '../state/store';
 interface PlayerPageProps {
   onNavigate: (tab: TabKey) => void;
 }
@@ -56,6 +65,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const chapterIndex = useAppStore((state) => state.activeChapterIndex);
   const characters = useAppStore((state) => state.characters);
   const clonedVoices = useAppStore((state) => state.clonedVoices);
+  const settings = useAppStore((state) => state.settings);
   const chapterForExport = chapters[chapterIndex] ?? null;
 
   const [speedSheetOpen, setSpeedSheetOpen] = useState(false);
@@ -64,6 +74,8 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const [newAssignName, setNewAssignName] = useState('');
   const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
+  const [readerOpen, setReaderOpen] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   const speakerLabel = (speakerId: string): string => {
@@ -109,6 +121,29 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     if (!created) return;
     setNewAssignName('');
     await applyAssignment(created.id, created.name);
+  };
+
+  const runAnnotateChapter = async (): Promise<void> => {
+    const chapter = chapters[chapterIndex];
+    if (!book || !chapter) return;
+    if (!settings.llm.apiKey.trim() || !settings.llm.baseUrl.trim() || !settings.llm.model.trim()) {
+      showToast('请先在设置页填写 AI 解析模型（LLM）', 'error');
+      return;
+    }
+    setAiBusy(true);
+    try {
+      const result = await annotateChapter(settings.llm, {
+        lines: chapter.lines.map((l) => l.text),
+        knownNames: characters.map((c) => c.name),
+        detailedDirecting: false,
+      });
+      await applyAnnotation(book.id, chapter.id, result);
+      showToast('已 AI 解析本章', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
+    } finally {
+      setAiBusy(false);
+    }
   };
 
   const { lines, lineIndex, status } = snapshot;
@@ -206,6 +241,17 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         </div>
 
         <div class="player-tools">
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm"
+            disabled={aiBusy}
+            onClick={() => void runAnnotateChapter()}
+          >
+            {aiBusy ? 'AI 解析中…' : 'AI 解析本章'}
+          </button>
+          <button type="button" class="btn btn--ghost btn--sm" onClick={() => setReaderOpen(true)}>
+            AI 阅读
+          </button>
           <button type="button" class="btn btn--ghost btn--sm" onClick={() => setExportOpen(true)}>
             导出本章音频
           </button>
@@ -457,6 +503,14 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         open={editingCharacter !== null}
         character={editingCharacter}
         onClose={() => setEditingCharacter(null)}
+      />
+
+      <AiReaderModal
+        open={readerOpen}
+        book={book}
+        chapters={chapters}
+        llm={settings.llm}
+        onClose={() => setReaderOpen(false)}
       />
     </>
   );

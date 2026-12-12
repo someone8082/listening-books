@@ -269,6 +269,32 @@ export async function getAudioCache(key: string): Promise<AudioCacheEntry | unde
   );
 }
 
+// ---------------------------------------------------------------------------
+// AI 阅读历史（aiHistory，keyPath: bookId）
+// ---------------------------------------------------------------------------
+
+export interface AiHistoryRecord {
+  bookId: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  updatedAt: number;
+}
+
+export async function getAiHistory(bookId: string): Promise<AiHistoryRecord | undefined> {
+  const db = await openDb();
+  return wrapRequest<AiHistoryRecord | undefined>(
+    db.transaction('aiHistory').objectStore('aiHistory').get(bookId) as IDBRequest<
+      AiHistoryRecord | undefined
+    >,
+  );
+}
+
+export async function putAiHistory(record: AiHistoryRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('aiHistory', 'readwrite');
+  tx.objectStore('aiHistory').put(record);
+  await wrapTransaction(tx);
+}
+
 export async function putAudioCache(entry: AudioCacheEntry): Promise<void> {
   const db = await openDb();
   const tx = db.transaction('audioCache', 'readwrite');

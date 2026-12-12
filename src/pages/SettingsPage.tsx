@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
 import { joinEndpoint } from '../core/httpClient';
+import { testLlmConnection } from '../core/aiService';
 import {
   CLONE_SCENE_OPTIONS,
   MIMO_BASE_URL_PRESETS,
@@ -84,6 +85,23 @@ const FONT_SCALE_OPTIONS: ReadonlyArray<{
   { value: 'large', label: '大字' },
 ];
 
+const LLM_PRESETS: ReadonlyArray<{
+  id: 'deepseek' | 'gemini' | 'mimo' | 'custom';
+  label: string;
+  baseUrl: string;
+  model: string;
+}> = [
+  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  {
+    id: 'gemini',
+    label: 'Gemini(兼容)',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-1.5-flash',
+  },
+  { id: 'mimo', label: 'MiMo LLM', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2' },
+  { id: 'custom', label: '自定义', baseUrl: '', model: '' },
+];
+
 const STORE_LABELS: Record<StoreStat['name'], string> = {
   books: '书籍',
   chapters: '章节',
@@ -111,6 +129,8 @@ export function SettingsPage() {
 
   const [pendingDelete, setPendingDelete] = useState<ClonedVoice | null>(null);
   const [stats, setStats] = useState<StoreStat[]>([]);
+  const [llmTesting, setLlmTesting] = useState(false);
+  const [llmTestMsg, setLlmTestMsg] = useState('');
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
@@ -250,6 +270,18 @@ export function SettingsPage() {
   const normalizedPreviewUrl = settings.mimo.baseUrl.trim()
     ? joinEndpoint(settings.mimo.baseUrl, '/chat/completions')
     : '未填写';
+
+  const runTestLlm = async (): Promise<void> => {
+    setLlmTesting(true);
+    setLlmTestMsg('');
+    try {
+      const result = await testLlmConnection(settings.llm);
+      setLlmTestMsg(result.message);
+      showToast(result.message, result.ok ? 'success' : 'error');
+    } finally {
+      setLlmTesting(false);
+    }
+  };
 
   const query = filterText.trim().toLowerCase();
   const filteredVoices = query
@@ -786,6 +818,87 @@ export function SettingsPage() {
                       : '测试文字捏声'}
                 </button>
               </div>
+            </div>
+          </div>
+        </section>
+
+        {/* AI 解析与阅读模型（BYOK） */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">AI 解析与阅读模型（BYOK）</h2>
+              <p class="settings-card__sub">
+                用于「AI 解析角色」与「AI 阅读」问答；支持任意 OpenAI 兼容接口
+              </p>
+            </div>
+          </div>
+          <div class="field-stack">
+            <div class="field">
+              <span class="field__label">供应商预设</span>
+              <div class="pill-row">
+                {LLM_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    class={`pill${settings.llm.provider === preset.id ? ' is-active' : ''}`}
+                    onClick={() =>
+                      updateAppSettings({
+                        llm: {
+                          provider: preset.id,
+                          ...(preset.baseUrl ? { baseUrl: preset.baseUrl } : {}),
+                          ...(preset.model ? { model: preset.model } : {}),
+                        },
+                      })
+                    }
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div class="field-grid">
+              <label class="field">
+                <span class="field__label">模型名</span>
+                <input
+                  type="text"
+                  class="text-input"
+                  value={settings.llm.model}
+                  onInput={(event) => updateAppSettings({ llm: { model: event.currentTarget.value } })}
+                />
+              </label>
+              <label class="field">
+                <span class="field__label">Base URL</span>
+                <input
+                  type="url"
+                  class="text-input"
+                  value={settings.llm.baseUrl}
+                  onInput={(event) =>
+                    updateAppSettings({ llm: { baseUrl: event.currentTarget.value } })
+                  }
+                />
+              </label>
+            </div>
+            <label class="field">
+              <span class="field__label">API Key（仅存本机，不上传）</span>
+              <input
+                type="password"
+                class="text-input"
+                autoComplete="off"
+                placeholder="填写 LLM API Key"
+                value={settings.llm.apiKey}
+                onInput={(event) => updateAppSettings({ llm: { apiKey: event.currentTarget.value } })}
+              />
+            </label>
+            <div class="input-with-btn">
+              <button
+                type="button"
+                class="btn btn--ghost btn--sm"
+                disabled={llmTesting}
+                onClick={() => void runTestLlm()}
+              >
+                {llmTesting ? '测试中…' : '测试连接'}
+              </button>
+              {llmTestMsg ? <span class="field__hint">{llmTestMsg}</span> : null}
             </div>
           </div>
         </section>

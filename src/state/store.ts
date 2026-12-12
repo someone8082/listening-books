@@ -6,6 +6,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
+import type { AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
 import {
   computeSentenceCounts,
   makeCharacterProfile,
@@ -404,6 +405,106 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   await refreshCharacters();
   await recalcSentenceCounts();
   return moved;
+}
+
+/** AI 解析计数 +1（封顶章节数） */
+async function incrementAiParsed(bookId: string): Promise<void> {
+  const { activeBook } = appStore.get();
+  if (!activeBook || activeBook.id !== bookId) return;
+  const next: Book = {
+    ...activeBook,
+    aiParsedChapters: Math.min(activeBook.chapterCount, activeBook.aiParsedChapters + 1),
+  };
+  await putBook(next);
+  appStore.set((prev) => ({ ...prev, activeBook: next }));
+  await refreshBooks();
+}
+
+/**
+ * 应用一章的 AI 标注：补建缺失角色、按行号回填 speakerId/styleTag/directingHint/skip，
+ * 并落库。不改写原文（只按行号映射）。
+ */
+export async function applyAnnotation(
+  bookId: string,
+  chapterId: string,
+  result: AnnotationResult,
+): Promise<void> {
+  const state = appStore.get();
+  const chapter = state.activeChapters.find((c) => c.id === chapterId);
+  if (!chapter) return;
+
+  const characters = [...state.characters];
+  const nameToId = new Map<string, string>();
+  for (const c of characters) nameToId.set(c.name, c.id);
+  const narratorId = characters.find((c) => c.isNarrator)?.id ?? NARRATOR_ID;
+  nameToId.set('旁白', narratorId);
+
+  for (const ac of result.characters) {
+    const existing = characters.find((c) => c.name === ac.name);
+    if (!existing) {
+      const profile = makeCharacterProfile(bookId, ac.name, characters.length + 1);
+      if (ac.gender) profile.gender = ac.gender;
+      if (ac.ageGroup) profile.ageGroup = ac.ageGroup;
+      if (ac.voiceDescription) profile.voiceDescription = ac.voiceDescription;
+      await putCharacter(profile);
+      characters.push(profile);
+      nameToId.set(ac.name, profile.id);
+    } else {
+      if (ac.gender) existing.gender = ac.gender;
+      if (ac.ageGroup) existing.ageGroup = ac.ageGroup;
+      if (ac.voiceDescription) existing.voiceDescription = ac.voiceDescription;
+      await putCharacter(existing);
+    }
+  }
+
+  const byIndex = new Map(result.lines.map((l) => [l.i, l]));
+  const lines = chapter.lines.map((line, pos) => {
+    const ann = byIndex.get(pos);
+    if (!ann) return line;
+    const speakerId =
+      ann.speaker === '旁白'
+        ? narratorId
+        : (nameToId.get(ann.speaker) ?? line.speakerId);
+    return {
+      ...line,
+      speakerId,
+      styleTag: ann.tag ?? line.styleTag,
+      directingHint: ann.hint ?? line.directingHint,
+      skip: ann.skip ?? line.skip,
+    };
+  });
+
+  const nextChapter: Chapter = { ...chapter, lines, aiAnnotated: true };
+  appStore.set((prev) => ({
+    ...prev,
+    activeChapters: prev.activeChapters.map((c) => (c.id === chapterId ? nextChapter : c)),
+    characters,
+  }));
+  await putChapter(nextChapter);
+  await recalcSentenceCounts();
+  await incrementAiParsed(bookId);
+}
+
+/** 应用「一键智能匹配音色」结果，返回改动角色数 */
+export async function applyVoiceMatches(matches: readonly CharacterVoiceMatch[]): Promise<number> {
+  const state = appStore.get();
+  const byId = new Map(matches.map((m) => [m.characterId, m]));
+  let changed = 0;
+  const next = state.characters.map((c) => {
+    const m = byId.get(c.id);
+    if (!m) return c;
+    changed += 1;
+    return {
+      ...c,
+      engine: m.engine,
+      clonedVoiceId: m.clonedVoiceId,
+      presetVoice: m.presetVoice,
+    };
+  });
+  if (changed === 0) return 0;
+  appStore.set((prev) => ({ ...prev, characters: next }));
+  await Promise.all(next.map((c) => putCharacter(c)));
+  return changed;
 }
 
 /** 播放页即时改派单句说话人；返回更新后的章节供播放器重载 */

@@ -2396,6 +2396,10 @@ p {
   }
 
   .settings-stack .settings-card:nth-child(4) {
+    order: 5;
+  }
+
+  .settings-stack .settings-card:nth-child(5) {
     order: 4;
   }
 }
@@ -2502,4 +2506,36 @@ p {
 /* A3 跳过行（音效 / 纯标点）：淡色展示，不朗读 */
 .script-line.is-skip {
   opacity: 0.5;
+}
+
+/* Batch B：AI 阅读弹窗与工具条 */
+.player-tools {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-answer {
+  margin-top: 12px;
+}
+
+.ai-answer__text {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  font-size: var(--fs-body);
+  line-height: 1.7;
+  color: var(--text-primary);
+}
+
+.ai-reader-history {
+  margin-top: 12px;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+}
+
+.ai-reader-history ul {
+  margin: 8px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
