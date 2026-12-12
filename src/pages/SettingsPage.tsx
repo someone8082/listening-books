@@ -16,6 +16,7 @@ import {
   MIMO_PRESET_VOICES,
   MimoRateLimitError,
   mimoTtsClient,
+  parseApiKeys,
   type MimoRequestDiagnostics,
 } from '../core/mimoTts';
 import {
@@ -35,8 +36,6 @@ import { ConfirmDialog } from '../components/Overlay';
 import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
 import {
   EditIcon,
-  EyeIcon,
-  EyeOffIcon,
   PlayIcon,
   PlusIcon,
   SoundWaveIcon,
@@ -75,6 +74,16 @@ const SCENE_CHOICES: ReadonlyArray<{ id: SceneChoice; label: string; hint: strin
   ...CLONE_SCENE_OPTIONS,
 ];
 
+const FONT_SCALE_OPTIONS: ReadonlyArray<{
+  value: 'compact' | 'standard' | 'comfortable' | 'large';
+  label: string;
+}> = [
+  { value: 'compact', label: '紧凑' },
+  { value: 'standard', label: '标准' },
+  { value: 'comfortable', label: '舒适' },
+  { value: 'large', label: '大字' },
+];
+
 const STORE_LABELS: Record<StoreStat['name'], string> = {
   books: '书籍',
   chapters: '章节',
@@ -100,7 +109,6 @@ export function SettingsPage() {
     '一位二十多岁的年轻女性，声音清冷略带慵懒，语速舒缓克制，情感内敛。',
   );
 
-  const [showKey, setShowKey] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ClonedVoice | null>(null);
   const [stats, setStats] = useState<StoreStat[]>([]);
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
@@ -515,33 +523,28 @@ export function SettingsPage() {
           <div class="field-stack">
             <label class="field">
               <span class="field__label">API Key（仅存本机，不上传）</span>
-              <div class="input-with-btn">
-                <input
-                  type={showKey ? 'text' : 'password'}
-                  class="text-input"
-                  placeholder="填写小米 MiMo API Key"
-                  autoComplete="off"
-                  value={settings.mimo.apiKey}
-                  onInput={(event) =>
-                    updateAppSettings({ mimo: { apiKey: event.currentTarget.value } })
-                  }
-                  onBlur={(event) => {
-                    const nextKey = event.currentTarget.value.trim();
-                    if (nextKey === lastAppliedKeyRef.current) return;
-                    lastAppliedKeyRef.current = nextKey;
-                    mimoTtsClient.resetCooldown();
-                    setCooldownSec(0);
-                  }}
-                />
-                <button
-                  type="button"
-                  class="icon-btn"
-                  aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
-                  onClick={() => setShowKey((prev) => !prev)}
-                >
-                  {showKey ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
-                </button>
-              </div>
+              <textarea
+                class="text-input text-area"
+                rows={2}
+                placeholder="填写小米 MiMo API Key（支持每行一个，自动轮询）"
+                autoComplete="off"
+                spellcheck={false}
+                value={settings.mimo.apiKey}
+                onInput={(event) =>
+                  updateAppSettings({ mimo: { apiKey: event.currentTarget.value } })
+                }
+                onBlur={(event) => {
+                  const nextKey = event.currentTarget.value.trim();
+                  if (nextKey === lastAppliedKeyRef.current) return;
+                  lastAppliedKeyRef.current = nextKey;
+                  mimoTtsClient.resetCooldown();
+                  setCooldownSec(0);
+                }}
+              />
+              <span class="field__hint">
+                支持每行填一个 Key 自动轮询；仅在平台按 Key 独立限流时提效，若同账号共享配额则无效（当前识别{' '}
+                {parseApiKeys(settings.mimo.apiKey).length} 个 Key）
+              </span>
             </label>
 
             <div class="field">
@@ -832,6 +835,23 @@ export function SettingsPage() {
                   简洁无衬线
                 </button>
               </div>
+            </div>
+
+            <div class="field">
+              <span class="field__label">字号大小</span>
+              <div class="segmented segmented--four">
+                {FONT_SCALE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    class={`segmented__item${settings.fontScale === option.value ? ' is-active' : ''}`}
+                    onClick={() => updateAppSettings({ fontScale: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <span class="field__hint">桌面端默认已放大一档；可在此按需调整全局字号</span>
             </div>
 
             <label class="switch-row">

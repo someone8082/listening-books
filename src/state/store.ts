@@ -32,6 +32,7 @@ import {
 } from '../storage/db';
 import {
   DEFAULT_SETTINGS,
+  applyFontScale,
   applyReadingFont,
   applyTheme,
   loadSettings,
@@ -147,7 +148,7 @@ export async function refreshBooks(): Promise<void> {
 }
 
 async function persistImport(result: ImportResult): Promise<void> {
-  await saveBookWithChapters(result.book, result.chapters);
+  await saveBookWithChapters(result.book, result.chapters, result.characters ?? []);
   await refreshBooks();
 }
 
@@ -161,7 +162,7 @@ export async function importBookFile(file: File): Promise<Book> {
   }
 
   const buffer = await file.arrayBuffer();
-  const result = buildBookFromBuffer(buffer, name);
+  const result = buildBookFromBuffer(buffer, name, undefined, appStore.get().clonedVoices);
   await persistImport(result);
   showToast(
     `已导入《${result.book.title}》· ${result.book.chapterCount} 章 · ${result.book.totalChars} 字`,
@@ -172,7 +173,12 @@ export async function importBookFile(file: File): Promise<Book> {
 
 export async function importSampleBook(): Promise<Book> {
   const buffer = new TextEncoder().encode(SAMPLE_BOOK_TEXT).buffer as ArrayBuffer;
-  const result = buildBookFromBuffer(buffer, `${SAMPLE_BOOK_TITLE}.txt`);
+  const result = buildBookFromBuffer(
+    buffer,
+    `${SAMPLE_BOOK_TITLE}.txt`,
+    undefined,
+    appStore.get().clonedVoices,
+  );
   await persistImport(result);
   showToast(`示例小说已加入书架 · ${result.book.chapterCount} 章`, 'success');
   return result.book;
@@ -506,6 +512,7 @@ export function updateAppSettings(
   const next = patchSettings(patch);
   applyTheme(next.theme);
   applyReadingFont(next.readingFont);
+  applyFontScale(next.fontScale);
   appStore.set((prev) => ({ ...prev, theme: next.theme, settings: next }));
   return next;
 }
@@ -554,6 +561,7 @@ export async function initApp(): Promise<void> {
   const settings = loadSettings();
   applyTheme(settings.theme);
   applyReadingFont(settings.readingFont);
+  applyFontScale(settings.fontScale);
   appStore.set((prev) => ({ ...prev, theme: settings.theme, settings }));
   await Promise.all([refreshBooks(), refreshClonedVoices()]);
 }

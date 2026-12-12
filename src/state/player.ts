@@ -401,6 +401,7 @@ function planChapterSegments(): { segments: LineSegment[]; plans: VoicePlan[] } 
   const plans = snapshot.lines.map((l) => voiceResolver(l));
   const keyOf = (_line: ScriptLine, i: number): string => {
     const plan = plans[i];
+    if (_line.skip) return ''; // 跳过行不参与合并
     if (!engineToMode(plan.engine)) return ''; // 离线音色不合并
     return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
   };
@@ -560,6 +561,7 @@ export function planChapterExportSegments(chapter: Chapter): LineSegment[] {
   const plans = chapter.lines.map((l) => voiceResolver(l));
   const keyOf = (_line: ScriptLine, i: number): string => {
     const plan = plans[i];
+    if (_line.skip) return '';
     if (!engineToMode(plan.engine)) return '';
     return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
   };
@@ -648,9 +650,14 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     systemFallback = false;
   }
   const useAudio = mode !== null && !systemFallback;
+  const skipLine = line.skip === true;
 
   try {
-    if (useAudio) {
+    if (skipLine) {
+      // 跳过行（音效 / 纯标点 / 指导为「跳过」）：不送 TTS，直接前进
+      audioLineActive = false;
+      activePlayback = null;
+    } else if (useAudio) {
       // 合成等待期也属于「本条正在用音频链路」：此时改倍速不应重启本句
       audioLineActive = true;
       activePlayback = segments.length > 0 ? { segments, segmentIndex: segIdx } : null;
@@ -677,7 +684,7 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     if (myGeneration !== generation) return;
 
     // 音频块整段读完：把游标推进到段末，再走「读完本句」逻辑（含章末判定）
-    if (useAudio && playerEngine.getSnapshot().lineIndex !== segment.endIndex) {
+    if (!skipLine && useAudio && playerEngine.getSnapshot().lineIndex !== segment.endIndex) {
       playerEngine.goToLine(segment.endIndex);
     }
 

@@ -178,7 +178,7 @@ try {
 
   // 3. 配置 MiMo 并测试三模型 + 断言 api-key 请求头
   await page.locator('.tab', { hasText: '设置' }).click();
-  await page.locator('input[placeholder="填写小米 MiMo API Key"]').fill('tp-test-key-001');
+  await page.locator('textarea[placeholder^="填写小米 MiMo API Key"]').fill('tp-test-key-001');
   await page.locator('.pill', { hasText: 'Token Plan (国内)' }).click();
   await page.waitForTimeout(200);
 

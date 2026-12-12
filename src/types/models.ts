@@ -6,6 +6,8 @@ export type GenderTag = 'male' | 'female' | 'child' | 'neutral';
 export type AgeTag = 'child' | 'teen' | 'youth' | 'middle' | 'elder';
 export type TtsEngine = 'mimo_clone' | 'mimo_design' | 'mimo_preset' | 'custom_tts' | 'system_tts';
 export type AudioMimeType = 'audio/wav' | 'audio/mpeg';
+/** 全局字号档位 */
+export type FontScale = 'compact' | 'standard' | 'comfortable' | 'large';
 
 /**
  * 克隆音色的默认演出场景。
@@ -65,6 +67,8 @@ export interface ScriptLine {
   styleTag?: string;
   /** 可选单句配音指导语（拼入 MiMo user role） */
   directingHint?: string;
+  /** 跳过标记：音效 / 纯标点 / 配音指导为「跳过」的行不送 TTS，仅淡色展示 */
+  skip?: boolean;
 }
 
 export interface Chapter {
@@ -158,6 +162,7 @@ export interface LlmSettings {
 export interface AppSettings {
   theme: 'dark' | 'light';
   readingFont: 'sans' | 'serif';
+  fontScale: FontScale;
   globalDefaultClonedVoiceId?: string;
   playback: PlaybackSettings;
   mimo: MimoSettings;

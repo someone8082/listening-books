@@ -3,7 +3,7 @@
  * 与 IndexedDB 解耦，依赖以参数注入，便于确定性单测。
  */
 
-import type { Book, Chapter, ScriptLine } from '../types/models';
+import type { Book, Chapter, CharacterProfile, ClonedVoice, ScriptLine } from '../types/models';
 import { NARRATOR_ID, UNKNOWN_SPEAKER_ID } from '../types/models';
 import {
   buildScriptLines,
@@ -12,6 +12,7 @@ import {
   inferBookTitle,
   parseTxtContent,
 } from './txtParser';
+import { buildScriptBook, detectScriptFormat } from './scriptParser';
 
 export interface ImportDeps {
   newBookId: () => string;
@@ -29,6 +30,8 @@ export const defaultImportDeps: ImportDeps = {
 export interface ImportResult {
   book: Book;
   chapters: Chapter[];
+  /** 结构化剧本导入自动生成的角色（含旁白）；普通小说解析时为 undefined */
+  characters?: CharacterProfile[];
   encoding: string;
   hadBom: boolean;
 }
@@ -77,13 +80,25 @@ export function buildBookFromText(
   return { book, chapters };
 }
 
-/** 从文件字节导入（浏览器入口） */
+/**
+ * 从文件字节导入（浏览器入口）。
+ * 自动探测结构化剧本范式：命中则走剧本解析（自动建角色），否则走普通小说解析。
+ */
 export function buildBookFromBuffer(
   buffer: ArrayBuffer,
   fileName: string | undefined,
   deps: ImportDeps = defaultImportDeps,
+  clonedVoices: ReadonlyArray<Pick<ClonedVoice, 'id' | 'name'>> = [],
 ): ImportResult {
   const decoded = decodeTxtBuffer(buffer);
+  if (detectScriptFormat(decoded.text)) {
+    const built = buildScriptBook(decoded.text, fileName, {
+      bookId: deps.newBookId(),
+      now: deps.now(),
+      clonedVoices,
+    });
+    return { ...built, encoding: decoded.encoding, hadBom: decoded.hadBom };
+  }
   const built = buildBookFromText(decoded.text, fileName, deps);
   return { ...built, encoding: decoded.encoding, hadBom: decoded.hadBom };
 }

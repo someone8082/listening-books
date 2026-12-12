@@ -36,6 +36,33 @@ export const FALLBACK_USER_CONTENT = '自然、清晰地朗读';
 /** 实时听书 429 阶梯冷却（秒）：依次 15 → 30 → 60；批量导出仍用 rateLimitCooldownSec */
 export const REALTIME_COOLDOWN_LADDER_SEC = [15, 30, 60] as const;
 
+/**
+ * 解析多 API Key：支持换行 / 逗号 / 分号分隔，trim、去空、去重（保序）。
+ * 单 Key 输入 100% 兼容旧配置。
+ */
+export function parseApiKeys(raw: string): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const part of (raw ?? '').split(/[\n\r,;，；]+/)) {
+    const key = part.trim();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** 32 位 FNV-1a 指纹：仅用于内存 Map 键与日志，绝不暴露明文 Key */
+export function keyFingerprint(key: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
 export type { CloneSceneMode };
 
 /**
@@ -255,9 +282,12 @@ export function composeAssistantContent(rawText: string, styleTag?: string): str
   return `${tag}${cleaned}`;
 }
 
-/** 构造认证请求头 */
-export function buildMimoHeaders(settings: Pick<MimoSettings, 'apiKey' | 'authHeader'>): Record<string, string> {
-  const apiKey = settings.apiKey.trim();
+/** 构造认证请求头（可显式指定本次使用的 Key，用于多 Key 轮询） */
+export function buildMimoHeaders(
+  settings: Pick<MimoSettings, 'apiKey' | 'authHeader'>,
+  apiKeyOverride?: string,
+): Record<string, string> {
+  const apiKey = (apiKeyOverride ?? settings.apiKey).trim();
   if (!apiKey) {
     throw new Error('请先在设置中填写小米 MiMo API Key');
   }
@@ -453,6 +483,10 @@ export class MimoTtsClient {
   private readonly lastCallEndedByMode = new Map<MimoMode, number>();
   /** 各模型独立的 429 冷却截止时间，clone / design / preset 互不连坐 */
   private readonly cooldownUntilByMode = new Map<MimoMode, number>();
+  /** 多 Key 池：`${keyFingerprint}:${mode}` → 该 Key 该模型的冷却截止时间 */
+  private readonly poolCooldown = new Map<string, number>();
+  /** 最近一次解析出的 Key 列表（供冷却查询 / 诊断，不暴露明文） */
+  private lastKeys: string[] = [];
   private serialChain: Promise<void> = Promise.resolve();
 
   constructor(deps: MimoClientDeps = {}) {
@@ -461,9 +495,34 @@ export class MimoTtsClient {
     this.sleep = deps.sleep ?? abortableSleep;
   }
 
-  /** 返回某模型（缺省为全部模型取最大）的 429 冷却剩余秒数；0 表示未在冷却中 */
+  /**
+   * 返回某模型（缺省为全部模型取最大）的 429 冷却剩余秒数；0 表示未在冷却中。
+   * 多 Key 池：只要池内还有任一把 Key 对该模型未冷却，就返回 0（可继续用别的 Key 播）。
+   */
   getCooldownRemainingSec(mode?: MimoMode): number {
     const now = this.now();
+    const keys = this.lastKeys;
+
+    if (keys.length > 1) {
+      const modes: MimoMode[] = mode
+        ? [mode]
+        : ['mimo_clone', 'mimo_design', 'mimo_preset'];
+      const usable = keys.some((key) =>
+        modes.some(
+          (m) => (this.poolCooldown.get(`${keyFingerprint(key)}:${m}`) ?? 0) <= now,
+        ),
+      );
+      if (usable) return 0;
+      let minUntil = Number.POSITIVE_INFINITY;
+      for (const key of keys) {
+        for (const m of modes) {
+          const until = this.poolCooldown.get(`${keyFingerprint(key)}:${m}`) ?? 0;
+          if (until > now) minUntil = Math.min(minUntil, until);
+        }
+      }
+      return Number.isFinite(minUntil) ? Math.ceil((minUntil - now) / 1000) : 0;
+    }
+
     if (mode) {
       const until = this.cooldownUntilByMode.get(mode) ?? 0;
       return until > now ? Math.ceil((until - now) / 1000) : 0;
@@ -475,8 +534,15 @@ export class MimoTtsClient {
 
   /** 更换 API Key 或用户手动重置时清除冷却窗口（传 mode 只清该模型） */
   resetCooldown(mode?: MimoMode): void {
-    if (mode) this.cooldownUntilByMode.delete(mode);
-    else this.cooldownUntilByMode.clear();
+    if (mode) {
+      this.cooldownUntilByMode.delete(mode);
+      for (const key of [...this.poolCooldown.keys()]) {
+        if (key.endsWith(`:${mode}`)) this.poolCooldown.delete(key);
+      }
+    } else {
+      this.cooldownUntilByMode.clear();
+      this.poolCooldown.clear();
+    }
   }
 
   private setModeCooldown(mode: MimoMode, untilMs: number): void {
@@ -490,6 +556,8 @@ export class MimoTtsClient {
   /** 串行调度（全局并发度 = 1，遵守 AGENTS §6.4），并强制遵守 429 冷却与节流 */
   synthesize(request: MimoSynthesisRequest, settings: MimoSettings): Promise<MimoAudioResult> {
     const priority = request.priority ?? 'realtime';
+    const keys = parseApiKeys(settings.apiKey);
+    this.lastKeys = keys;
 
     // 试听 / 后台预取：冷却期内立即失败、不入串行链，避免被批量导出或预取拖住、也不无声等待
     if (priority === 'preview' || priority === 'prefetch') {
@@ -538,6 +606,7 @@ export class MimoTtsClient {
       }
 
       try {
+        if (keys.length > 1) return await this.executeWithKeyPool(request, settings, keys);
         return await this.executeWithRetries(request, settings);
       } finally {
         this.lastCallEndedByMode.set(request.mode, this.now());
@@ -667,6 +736,165 @@ export class MimoTtsClient {
       }
 
       // 5xx 服务端瞬时错误：2s -> 4s -> 8s 指数退避
+      if (response.status >= 500 && transientAttempts < maxTransientRetries) {
+        transientAttempts += 1;
+        await this.sleep(2000 * 2 ** (transientAttempts - 1), request.signal);
+        continue;
+      }
+
+      throw new MimoApiError(formatHttpError(response.status, response.text), response.status);
+    }
+  }
+
+  /**
+   * 多 Key 池调度：HTTP 仍全局串行（并发度 = 1）；单 Key 撞 429 只冷却该 Key，
+   * 池内还有未冷却 Key 时立即换 Key 重试（不睡、不弹冷却横幅）；
+   * 仅当全部 Key 都在冷却时才按最短剩余进入阶梯/导出冷却。
+   */
+  private async executeWithKeyPool(
+    request: MimoSynthesisRequest,
+    settings: MimoSettings,
+    keys: string[],
+  ): Promise<MimoAudioResult> {
+    const url = joinEndpoint(settings.baseUrl, '/chat/completions');
+    if (!/^https?:\/\//i.test(url)) {
+      throw new Error('小米 MiMo Base URL 无效，请填写以 https:// 开头的地址');
+    }
+    const payload = buildMimoPayload(request, settings);
+    const body = JSON.stringify(payload);
+    const priority = request.priority ?? 'realtime';
+    const isBatch = priority === 'batch';
+    const mode = request.mode;
+    const maxTransientRetries = 3;
+
+    let transientAttempts = 0;
+    let rateLimitAttempts = 0;
+    let cursor = 0;
+
+    const cooling = (key: string): boolean =>
+      (this.poolCooldown.get(`${keyFingerprint(key)}:${mode}`) ?? 0) > this.now();
+
+    while (true) {
+      if (request.signal?.aborted) {
+        throw new DOMException('操作已取消', 'AbortError');
+      }
+
+      let chosen: string | null = null;
+      for (let j = 0; j < keys.length; j += 1) {
+        const candidate = keys[(cursor + j) % keys.length];
+        if (!cooling(candidate)) {
+          chosen = candidate;
+          cursor = (cursor + j + 1) % keys.length;
+          break;
+        }
+      }
+
+      if (!chosen) {
+        // 全部 Key 冷却：最短剩余冷却等待；preview/prefetch 立即失败
+        let minUntil = Number.POSITIVE_INFINITY;
+        for (const key of keys) {
+          const until = this.poolCooldown.get(`${keyFingerprint(key)}:${mode}`) ?? 0;
+          if (until > this.now()) minUntil = Math.min(minUntil, until);
+        }
+        const remainSec = Number.isFinite(minUntil)
+          ? Math.max(1, Math.ceil((minUntil - this.now()) / 1000))
+          : 15;
+        if (priority === 'preview' || priority === 'prefetch') {
+          throw new MimoRateLimitError(
+            remainSec,
+            `小米 MiMo 全部 Key 都在限流冷却中（最短剩余 ${remainSec} 秒），请稍后重试或改用系统离线音色`,
+          );
+        }
+        if (rateLimitAttempts >= 6) throw new MimoRateLimitError(remainSec);
+        rateLimitAttempts += 1;
+        request.onRateLimitCooldown?.(remainSec, rateLimitAttempts);
+        await this.sleep(remainSec * 1000, request.signal);
+        continue;
+      }
+
+      const headers = buildMimoHeaders(settings, chosen);
+      let response;
+      try {
+        response = await httpRequest(
+          { url, method: 'POST', headers, body, signal: request.signal },
+          this.transport,
+        );
+      } catch (error) {
+        if (request.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+          throw error;
+        }
+        if (transientAttempts < maxTransientRetries) {
+          transientAttempts += 1;
+          await this.sleep(2000 * 2 ** (transientAttempts - 1), request.signal);
+          continue;
+        }
+        throw new Error(
+          `连接小米 MiMo 失败：${error instanceof Error ? error.message : '网络异常'}`,
+        );
+      }
+
+      if (response.status === 200) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(response.text);
+        } catch {
+          throw new Error('MiMo 返回了非 JSON 响应体，请检查接口地址是否正确');
+        }
+        const decoded = decodeMimoAudioResponse(parsed, payload.audio.format, payload.model);
+        const userMessage = payload.messages.find((m) => m.role === 'user');
+        const voiceKind =
+          mode === 'mimo_clone' ? 'clone' : mode === 'mimo_design' ? 'design' : 'preset';
+        return {
+          ...decoded,
+          diagnostics: {
+            model: payload.model,
+            format: payload.audio.format,
+            voiceKind,
+            userContent: userMessage?.content ?? null,
+            sceneMode:
+              mode === 'mimo_clone'
+                ? (request.sceneMode ?? request.clonedVoice?.styleMode ?? 'pure')
+                : undefined,
+          },
+        };
+      }
+
+      if (response.status === 429) {
+        const retryAfter = parseRetryAfterSec(getHeader(response.headers, 'retry-after'), this.now());
+        const waitSec = Math.max(
+          5,
+          retryAfter ??
+            (isBatch ? settings.rateLimitCooldownSec || 90 : REALTIME_COOLDOWN_LADDER_SEC[0]),
+        );
+        this.poolCooldown.set(`${keyFingerprint(chosen)}:${mode}`, this.now() + waitSec * 1000);
+
+        // 池内还有其它未冷却 Key → 立即换 Key 重试（不睡）
+        if (keys.some((key) => key !== chosen && !cooling(key))) continue;
+
+        if (isBatch) {
+          if (rateLimitAttempts < 6) {
+            rateLimitAttempts += 1;
+            request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
+            await this.sleep(waitSec * 1000, request.signal);
+            continue;
+          }
+          throw new MimoRateLimitError(waitSec);
+        }
+        if (priority === 'realtime') {
+          const ladder = REALTIME_COOLDOWN_LADDER_SEC;
+          const wait = Math.max(
+            5,
+            Math.min(waitSec, ladder[Math.min(rateLimitAttempts, ladder.length - 1)]),
+          );
+          rateLimitAttempts += 1;
+          request.onRateLimitCooldown?.(wait, rateLimitAttempts);
+          await this.sleep(wait * 1000, request.signal);
+          if (rateLimitAttempts > ladder.length) throw new MimoRateLimitError(wait);
+          continue;
+        }
+        throw new MimoRateLimitError(waitSec);
+      }
+
       if (response.status >= 500 && transientAttempts < maxTransientRetries) {
         transientAttempts += 1;
         await this.sleep(2000 * 2 ** (transientAttempts - 1), request.signal);

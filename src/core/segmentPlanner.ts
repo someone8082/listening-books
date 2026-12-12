@@ -89,7 +89,11 @@ export function coalesceLines(
     const line = lines[i];
     const rawKey = keyOf(line, i) || '';
     const mergeable =
-      rawKey.length > 0 && !line.styleTag && !line.directingHint && line.text.trim().length > 0;
+      rawKey.length > 0 &&
+      !line.styleTag &&
+      !line.directingHint &&
+      !line.skip &&
+      line.text.trim().length > 0;
     const len = line.text.length;
 
     if (mergeable && runIndices.length > 0 && runKey === rawKey && runChars + len <= maxChars) {

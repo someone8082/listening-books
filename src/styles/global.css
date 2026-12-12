@@ -2399,3 +2399,107 @@ p {
     order: 4;
   }
 }
+
+/* ================================================================
+   A1 字号档位：关键 UI 元素接入 --fs-* 变量（data-font-scale 驱动）
+   ================================================================ */
+.script-line__text {
+  font-size: var(--fs-body);
+}
+
+.speaker-chip,
+.tab__label,
+.btn {
+  font-size: var(--fs-ui);
+}
+
+.settings-card__title,
+.chapter-title,
+.character-name,
+.book-title {
+  font-size: var(--fs-title);
+}
+
+.field__label,
+.settings-card__sub,
+.deck__count,
+.player-head__sub,
+.script-line__no,
+.chip,
+.chapter-meta,
+.character-meta,
+.progress__label,
+.shelf-footnote,
+.voice-strip__label {
+  font-size: var(--fs-meta);
+}
+
+.segmented--four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* A2 播放页「这句由谁读」弹窗：角色列表 + 就地新建 + 换音色 */
+.assign-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  max-height: 42vh;
+  overflow-y: auto;
+}
+
+.assign-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.assign-item__main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  text-align: left;
+}
+
+.assign-item__main:hover {
+  background: var(--bg-elevated);
+}
+
+.assign-item.is-current .assign-item__main {
+  background: var(--accent-soft);
+}
+
+.assign-item__name {
+  font-weight: 600;
+  font-size: var(--fs-ui);
+}
+
+.assign-item__voice {
+  flex: 1 1 auto;
+  text-align: right;
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+
+.assign-new {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.assign-new .text-input {
+  flex: 1 1 auto;
+}
+
+.assign-new .btn {
+  flex: 0 0 auto;
+}
+
+/* A3 跳过行（音效 / 纯标点）：淡色展示，不朗读 */
+.script-line.is-skip {
+  opacity: 0.5;
+}

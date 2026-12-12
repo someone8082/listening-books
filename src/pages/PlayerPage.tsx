@@ -5,7 +5,7 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { ScriptLine } from '../types/models';
+import type { CharacterProfile, ScriptLine } from '../types/models';
 import { findSpeakerCharacter, speakerColorVar } from '../core/characterBinding';
 import { formatRate, formatSeekStep, formatRemaining } from '../core/playerEngine';
 import {
@@ -23,6 +23,7 @@ import {
 import { SleepTimerModal } from '../components/SleepTimerModal';
 import { ExportDialog } from '../components/ExportDialog';
 import { SpeedSeekSheet } from '../components/SpeedSeekSheet';
+import { CharacterSheet } from '../components/CharacterSheet';
 import type { TabKey } from '../components/TabBar';
 import {
   jumpToLine,
@@ -41,7 +42,7 @@ import {
   usePlayerSnapshot,
   useRealtimeCooldown,
 } from '../state/player';
-import { assignLineSpeaker, selectChapter, showToast, useAppStore } from '../state/store';
+import { addCharacter, assignLineSpeaker, selectChapter, showToast, useAppStore } from '../state/store';
 interface PlayerPageProps {
   onNavigate: (tab: TabKey) => void;
 }
@@ -54,12 +55,15 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const chapters = useAppStore((state) => state.activeChapters);
   const chapterIndex = useAppStore((state) => state.activeChapterIndex);
   const characters = useAppStore((state) => state.characters);
+  const clonedVoices = useAppStore((state) => state.clonedVoices);
   const chapterForExport = chapters[chapterIndex] ?? null;
 
   const [speedSheetOpen, setSpeedSheetOpen] = useState(false);
   const [timerOpen, setTimerOpen] = useState(false);
   const [assignTarget, setAssignTarget] = useState<ScriptLine | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [newAssignName, setNewAssignName] = useState('');
+  const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   const speakerLabel = (speakerId: string): string => {
@@ -73,6 +77,17 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     return speakerColorVar(character?.colorIndex ?? 0);
   };
 
+  const voiceLabel = (character: CharacterProfile): string => {
+    if (character.engine === 'mimo_clone') {
+      const voice = clonedVoices.find((item) => item.id === character.clonedVoiceId);
+      return `克隆 · ${voice?.name ?? '未绑定'}`;
+    }
+    if (character.engine === 'mimo_preset') return `预置 · ${character.presetVoice ?? '默认'}`;
+    if (character.engine === 'mimo_design') return '捏声';
+    if (character.engine === 'custom_tts') return '自定义';
+    return '离线';
+  };
+
   const applyAssignment = async (speakerId: string): Promise<void> => {
     const target = assignTarget;
     setAssignTarget(null);
@@ -83,6 +98,17 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     loadChapter(updated, snapshot.lineIndex);
     if (wasPlaying) play();
     showToast(`已改派给「${speakerLabel(speakerId)}」`, 'success');
+  };
+
+  const createAndAssign = async (): Promise<void> => {
+    if (!newAssignName.trim()) {
+      showToast('请填写角色名', 'error');
+      return;
+    }
+    const created = await addCharacter(newAssignName.trim());
+    if (!created) return;
+    setNewAssignName('');
+    await applyAssignment(created.id);
   };
 
   const { lines, lineIndex, status } = snapshot;
@@ -192,8 +218,9 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
               <div
                 key={line.id}
                 data-line-index={index}
-                class={`script-line${active ? ' is-active' : ''}`}
+                class={`script-line${active ? ' is-active' : ''}${line.skip ? ' is-skip' : ''}`}
                 aria-current={active ? 'true' : undefined}
+                title={line.skip ? '音效/跳过行，不朗读' : undefined}
               >
                 <span class="script-line__no">{index + 1}</span>
                 <button
@@ -335,19 +362,60 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
               「{assignTarget.text.slice(0, 36)}
               {assignTarget.text.length > 36 ? '…' : ''}」
             </p>
-            <div class="pill-row" style={{ marginTop: '12px' }}>
-              {characters.map((character) => (
-                <button
-                  key={character.id}
-                  type="button"
-                  class="pill"
-                  style={{ color: speakerColorVar(character.colorIndex) }}
-                  onClick={() => void applyAssignment(character.id)}
-                >
-                  {character.name}
-                </button>
-              ))}
+            <div class="assign-list">
+              {characters.map((character) => {
+                const current =
+                  findSpeakerCharacter(characters, assignTarget.speakerId)?.id === character.id;
+                return (
+                  <div key={character.id} class={`assign-item${current ? ' is-current' : ''}`}>
+                    <button
+                      type="button"
+                      class="assign-item__main"
+                      onClick={() => void applyAssignment(character.id)}
+                    >
+                      <span
+                        class="assign-item__name"
+                        style={{ color: speakerColorVar(character.colorIndex) }}
+                      >
+                        {character.name}
+                      </span>
+                      <span class="assign-item__voice">{voiceLabel(character)}</span>
+                      {current ? <span class="chip chip--accent">当前</span> : null}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      aria-label={`编辑「${character.name}」音色`}
+                      title="换音色"
+                      onClick={() => {
+                        setAssignTarget(null);
+                        setEditingCharacter(character);
+                      }}
+                    >
+                      <SoundWaveIcon size={16} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
+
+            <div class="assign-new">
+              <input
+                type="text"
+                class="text-input"
+                placeholder="新建角色名，如：阿棠"
+                value={newAssignName}
+                onInput={(event) => setNewAssignName(event.currentTarget.value)}
+              />
+              <button
+                type="button"
+                class="btn btn--primary btn--sm"
+                onClick={() => void createAndAssign()}
+              >
+                + 新建并指派
+              </button>
+            </div>
+
             <div class="modal__actions">
               <button
                 type="button"
@@ -383,6 +451,12 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         remainingSec={snapshot.sleepRemainingSec}
         onSelect={(mode, minutes) => setSleepTimer(mode, minutes)}
         onClose={() => setTimerOpen(false)}
+      />
+
+      <CharacterSheet
+        open={editingCharacter !== null}
+        character={editingCharacter}
+        onClose={() => setEditingCharacter(null)}
       />
     </>
   );

@@ -104,13 +104,24 @@ export async function putBook(book: Book): Promise<void> {
   await wrapTransaction(tx);
 }
 
-/** 单事务写入书籍与全部章节，保证不会出现「有书无章」的半成品 */
-export async function saveBookWithChapters(book: Book, chapters: Chapter[]): Promise<void> {
+/** 单事务写入书籍、章节（及可选角色），保证不会出现「有书无章/无角色」的半成品 */
+export async function saveBookWithChapters(
+  book: Book,
+  chapters: Chapter[],
+  characters: CharacterProfile[] = [],
+): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(['books', 'chapters'], 'readwrite');
+  const stores: StoreName[] = characters.length
+    ? ['books', 'chapters', 'characters']
+    : ['books', 'chapters'];
+  const tx = db.transaction(stores, 'readwrite');
   tx.objectStore('books').put(book);
   const chapterStore = tx.objectStore('chapters');
   for (const chapter of chapters) chapterStore.put(chapter);
+  if (characters.length) {
+    const characterStore = tx.objectStore('characters');
+    for (const character of characters) characterStore.put(character);
+  }
   await wrapTransaction(tx);
 }
 

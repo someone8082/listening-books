@@ -10,6 +10,7 @@ const STORAGE_KEY = 'qinggu_tts_settings_v1';
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   readingFont: 'serif',
+  fontScale: 'comfortable',
   // 显式声明可选键，否则 mergeDeep 的「只合并已知键」规则会把该设置静默丢弃
   globalDefaultClonedVoiceId: undefined,
   playback: {
@@ -151,4 +152,10 @@ export function applyTheme(theme: 'dark' | 'light'): void {
 export function applyReadingFont(font: 'sans' | 'serif'): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.font = font;
+}
+
+/** 把字号档位写入 <html data-font-scale="...">（驱动 tokens.css 的 --fs-* 变量） */
+export function applyFontScale(scale: 'compact' | 'standard' | 'comfortable' | 'large'): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.fontScale = scale;
 }

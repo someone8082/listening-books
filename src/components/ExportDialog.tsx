@@ -59,6 +59,12 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
 
         for (const segment of segments) {
           if (aborter.signal.aborted) return;
+          // 跳过行（音效 / 纯标点）不合成，直接计入进度
+          if (segment.lines.every((line) => line.skip)) {
+            doneLines += segment.lines.length;
+            setDone(doneLines);
+            continue;
+          }
           const chunk = await synthesizeSegmentAudio(segment, aborter.signal, (waitSec) => {
             setCooldownSec(waitSec);
           });
