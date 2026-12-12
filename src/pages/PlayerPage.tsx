@@ -510,6 +510,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         book={book}
         chapters={chapters}
         llm={settings.llm}
+        currentChapterIndex={chapterIndex}
         onClose={() => setReaderOpen(false)}
       />
     </>

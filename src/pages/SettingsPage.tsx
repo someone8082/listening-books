@@ -96,7 +96,7 @@ const LLM_PRESETS: ReadonlyArray<{
     id: 'gemini',
     label: 'Gemini(兼容)',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-1.5-flash',
+    model: 'gemini-2.5-flash',
   },
   { id: 'mimo', label: 'MiMo LLM', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2' },
   { id: 'custom', label: '自定义', baseUrl: '', model: '' },

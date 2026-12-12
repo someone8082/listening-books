@@ -105,7 +105,7 @@ export function normalizeAnnotation(
   knownNames: readonly string[],
 ): AnnotationResult {
   const root = (raw ?? {}) as { characters?: unknown; lines?: unknown };
-  const known = new Set(knownNames);
+  void knownNames;
 
   const characters: AnnotatedCharacter[] = [];
   if (Array.isArray(root.characters)) {
@@ -143,10 +143,6 @@ export function normalizeAnnotation(
       if (typeof l.tag === 'string' && l.tag.trim()) line.tag = l.tag.trim();
       if (typeof l.hint === 'string' && l.hint.trim()) line.hint = l.hint.trim();
       if (l.skip === true) line.skip = true;
-      // known 仅用于去噪（不强制丢弃未知名，AI 可新建角色）
-      if (known.size === 0) {
-        // 无既有角色表时不额外处理
-      }
       byIndex.set(i, line);
     }
   }
@@ -162,9 +158,11 @@ export function buildAnnotationMessages(input: {
   lines: readonly string[];
   knownNames: readonly string[];
   detailedDirecting: boolean;
+  startIndex?: number;
 }): ChatMessage[] {
+  const base = input.startIndex ?? 0;
   const numbered = input.lines
-    .map((text, i) => `${String(i).padStart(3, '0')}: ${text}`)
+    .map((text, i) => `${String(base + i).padStart(3, '0')}: ${text}`)
     .join('\n');
   const known = input.knownNames.length ? input.knownNames.join('、') : '（无）';
   const system: ChatMessage = {
@@ -385,10 +383,24 @@ export function searchBm25(index: Bm25Index, query: string, topK = 8): SearchHit
 export interface LlmCallOptions {
   json?: boolean;
   temperature?: number;
+  signal?: AbortSignal;
 }
 
 function llmEndpoint(baseUrl: string): string {
   return joinEndpoint(baseUrl, '/chat/completions');
+}
+
+/** 从错误响应体里尽量提取服务端错误详情 */
+function extractLlmError(rawText: string): string {
+  try {
+    const parsed = JSON.parse(rawText) as { error?: { message?: string } | string; message?: string };
+    if (typeof parsed.error === 'string' && parsed.error) return parsed.error;
+    if (typeof parsed.error === 'object' && parsed.error?.message) return parsed.error.message;
+    if (parsed.message) return parsed.message;
+  } catch {
+    // 非 JSON 错误体直接截断
+  }
+  return rawText.slice(0, 160).trim();
 }
 
 /** 调用 OpenAI 兼容 /chat/completions，返回 assistant.content */
@@ -420,11 +432,20 @@ export async function llmChat(
         Authorization: `Bearer ${settings.apiKey.trim()}`,
       },
       body,
+      signal: options.signal,
     },
     deps.transport ?? defaultHttpTransport,
   );
   if (response.status !== 200) {
-    throw new LlmApiError(`LLM 请求失败（HTTP ${response.status}）`, response.status);
+    // 有些 OpenAI 兼容端点不支持 response_format：400 时自动不带该字段降级重试一次
+    if (options.json && response.status === 400) {
+      return llmChat(settings, messages, deps, { ...options, json: false });
+    }
+    const detail = extractLlmError(response.text);
+    throw new LlmApiError(
+      `LLM 请求失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
+      response.status,
+    );
   }
   let parsed: unknown;
   try {
@@ -454,17 +475,60 @@ export async function testLlmConnection(
   }
 }
 
-/** 解析一章（返回已规整的标注） */
+export interface AnnotateChapterInput {
+  lines: readonly string[];
+  knownNames: readonly string[];
+  detailedDirecting: boolean;
+  signal?: AbortSignal;
+  /** 每批句数，默认 80，防长章输出超限被截断 */
+  batchSize?: number;
+}
+
+/**
+ * 解析一章（按 ~80 句分批，保留全局行号；前批新角色名透传后批，避免角色名分裂）。
+ * 每批失败会如实抛出（含无 JSON），由调用方提示重试/降级。
+ */
 export async function annotateChapter(
   settings: LlmSettings,
-  input: { lines: readonly string[]; knownNames: readonly string[]; detailedDirecting: boolean },
+  input: AnnotateChapterInput,
   deps: LlmDeps = {},
 ): Promise<AnnotationResult> {
-  const messages = buildAnnotationMessages(input);
-  const content = await llmChat(settings, messages, deps, { json: true, temperature: 0.1 });
-  const obj = extractJsonObject(content);
-  if (!obj) throw new LlmApiError('AI 返回无法解析为 JSON，请重试或切换模型', 200);
-  return normalizeAnnotation(obj, input.lines.length, input.knownNames);
+  const batchSize = Math.max(1, input.batchSize ?? 80);
+  const known = [...input.knownNames];
+  const merged: AnnotationResult = { characters: [], lines: [] };
+  const seenChar = new Set<string>();
+
+  for (let start = 0; start < input.lines.length; start += batchSize) {
+    const slice = input.lines.slice(start, start + batchSize);
+    const messages = buildAnnotationMessages({
+      lines: slice,
+      knownNames: known,
+      detailedDirecting: input.detailedDirecting,
+      startIndex: start,
+    });
+    const content = await llmChat(settings, messages, deps, {
+      json: true,
+      temperature: 0.1,
+      signal: input.signal,
+    });
+    const obj = extractJsonObject(content);
+    if (!obj) throw new LlmApiError('AI 返回无法解析为 JSON，请重试或切换模型', 200);
+    const res = normalizeAnnotation(obj, input.lines.length, known);
+    for (const c of res.characters) {
+      if (!seenChar.has(c.name)) {
+        seenChar.add(c.name);
+        merged.characters.push(c);
+      }
+      if (!known.includes(c.name)) known.push(c.name);
+    }
+    for (const l of res.lines) {
+      merged.lines.push(l);
+      if (l.speaker !== '旁白' && !known.includes(l.speaker)) known.push(l.speaker);
+    }
+  }
+
+  merged.lines.sort((a, b) => a.i - b.i);
+  return merged;
 }
 
 /** AI 阅读问答（基于检索片段） */
@@ -474,7 +538,8 @@ export async function answerReading(
   contextBlocks: readonly string[],
   history: readonly ChatMessage[] = [],
   deps: LlmDeps = {},
+  signal?: AbortSignal,
 ): Promise<string> {
   const messages = buildReaderMessages(question, contextBlocks, history);
-  return llmChat(settings, messages, deps, { temperature: 0.3 });
+  return llmChat(settings, messages, deps, { temperature: 0.3, signal });
 }

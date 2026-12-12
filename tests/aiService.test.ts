@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  annotateChapter,
   buildAnnotationMessages,
   buildBm25Index,
   extractJsonObject,
@@ -8,6 +9,8 @@ import {
   searchBm25,
 } from '../src/core/aiService';
 import type { CharacterProfile, ClonedVoice } from '../src/types/models';
+import type { LlmSettings } from '../src/types/models';
+import type { HttpRequest, HttpResponse } from '../src/core/httpClient';
 
 function char(partial: Partial<CharacterProfile> & { id: string; name: string }): CharacterProfile {
   return {
@@ -53,7 +56,7 @@ describe('normalizeAnnotation 规整', () => {
   it('未知角色回退旁白、越界行号丢弃、非法枚举忽略', () => {
     const raw = {
       characters: [
-        { name: '顾念', gender: 'female', ageGroup: 'youth' },
+        { name: '顾念', aliases: ['小念'], gender: 'female', ageGroup: 'youth' },
         { name: '', gender: 'x' },
         { name: '坏枚举', gender: 'alien', ageGroup: 'ancient' },
       ],
@@ -65,6 +68,7 @@ describe('normalizeAnnotation 规整', () => {
     };
     const res = normalizeAnnotation(raw, 5, ['顾念']);
     expect(res.characters.map((c) => c.name)).toEqual(['顾念', '坏枚举']);
+    expect(res.characters[0].aliases).toEqual(['小念']);
     expect(res.characters[1].gender).toBeUndefined();
     expect(res.lines).toHaveLength(2);
     expect(res.lines[0].speaker).toBe('旁白');
@@ -119,5 +123,54 @@ describe('BM25 检索排序', () => {
     const indices = hits.map((h) => h.index);
     expect(indices).toContain(0);
     expect(indices).not.toContain(1);
+  });
+});
+
+describe('annotateChapter 长章分批', () => {
+  const llm: LlmSettings = {
+    provider: 'deepseek',
+    apiKey: 'k',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'm',
+  };
+
+  it('200 句按 80/80/40 分批、合并全部行且保留全局行号、角色去重', async () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `第${i}句台词内容`);
+    let calls = 0;
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      calls += 1;
+      const body = JSON.parse(req.body ?? '{}') as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      const out = nums.map((i) => ({ i, speaker: i % 2 === 0 ? '角色A' : '角色B' }));
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '角色A' }, { name: '角色B' }],
+                  lines: out,
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+    const res = await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: false },
+      { transport },
+    );
+    expect(calls).toBe(3);
+    expect(res.lines).toHaveLength(200);
+    expect(res.lines[0].i).toBe(0);
+    expect(res.lines[199].i).toBe(199);
+    expect(res.characters.map((c) => c.name).sort()).toEqual(['角色A', '角色B'].sort());
   });
 });

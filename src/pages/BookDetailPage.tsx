@@ -3,7 +3,7 @@
  * 角色与音色绑定（阶段 2B）会在本页顶部补上「多人配音 / 单音色通读」切换。
  */
 
-import { useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { CharacterSheet } from '../components/CharacterSheet';
@@ -14,6 +14,7 @@ import type { TabKey } from '../components/TabBar';
 import { play } from '../state/player';
 import {
   addCharacter,
+  appStore,
   applyAnnotation,
   applyVoiceMatches,
   mergeCharacters,
@@ -67,6 +68,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [detailedDirecting, setDetailedDirecting] = useState(false);
   const [aiBusy, setAiBusy] = useState<'chapter' | 'all' | 'match' | null>(null);
   const [aiProgress, setAiProgress] = useState('');
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   if (!book) {
     return (
@@ -97,13 +99,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     return true;
   };
 
-  const annotateOne = async (chIndex: number): Promise<void> => {
+  const annotateOne = async (chIndex: number, signal?: AbortSignal): Promise<void> => {
     const chapter = chapters[chIndex];
     if (!chapter) return;
     const result = await annotateChapter(settings.llm, {
       lines: chapter.lines.map((l) => l.text),
-      knownNames: characters.map((c) => c.name),
+      // 读实时角色表，避免「解析全书」沿用循环开始前的旧闭包导致角色名分裂
+      knownNames: appStore.get().characters.map((c) => c.name),
       detailedDirecting,
+      signal,
     });
     await applyAnnotation(book.id, chapter.id, result);
   };
@@ -125,16 +129,22 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
 
   const runAnnotateAll = async (): Promise<void> => {
     if (!ensureLlm()) return;
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     setAiBusy('all');
     try {
       for (let i = 0; i < chapters.length; i += 1) {
+        if (controller.signal.aborted) break;
         setAiProgress(`AI 解析 ${i + 1}/${chapters.length} 章…`);
-        await annotateOne(i);
+        await annotateOne(i, controller.signal);
       }
-      showToast(`已解析全书 ${chapters.length} 章`, 'success');
+      if (controller.signal.aborted) showToast('已取消全书解析', 'info');
+      else showToast(`已解析全书 ${chapters.length} 章`, 'success');
     } catch (error) {
-      showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
+      if (controller.signal.aborted) showToast('已取消全书解析', 'info');
+      else showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
     } finally {
+      aiAbortRef.current = null;
       setAiBusy(null);
       setAiProgress('');
     }
@@ -352,6 +362,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 >
                   一键智能匹配音色
                 </button>
+                {aiBusy === 'all' ? (
+                  <button
+                    type="button"
+                    class="btn btn--danger btn--sm"
+                    onClick={() => aiAbortRef.current?.abort()}
+                  >
+                    取消解析
+                  </button>
+                ) : null}
               </div>
               <label class="check-row">
                 <input

@@ -6,7 +6,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
-import type { AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
+import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
 import {
   computeSentenceCounts,
   makeCharacterProfile,
@@ -43,6 +43,8 @@ import { SAMPLE_BOOK_TEXT, SAMPLE_BOOK_TITLE } from '../core/txtParser';
 import {
   isChapterLoaded,
   loadChapter,
+  play,
+  playerEngine,
   releasePlaybackResources,
   setChapterAdvanceHandler,
   setPlayerNotifier,
@@ -407,22 +409,21 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   return moved;
 }
 
-/** AI 解析计数 +1（封顶章节数） */
-async function incrementAiParsed(bookId: string): Promise<void> {
+/** 依据「已标注章节数」重算并落库 aiParsedChapters（幂等，重复解析不虚增） */
+async function refreshAiParsedCount(bookId: string, chapters: readonly Chapter[]): Promise<void> {
   const { activeBook } = appStore.get();
   if (!activeBook || activeBook.id !== bookId) return;
-  const next: Book = {
-    ...activeBook,
-    aiParsedChapters: Math.min(activeBook.chapterCount, activeBook.aiParsedChapters + 1),
-  };
-  await putBook(next);
-  appStore.set((prev) => ({ ...prev, activeBook: next }));
+  const parsed = chapters.filter((c) => c.aiAnnotated).length;
+  if (activeBook.aiParsedChapters === parsed) return;
+  const nextBook: Book = { ...activeBook, aiParsedChapters: parsed };
+  await putBook(nextBook);
+  appStore.set((prev) => ({ ...prev, activeBook: nextBook }));
   await refreshBooks();
 }
 
 /**
- * 应用一章的 AI 标注：补建缺失角色、按行号回填 speakerId/styleTag/directingHint/skip，
- * 并落库。不改写原文（只按行号映射）。
+ * 应用一章的 AI 标注：补建/合并角色（含别名）、行内未入表说话人兜底建角、
+ * 按行号回填 speakerId/styleTag/directingHint/skip，落库并热重载播放器。只按行号映射，不改原文。
  */
 export async function applyAnnotation(
   bookId: string,
@@ -435,36 +436,89 @@ export async function applyAnnotation(
 
   const characters = [...state.characters];
   const nameToId = new Map<string, string>();
-  for (const c of characters) nameToId.set(c.name, c.id);
+  for (const c of characters) {
+    nameToId.set(c.name, c.id);
+    for (const alias of c.aliases) if (!nameToId.has(alias)) nameToId.set(alias, c.id);
+  }
   const narratorId = characters.find((c) => c.isNarrator)?.id ?? NARRATOR_ID;
   nameToId.set('旁白', narratorId);
 
-  for (const ac of result.characters) {
-    const existing = characters.find((c) => c.name === ac.name);
-    if (!existing) {
-      const profile = makeCharacterProfile(bookId, ac.name, characters.length + 1);
-      if (ac.gender) profile.gender = ac.gender;
-      if (ac.ageGroup) profile.ageGroup = ac.ageGroup;
-      if (ac.voiceDescription) profile.voiceDescription = ac.voiceDescription;
-      await putCharacter(profile);
-      characters.push(profile);
-      nameToId.set(ac.name, profile.id);
-    } else {
-      if (ac.gender) existing.gender = ac.gender;
-      if (ac.ageGroup) existing.ageGroup = ac.ageGroup;
-      if (ac.voiceDescription) existing.voiceDescription = ac.voiceDescription;
-      await putCharacter(existing);
+  const registerAliases = (id: string, aliases?: readonly string[]): void => {
+    for (const alias of aliases ?? []) {
+      const trimmed = alias.trim();
+      if (trimmed && !nameToId.has(trimmed)) nameToId.set(trimmed, id);
     }
+  };
+
+  const ensureCharacter = async (name: string, hint?: AnnotatedCharacter): Promise<string> => {
+    const trimmed = name.trim();
+    const found = nameToId.get(trimmed);
+    if (found) return found;
+    if (!trimmed || trimmed === '旁白') return narratorId;
+    const profile = makeCharacterProfile(bookId, trimmed, characters.length + 1);
+    if (hint?.gender) profile.gender = hint.gender;
+    if (hint?.ageGroup) profile.ageGroup = hint.ageGroup;
+    if (hint?.voiceDescription) profile.voiceDescription = hint.voiceDescription;
+    if (hint?.aliases?.length) {
+      profile.aliases = [...new Set(hint.aliases.map((a) => a.trim()).filter(Boolean))];
+    }
+    await putCharacter(profile);
+    characters.push(profile);
+    nameToId.set(trimmed, profile.id);
+    registerAliases(profile.id, profile.aliases);
+    return profile.id;
+  };
+
+  // 1) characters 数组：新建或合并（生成新对象，避免原地改 state.characters）
+  for (const ac of result.characters) {
+    const name = ac.name.trim();
+    if (!name) continue;
+    const existingId =
+      nameToId.get(name) ??
+      (ac.aliases ?? []).map((a) => nameToId.get(a.trim())).find((v): v is string => Boolean(v));
+    if (!existingId) {
+      await ensureCharacter(name, ac);
+      continue;
+    }
+    const idx = characters.findIndex((c) => c.id === existingId);
+    if (idx < 0) continue;
+    const mergedAliases = [
+      ...new Set([
+        ...(characters[idx].aliases ?? []),
+        ...(ac.aliases ?? []).map((a) => a.trim()).filter(Boolean),
+      ]),
+    ];
+    const updated: CharacterProfile = {
+      ...characters[idx],
+      gender: ac.gender ?? characters[idx].gender,
+      ageGroup: ac.ageGroup ?? characters[idx].ageGroup,
+      voiceDescription: ac.voiceDescription ?? characters[idx].voiceDescription,
+      aliases: mergedAliases,
+    };
+    characters[idx] = updated;
+    await putCharacter(updated);
+    nameToId.set(name, existingId);
+    registerAliases(existingId, mergedAliases);
   }
 
+  // 2) lines 中出现但未入表的非旁白说话人兜底建角
+  for (const ann of result.lines) {
+    const name = ann.speaker?.trim();
+    if (name && name !== '旁白' && !nameToId.has(name)) await ensureCharacter(name);
+  }
+
+  // 3) 按行号回填
   const byIndex = new Map(result.lines.map((l) => [l.i, l]));
   const lines = chapter.lines.map((line, pos) => {
     const ann = byIndex.get(pos);
     if (!ann) return line;
+    const speakerName = ann.speaker?.trim();
     const speakerId =
-      ann.speaker === '旁白'
+      speakerName === '旁白'
         ? narratorId
-        : (nameToId.get(ann.speaker) ?? line.speakerId);
+        : speakerName
+          ? (nameToId.get(speakerName) ?? line.speakerId)
+          : line.speakerId;
     return {
       ...line,
       speakerId,
@@ -475,14 +529,20 @@ export async function applyAnnotation(
   });
 
   const nextChapter: Chapter = { ...chapter, lines, aiAnnotated: true };
-  appStore.set((prev) => ({
-    ...prev,
-    activeChapters: prev.activeChapters.map((c) => (c.id === chapterId ? nextChapter : c)),
-    characters,
-  }));
+  const activeChapters = state.activeChapters.map((c) => (c.id === chapterId ? nextChapter : c));
+  appStore.set((prev) => ({ ...prev, activeChapters, characters }));
   await putChapter(nextChapter);
   await recalcSentenceCounts();
-  await incrementAiParsed(bookId);
+  await refreshAiParsedCount(bookId, activeChapters);
+
+  // 4) 热重载：播放器正加载该章时同步替换（保留当前句与播放态）
+  if (isChapterLoaded(chapterId)) {
+    const snap = playerEngine.getSnapshot();
+    const wasPlaying = snap.status === 'playing';
+    const lineIdx = snap.lineIndex;
+    loadChapter(nextChapter, lineIdx, { skipFlush: true });
+    if (wasPlaying) play();
+  }
 }
 
 /** 应用「一键智能匹配音色」结果，返回改动角色数 */

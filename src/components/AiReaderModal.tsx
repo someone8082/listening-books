@@ -19,6 +19,7 @@ interface AiReaderModalProps {
   book: Book | null;
   chapters: readonly Chapter[];
   llm: LlmSettings;
+  currentChapterIndex?: number;
   onClose: () => void;
 }
 
@@ -28,7 +29,14 @@ interface DocRef {
   chapterTitle: string;
 }
 
-export function AiReaderModal({ open, book, chapters, llm, onClose }: AiReaderModalProps) {
+export function AiReaderModal({
+  open,
+  book,
+  chapters,
+  llm,
+  currentChapterIndex = 0,
+  onClose,
+}: AiReaderModalProps) {
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
@@ -37,20 +45,31 @@ export function AiReaderModal({ open, book, chapters, llm, onClose }: AiReaderMo
 
   useEffect(() => {
     if (!open || !book) return;
+    // 按 ~300 字聚合为检索块（长书逐句建索引过碎且打开卡顿）
     const docs: DocRef[] = [];
     for (let ci = 0; ci < chapters.length; ci += 1) {
       const chapter = chapters[ci];
+      let buffer = '';
       for (const line of chapter.lines) {
-        if (!line.skip && line.text.trim()) {
-          docs.push({ text: line.text, chapterIndex: ci, chapterTitle: chapter.title });
+        if (line.skip || !line.text.trim()) continue;
+        buffer += line.text;
+        if (buffer.length >= 300) {
+          docs.push({ text: buffer, chapterIndex: ci, chapterTitle: chapter.title });
+          buffer = '';
         }
       }
+      if (buffer) docs.push({ text: buffer, chapterIndex: ci, chapterTitle: chapter.title });
     }
     setStore({ docs, index: buildBm25Index(docs.map((d) => d.text)) });
     setAnswer('');
     setQuestion('');
+    setHistory([]); // 先清空，避免换书串历史
     void getAiHistory(book.id).then((record) => {
-      if (record?.messages) setHistory(record.messages.map((m) => ({ role: m.role, content: m.content })));
+      setHistory(
+        record?.messages
+          ? record.messages.map((m) => ({ role: m.role, content: m.content }))
+          : [],
+      );
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, book?.id]);
@@ -60,13 +79,23 @@ export function AiReaderModal({ open, book, chapters, llm, onClose }: AiReaderMo
     if (!q || !store || busy) return;
     setBusy(true);
     try {
-      const hits = searchBm25(store.index, q, 8);
-      const blocks = hits.map((hit) => {
+      const hits = searchBm25(store.index, q, 12);
+      // 当前章节片段加权，长书里优先本卷上下文
+      const ranked = hits
+        .map((hit) => ({
+          hit,
+          score: hit.score + (store.docs[hit.index]?.chapterIndex === currentChapterIndex ? 0.6 : 0),
+        }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 8);
+      const blocks = ranked.map(({ hit }) => {
         const doc = store.docs[hit.index];
         return `第 ${doc.chapterIndex + 1} 章《${doc.chapterTitle}》\n${doc.text}`;
       });
-      const result = await answerReading(llm, q, blocks, history);
+      const recent = history.filter((m) => m.role !== 'system').slice(-8);
+      const result = await answerReading(llm, q, blocks, recent);
       setAnswer(result);
+      setQuestion('');
       const next = [
         ...history,
         { role: 'user' as const, content: q },
