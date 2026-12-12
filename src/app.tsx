@@ -12,6 +12,7 @@ import { FloatingPlayer } from './components/FloatingPlayer';
 import { ToastHost } from './components/Overlay';
 import { MoonIcon, SunIcon } from './components/icons';
 import { refreshBooks, toggleTheme, useAppStore } from './state/store';
+import { next, playerEngine, prev, setRate, skipBy, toggle } from './state/player';
 
 const TAB_META: Record<TabKey, { title: string; sub: string }> = {
   shelf: { title: '轻咕听书', sub: 'LOCAL FIRST' },
@@ -29,6 +30,63 @@ export function App() {
   useEffect(() => {
     if (tab === 'shelf') void refreshBooks();
   }, [tab]);
+
+  // 桌面端键盘快捷键（空格播放/暂停、←/→ 快退/快进、↑/↓ 切句、[ ] 调倍速）
+  // 输入控件聚焦时全部放行，避免干扰打字。
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      const snapshot = playerEngine.getSnapshot();
+      if (snapshot.lines.length === 0) return;
+      switch (event.key) {
+        case ' ':
+        case 'Spacebar':
+          event.preventDefault();
+          toggle();
+          break;
+        case 'ArrowLeft':
+          event.preventDefault();
+          skipBy(-snapshot.seekStepSec);
+          break;
+        case 'ArrowRight':
+          event.preventDefault();
+          skipBy(snapshot.seekStepSec);
+          break;
+        case 'ArrowUp':
+          event.preventDefault();
+          prev();
+          break;
+        case 'ArrowDown':
+          event.preventDefault();
+          next();
+          break;
+        case '[':
+          event.preventDefault();
+          setRate(Math.max(0.5, Math.round((snapshot.rate - 0.25) * 100) / 100));
+          break;
+        case ']':
+          event.preventDefault();
+          setRate(Math.min(3, Math.round((snapshot.rate + 0.25) * 100) / 100));
+          break;
+        default:
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <div class="app-shell">

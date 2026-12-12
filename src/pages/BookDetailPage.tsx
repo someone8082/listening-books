@@ -157,7 +157,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           </div>
         </section>
 
-        <div class="segmented" role="tablist" aria-label="本书视图">
+        <div class="segmented detail-toggle" role="tablist" aria-label="本书视图">
           <button
             type="button"
             role="tab"
@@ -178,8 +178,10 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           </button>
         </div>
 
-        {view === 'chapters' ? (
-          <>
+        <div class="detail-grid">
+          <div
+            class={`detail-col detail-col--chapters${view === 'chapters' ? ' is-mobile-active' : ''}`}
+          >
         <div class="engine-note">
           <SoundWaveIcon size={15} />
           <span>
@@ -242,8 +244,10 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
             );
           })}
         </ul>
-          </>
-        ) : (
+          </div>
+          <div
+            class={`detail-col detail-col--cast${view === 'cast' ? ' is-mobile-active' : ''}`}
+          >
           <div class="stack">
             <div class="field">
               <span class="field__label">配音模式</span>
@@ -381,7 +385,8 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               <SoundWaveIcon size={12} /> 一份克隆录音可绑给多个角色，各自覆盖场景互不影响
             </p>
           </div>
-        )}
+          </div>
+        </div>
       </div>
 
       <CharacterSheet

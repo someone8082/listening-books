@@ -270,7 +270,7 @@ export function SettingsPage() {
 
   return (
     <>
-      <div class="stack">
+      <div class="stack settings-stack">
         {/* 1. 我的克隆音色库 */}
         <section class="settings-card">
           <div class="settings-card__head">

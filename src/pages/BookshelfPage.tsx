@@ -203,6 +203,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
           </div>
         ) : null}
 
+        <div class="book-grid">
         {books.map((book) => {
           const { percent, label } = progressOf(book);
           const initial = book.title.trim().charAt(0) || '书';
@@ -256,6 +257,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
             </article>
           );
         })}
+        </div>
       </div>
 
       {pendingRemoval ? (
