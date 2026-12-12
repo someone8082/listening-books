@@ -67,6 +67,14 @@ const VOICE_KIND_LABEL: Record<MimoRequestDiagnostics['voiceKind'], string> = {
   design: '文字捏声',
 };
 
+/** 试听场景选择：'voice' 表示沿用音色自身保存的场景，不强制覆盖 */
+type SceneChoice = 'voice' | CloneSceneMode;
+
+const SCENE_CHOICES: ReadonlyArray<{ id: SceneChoice; label: string; hint: string }> = [
+  { id: 'voice', label: '按音色默认', hint: '使用该音色保存的演出场景' },
+  ...CLONE_SCENE_OPTIONS,
+];
+
 const STORE_LABELS: Record<StoreStat['name'], string> = {
   books: '书籍',
   chapters: '章节',
@@ -99,11 +107,16 @@ export function SettingsPage() {
     mimoTtsClient.getCooldownRemainingSec(),
   );
 
-  // 试听场景（A/B 对比「无 user 指令」与「导演提示词」）
-  const [cloneScene, setCloneScene] = useState<CloneSceneMode>('pure');
+  // 试听场景：默认跟随音色自身设置，避免「刚编辑成旁白，试听还是纯原声」的错觉
+  const [cloneScene, setCloneScene] = useState<SceneChoice>('voice');
   // 编辑中的音色；null 表示新建
   const [editingVoice, setEditingVoice] = useState<ClonedVoice | null>(null);
-  // 上一次试听实际发出的请求参数，便于定位是参考音频问题还是提示词问题
+  // 上一次实际生效的 Key（用于 onBlur 判断是否真的换过 Key 才清冷却）
+  const lastAppliedKeyRef = useRef(settings.mimo.apiKey.trim());
+
+  /**
+   * 上一次试听实际发出的请求参数，便于定位是参考音频问题还是提示词问题
+   */
   const [lastDiagnostics, setLastDiagnostics] = useState<MimoRequestDiagnostics | null>(null);
 
   // 当前正在播放或合成试听的标识（如 `raw:id` / `clone:id` / `preset` / `design`）
@@ -200,7 +213,8 @@ export function SettingsPage() {
           mode,
           text: testSentence.trim() || '你好，这是一段小米 MiMo 语音合成试听。',
           clonedVoice: voice,
-          sceneMode: mode === 'mimo_clone' ? cloneScene : undefined,
+          sceneMode:
+            mode === 'mimo_clone' && cloneScene !== 'voice' ? cloneScene : undefined,
           designPrompt: mode === 'mimo_design' ? designSamplePrompt : undefined,
           presetVoice: mode === 'mimo_preset' ? settings.mimo.defaultPresetVoice : undefined,
           priority: 'realtime',
@@ -282,7 +296,7 @@ export function SettingsPage() {
               <span class="scene-bar__hint">只改语气节奏，不改音色本体</span>
             </div>
             <div class="pill-row">
-              {CLONE_SCENE_OPTIONS.map((option) => (
+              {SCENE_CHOICES.map((option) => (
                 <button
                   key={option.id}
                   type="button"
@@ -295,9 +309,9 @@ export function SettingsPage() {
               ))}
             </div>
             <p class="scene-bar__note">
-              {cloneScene === 'pure'
-                ? '纯原声不发 user 指令：先确认参考音频本身的相似度，再叠加导演提示对比。'
-                : '同一段台词点两次不同场景即可 A/B 对比；自定义场景使用该音色保存的文案。'}
+              {cloneScene === 'voice'
+                ? '跟随音色自身保存的场景；点其它档位可临时覆盖做 A/B 对比，不会改动音色设置。'
+                : '本次试听会临时覆盖音色场景；纯原声不发 user 指令，先确认参考音频本身的相似度。'}
             </p>
           </div>
 
@@ -412,10 +426,7 @@ export function SettingsPage() {
                           </span>
                           <span class="dot-sep">
                             {voice.durationSec > 0 ? `${voice.durationSec}s · ` : ''}
-                            {formatKb(voice.sizeBytes)}
-                          </span>
-                          <span class="dot-sep">
-                            {voice.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV'}
+                            {formatKb(voice.sizeBytes)} · {voice.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV'}
                           </span>
                         </div>
                         {sceneOption || voice.tags.length > 0 ? (
@@ -510,10 +521,15 @@ export function SettingsPage() {
                   placeholder="填写小米 MiMo API Key"
                   autoComplete="off"
                   value={settings.mimo.apiKey}
-                  onInput={(event) => {
+                  onInput={(event) =>
+                    updateAppSettings({ mimo: { apiKey: event.currentTarget.value } })
+                  }
+                  onBlur={(event) => {
+                    const nextKey = event.currentTarget.value.trim();
+                    if (nextKey === lastAppliedKeyRef.current) return;
+                    lastAppliedKeyRef.current = nextKey;
                     mimoTtsClient.resetCooldown();
                     setCooldownSec(0);
-                    updateAppSettings({ mimo: { apiKey: event.currentTarget.value } });
                   }}
                 />
                 <button

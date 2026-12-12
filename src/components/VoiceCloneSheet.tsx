@@ -400,7 +400,12 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
                   <SoundWaveIcon size={18} />
                   <div>
                     <div class="prepared-card__title">
-                      参考音频已就绪 · {prepared.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV 24kHz'}
+                      参考音频已就绪 ·{' '}
+                      {prepared.wasTranscoded
+                        ? 'WAV 24kHz（已标准化）'
+                        : prepared.mimeType === 'audio/mpeg'
+                          ? '原 MP3（直传）'
+                          : '原 WAV（直传）'}
                     </div>
                     <div class="prepared-card__meta">
                       {prepared.durationSec > 0 ? `${prepared.durationSec}s · ` : ''}
@@ -527,14 +532,17 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
               </p>
             </div>
 
-            <label class="check-row">
-              <input
-                type="checkbox"
-                checked={setAsDefault}
-                onChange={(event) => setSetAsDefault(event.currentTarget.checked)}
-              />
-              <span>保存后设为全局默认克隆音色</span>
-            </label>
+            {/* 编辑模式不显示：音色卡已有独立的「设为默认 / 取消默认」 */}
+            {!editing ? (
+              <label class="check-row">
+                <input
+                  type="checkbox"
+                  checked={setAsDefault}
+                  onChange={(event) => setSetAsDefault(event.currentTarget.checked)}
+                />
+                <span>保存后设为全局默认克隆音色</span>
+              </label>
+            ) : null}
           </div>
         </div>
 

@@ -63,7 +63,7 @@ describe('DEFAULT_SETTINGS', () => {
     expect(DEFAULT_SETTINGS.mimo.cloneModel).toBe('mimo-v2.5-tts-voiceclone');
     expect(DEFAULT_SETTINGS.mimo.designModel).toBe('mimo-v2.5-tts-voicedesign');
     expect(DEFAULT_SETTINGS.mimo.presetModel).toBe('mimo-v2.5-tts');
-    expect(DEFAULT_SETTINGS.mimo.globalStyle).toBe('自然、清晰地朗读');
+    expect(DEFAULT_SETTINGS.mimo.globalStyle).toBe('');
     expect(DEFAULT_SETTINGS.mimo.minIntervalMs).toBe(2000);
     expect(DEFAULT_SETTINGS.mimo.rateLimitCooldownSec).toBe(90);
   });
@@ -89,6 +89,22 @@ describe('globalDefaultClonedVoiceId 持久化', () => {
   it('存储中写入该字段时能被 loadSettings 读回', () => {
     store.set(STORAGE_KEY, JSON.stringify({ globalDefaultClonedVoiceId: 'voice-9' }));
     expect(loadSettings().globalDefaultClonedVoiceId).toBe('voice-9');
+  });
+});
+
+describe('globalStyle 默认值与迁移', () => {
+  it('默认全局风格为空，不再强塞「自然、清晰地朗读」', () => {
+    expect(DEFAULT_SETTINGS.mimo.globalStyle).toBe('');
+  });
+
+  it('旧 localStorage 里的历史默认值会被迁移为空', () => {
+    store.set(STORAGE_KEY, JSON.stringify({ mimo: { globalStyle: '自然、清晰地朗读' } }));
+    expect(loadSettings().mimo.globalStyle).toBe('');
+  });
+
+  it('用户自定义的全局风格会被保留', () => {
+    store.set(STORAGE_KEY, JSON.stringify({ mimo: { globalStyle: '语速偏慢，语气温和' } }));
+    expect(loadSettings().mimo.globalStyle).toBe('语速偏慢，语气温和');
   });
 });
 

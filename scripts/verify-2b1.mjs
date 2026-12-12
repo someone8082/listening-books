@@ -2,9 +2,10 @@
  * 阶段 2B-1 可复现浏览器回归校验脚本（模拟 /api/cors-proxy，不发真实外网请求）
  *
  * 验证范围：
- * 1. 上传 48kHz WAV（非 24kHz）→ 重采样为 24kHz 单声道 WAV → 触发 <10s 短音频提醒 → 保存并联动书架默认音色条
+ * 1. 上传 48kHz WAV（≤2MB 且 ≤30s）→ **原文件直传不重采样** → 触发 <10s 短音频提醒 → 保存并联动书架默认音色条
  * 2. 配置 Token Plan + API Key → 依次点击 MiMo 试听 / 文字捏声 / 预置音色
- * 3. 严格断言 X-Proxy-Target、api-key 请求头、三模型 payload 结构（含 voicedesign 无 audio.voice）
+ * 3. 严格断言 X-Proxy-Target、api-key 请求头、三模型 payload 结构
+ *    （含 voicedesign 无 audio.voice、**克隆纯原声模式不含 user 消息**）
  * 4. 模拟 HTTP 429 限流 → 断言页面出现实时冷却倒计时横幅且冷却期内不会重复打上游
  *
  * 注意：本脚本拦截代理返回本地合成的测试 WAV，仅验证前端协议与 UI 链路；
@@ -12,10 +13,23 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 
-const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+/** 依次尝试环境变量与常见安装路径，避免脚本绑定某台机器的绝对路径 */
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+].filter((candidate) => Boolean(candidate));
+
+const CHROME = CHROME_CANDIDATES.find((candidate) => existsSync(candidate));
+if (!CHROME) {
+  throw new Error('未找到 Chrome/Chromium，请设置 CHROME_PATH 环境变量指向浏览器可执行文件');
+}
 const PORT = 5319;
 const URL = `http://localhost:${PORT}/`;
 
@@ -46,9 +60,12 @@ function createSineWav(sampleRate, durationSec) {
 mkdirSync('tmp', { recursive: true });
 mkdirSync('logs', { recursive: true });
 
-// 使用 48kHz 1.2s WAV，真实验证 48kHz -> 24kHz 重采样路径（大小应显著减半）与 <10s 短音频提醒
+// ≤2MB 且 ≤30s 的 48kHz WAV 应原文件直传（不再重采样）；1.2s 用于触发短音频提醒
 const inputWav48k = createSineWav(48000, 1.2);
 writeFileSync('tmp/test-sample-48k.wav', inputWav48k);
+// 边界样本：0.8s 应被 1s 下限阻断；35s 且 >2MB 应回落到 24kHz 转码并裁到 30s
+writeFileSync('tmp/test-sample-short.wav', createSineWav(48000, 0.8));
+writeFileSync('tmp/test-sample-long.wav', createSineWav(48000, 35));
 const mockResponseWavBase64 = createSineWav(24000, 0.8).toString('base64');
 
 const server = spawn('npx.cmd', ['vite', '--port', String(PORT), '--strictPort'], {
@@ -107,8 +124,7 @@ try {
       apiKey: headers['api-key'],
       auth: headers['authorization'],
       model: body.model,
-      userContent: body.messages?.[0]?.content,
-      assistantContent: body.messages?.[1]?.content,
+      messages: Array.isArray(body.messages) ? body.messages : [],
       audio: body.audio,
     });
     if (force429) {
@@ -139,9 +155,15 @@ try {
   await page.waitForSelector('.prepared-card', { timeout: 6000 });
 
   const preparedMeta = await page.locator('.prepared-card__meta').textContent();
+  const preparedTitle = await page.locator('.prepared-card__title').textContent();
   const warnText = await page.locator('.warn-box').textContent();
   console.log('48kHz input size:', inputWav48k.byteLength, 'B -> prepared:', preparedMeta);
+  console.log('Prepared title:', preparedTitle);
   console.log('Short duration warning:', warnText);
+  assert(
+    preparedTitle && preparedTitle.includes('直传'),
+    `expected original passthrough (no resample), got ${preparedTitle}`,
+  );
   assert(warnText && warnText.includes('偏短'), 'short-audio warning should appear for 1.2s clip');
 
   await page.locator('input[placeholder*="我的旁白"]').fill('长街旁白');
@@ -180,8 +202,21 @@ try {
     );
     assert(call.apiKey === 'tp-test-key-001', `expected api-key header tp-test-key-001, got ${call.apiKey}`);
     assert(!call.auth, 'authorization header should not be set when authHeader=api-key');
-    assert(typeof call.userContent === 'string' && call.userContent.length > 0, 'user content must be non-empty');
   }
+
+  // 克隆默认「纯原声」：只发 assistant 文本，一条 user 消息都不能有
+  const cloneCall = capturedCalls[0];
+  const cloneUserMessages = cloneCall.messages.filter((message) => message.role === 'user');
+  const cloneAssistant = cloneCall.messages.find((message) => message.role === 'assistant');
+  assert(cloneUserMessages.length === 0, 'pure clone call must NOT contain a user message');
+  assert(Boolean(cloneAssistant?.content), 'pure clone call must contain assistant text');
+
+  // 捏声 / 预置仍需 user 指令（捏声靠描述、预置走最小兜底）
+  for (const call of capturedCalls.slice(1)) {
+    const userMessage = call.messages.find((message) => message.role === 'user');
+    assert(Boolean(userMessage?.content), `${call.model} should still send a user prompt`);
+  }
+
   assert(
     capturedCalls[0].model === 'mimo-v2.5-tts-voiceclone' &&
       capturedCalls[0].audio?.voice?.startsWith('data:audio/wav;base64,'),
@@ -206,6 +241,31 @@ try {
   await page.locator('button', { hasText: '测试预置音色' }).click();
   await page.waitForTimeout(300);
   assert(capturedCalls.length === 4, 'second call during cooldown must be blocked locally');
+
+  // 5. 边界样本：<1s 阻断、>30s 回落转码
+  await page.locator('.tab', { hasText: '设置' }).click();
+  await page.waitForTimeout(300);
+
+  await page.locator('button', { hasText: '新建音色' }).click();
+  await page.waitForTimeout(300);
+  await page.locator('.upload-mini input[type="file"]').setInputFiles('tmp/test-sample-short.wav');
+  await page.waitForTimeout(900);
+  const shortToast = await page.locator('.toast').textContent().catch(() => '');
+  console.log('0.8s clip toast:', shortToast);
+  assert(shortToast.includes('过短'), `expected <1s clip to be rejected, got ${shortToast}`);
+  await page.locator('.sheet__footer .btn--ghost').click();
+  await page.waitForTimeout(300);
+
+  await page.locator('button', { hasText: '新建音色' }).click();
+  await page.waitForTimeout(300);
+  await page.locator('.upload-mini input[type="file"]').setInputFiles('tmp/test-sample-long.wav');
+  await page.waitForSelector('.prepared-card', { timeout: 15000 });
+  const longTitle = await page.locator('.prepared-card__title').textContent();
+  const longMeta = await page.locator('.prepared-card__meta').textContent();
+  console.log('35s clip ->', longTitle, longMeta);
+  assert(longTitle.includes('24kHz'), `expected >30s clip to be transcoded, got ${longTitle}`);
+  assert(longMeta.includes('30s'), `expected clamp to 30s, got ${longMeta}`);
+  await page.locator('.sheet__footer .btn--ghost').click();
 
   assert(errors.length === 0, `browser errors: ${errors.join('; ')}`);
   console.log('ALL 2B-1 REPRODUCIBLE BROWSER CHECKS PASSED!');

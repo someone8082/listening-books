@@ -300,18 +300,17 @@ export async function prepareClonedVoiceAudio(
   // 选项：对 ≤2MB 且时长 ≤30s 的标准 MP3/WAV 直接保留原音（超长则继续走裁剪转码链路）
   if (options.preserveOriginal && detectedMime && rawBytes.byteLength <= MAX_RAW_PASSTHROUGH_BYTES) {
     let durationSec = 0;
-    let decodedOk = false;
     try {
       const decoded = await decodeAudioBytes(arrayBuffer);
       durationSec = Number(decoded.duration.toFixed(2));
-      decodedOk = true;
     } catch {
-      decodedOk = false;
+      // 解码失败时不能以 0 秒静默放行：那样会绕过 1s / 30s 校验
+      throw new Error('无法解码该音频文件，无法校验时长，请提供标准的 MP3 或 WAV');
     }
-    if (decodedOk && durationSec > 0 && durationSec < MIN_CLONE_DURATION_SEC) {
+    if (durationSec > 0 && durationSec < MIN_CLONE_DURATION_SEC) {
       throw new Error(`参考音频过短（${durationSec}s），请提供至少 ${MIN_CLONE_DURATION_SEC} 秒的清晰人声`);
     }
-    if (!decodedOk || durationSec <= maxDurationSec) {
+    if (durationSec <= maxDurationSec) {
       return {
         mimeType: detectedMime,
         base64Data: bytesToBase64(rawBytes),

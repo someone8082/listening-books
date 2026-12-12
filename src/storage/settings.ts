@@ -28,7 +28,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     designModel: 'mimo-v2.5-tts-voicedesign',
     presetModel: 'mimo-v2.5-tts',
     defaultPresetVoice: 'mimo_default',
-    globalStyle: '自然、清晰地朗读',
+    // 空 = 不做全局风格注入；克隆「纯原声」要求一条 user 都不发
+    globalStyle: '',
     outputFormat: 'mp3',
     minIntervalMs: 2000,
     rateLimitCooldownSec: 90,
@@ -94,13 +95,26 @@ function hasStorage(): boolean {
   }
 }
 
+/**
+ * 历史版本的默认全局风格。旧 localStorage 里普遍残留这个值，
+ * 若不清理，用户即使选「纯原声」也会被它拼出一条 user 指令。
+ */
+const LEGACY_GLOBAL_STYLE = '自然、清晰地朗读';
+
+function migrateSettings(settings: AppSettings): AppSettings {
+  if (settings.mimo.globalStyle.trim() === LEGACY_GLOBAL_STYLE) {
+    settings.mimo.globalStyle = '';
+  }
+  return settings;
+}
+
 export function loadSettings(): AppSettings {
   if (!hasStorage()) return cloneDefaults();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return cloneDefaults();
     const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, JSON.parse(raw));
-    return merged as unknown as AppSettings;
+    return migrateSettings(merged as unknown as AppSettings);
   } catch {
     return cloneDefaults();
   }

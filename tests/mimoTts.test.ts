@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DEFAULT_GLOBAL_STYLE,
   MimoApiError,
   MimoRateLimitError,
   MimoTtsClient,
@@ -76,7 +75,7 @@ describe('TTS 朗读前清洗与指令拼装', () => {
   });
 
   it('user 指令全空时兜底默认自然朗读，不传空字符串', () => {
-    expect(composeUserContent({})).toBe(DEFAULT_GLOBAL_STYLE);
+    expect(composeUserContent({})).toBe('');
     expect(
       composeUserContent({
         roleStyle: '温柔慢速',
@@ -178,6 +177,25 @@ describe('buildMimoHeaders 与 buildMimoPayload（三模型）', () => {
       makeSettings({ globalStyle: '' }),
     );
     expect(payload.messages[0]?.content).toContain('自然聊天');
+  });
+
+  it('纯原声模式忽略非空 globalStyle，仍只发 assistant', () => {
+    const payload = buildMimoPayload(
+      {
+        mode: 'mimo_clone',
+        text: '夜色渐深。',
+        clonedVoice: {
+          mimeType: 'audio/wav',
+          base64Data: 'UklGRg==',
+          defaultStyle: '',
+          styleMode: 'pure',
+        },
+      },
+      // 模拟旧 localStorage 里残留的历史默认值
+      makeSettings({ globalStyle: '自然、清晰地朗读' }),
+    );
+    expect(payload.messages).toHaveLength(1);
+    expect(payload.messages[0]?.role).toBe('assistant');
   });
 
   it('voicedesign 模型严禁在 audio 中传 voice 字段', () => {
@@ -387,5 +405,80 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     await expect(
       client.synthesize({ mode: 'mimo_preset', text: '鉴权测试' }, makeSettings({ minIntervalMs: 0 })),
     ).rejects.toThrow(MimoApiError);
+  });
+
+  it('冷却期内实时试听直接 fast-fail，不再发请求', async () => {
+    let transportCalls = 0;
+    const clock = 0;
+
+    const client = new MimoTtsClient({
+      transport: async () => {
+        transportCalls += 1;
+        return { status: 429, headers: {}, text: 'rate limit' };
+      },
+      now: () => clock,
+      sleep: async () => {},
+    });
+
+    const settings = makeSettings({ minIntervalMs: 0, rateLimitCooldownSec: 90 });
+
+    await expect(
+      client.synthesize({ mode: 'mimo_preset', text: '第一句', priority: 'realtime' }, settings),
+    ).rejects.toBeInstanceOf(MimoRateLimitError);
+    expect(transportCalls).toBe(1);
+
+    // 冷却窗口内：实时请求不排队、不重发
+    await expect(
+      client.synthesize({ mode: 'mimo_preset', text: '第二句', priority: 'realtime' }, settings),
+    ).rejects.toBeInstanceOf(MimoRateLimitError);
+    expect(transportCalls).toBe(1);
+  });
+
+  it('冷却期内批量请求先等待，并回传 attempt=0 的冷却提示', async () => {
+    let clock = 0;
+    let calls = 0;
+    const sleeps: number[] = [];
+    const cooldownEvents: Array<[number, number]> = [];
+
+    const client = new MimoTtsClient({
+      transport: async (): Promise<HttpResponse> => {
+        calls += 1;
+        if (calls === 1) {
+          return { status: 429, headers: {}, text: 'rate limit' };
+        }
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{ message: { audio: { data: makeFakeMp3Base64() } } }],
+          }),
+        };
+      },
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+
+    const settings = makeSettings({ minIntervalMs: 0, rateLimitCooldownSec: 30 });
+
+    await expect(
+      client.synthesize({ mode: 'mimo_preset', text: '触发限流', priority: 'realtime' }, settings),
+    ).rejects.toBeInstanceOf(MimoRateLimitError);
+
+    const result = await client.synthesize(
+      {
+        mode: 'mimo_preset',
+        text: '批量续跑',
+        priority: 'batch',
+        onRateLimitCooldown: (sec, attempt) => cooldownEvents.push([sec, attempt]),
+      },
+      settings,
+    );
+
+    expect(result.blob.size).toBeGreaterThan(0);
+    expect(cooldownEvents[0]?.[1]).toBe(0);
+    expect(sleeps).toContain(30_000);
   });
 });

@@ -273,12 +273,16 @@ export function buildMimoPayload(
     }
     // 场景优先级：本次试听覆盖 > 音色默认场景 > 纯原声
     const sceneMode: CloneSceneMode = request.sceneMode ?? voice.styleMode ?? 'pure';
-    const scenePrompt = resolveCloneScenePrompt(sceneMode, request.roleStyle || voice.defaultStyle);
-    const userContent = composeUserContent({
-      roleStyle: scenePrompt,
-      directingHint: request.directingHint,
-      globalStyle: settings.globalStyle,
-    });
+    // 纯原声：显式忽略全局风格与导演提示，确保一条 user 消息都不发，
+    // 否则旧 localStorage 里残留的 globalStyle 会让「基准测试」失真
+    const userContent =
+      sceneMode === 'pure'
+        ? ''
+        : composeUserContent({
+            roleStyle: resolveCloneScenePrompt(sceneMode, request.roleStyle || voice.defaultStyle),
+            directingHint: request.directingHint,
+            globalStyle: settings.globalStyle,
+          });
     return {
       model: settings.cloneModel.trim() || 'mimo-v2.5-tts-voiceclone',
       messages: buildMessages(userContent, assistantContent),
@@ -443,6 +447,19 @@ export class MimoTtsClient {
 
   /** 严格串行调度（并发度 = 1），并强制遵守 429 冷却期与 minIntervalMs 节流 */
   synthesize(request: MimoSynthesisRequest, settings: MimoSettings): Promise<MimoAudioResult> {
+    // 实时试听不该被排队中的批量导出拖死：冷却期内直接 fast-fail，不入串行链
+    if (request.priority !== 'batch') {
+      const cooldownRemain = this.getCooldownRemainingSec();
+      if (cooldownRemain > 0) {
+        return Promise.reject(
+          new MimoRateLimitError(
+            cooldownRemain,
+            `小米 MiMo 仍在限流冷却中（剩余 ${cooldownRemain} 秒），请稍后重试或改用系统离线音色`,
+          ),
+        );
+      }
+    }
+
     const run = async (): Promise<MimoAudioResult> => {
       if (request.signal?.aborted) {
         throw new DOMException('操作已取消', 'AbortError');
