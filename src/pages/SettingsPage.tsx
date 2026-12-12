@@ -695,6 +695,27 @@ export function SettingsPage() {
                     />
                   </label>
                   <label class="field">
+                    <span class="field__label">克隆最小间隔 (ms)</span>
+                    <input
+                      type="number"
+                      class="text-input"
+                      min={0}
+                      max={10000}
+                      step={500}
+                      value={settings.mimo.cloneMinIntervalMs}
+                      onChange={(event) =>
+                        updateAppSettings({
+                          mimo: {
+                            cloneMinIntervalMs: Math.max(
+                              0,
+                              Math.round(Number(event.currentTarget.value) || 0),
+                            ),
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label class="field">
                     <span class="field__label">429 冷却秒数 (s)</span>
                     <input
                       type="number"

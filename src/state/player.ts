@@ -110,6 +110,51 @@ export function usePlaybackProgress(): PlaybackProgress {
   return value;
 }
 
+/** 实时听书 429 阶梯冷却倒计时（驱动播放页内嵌横幅，不阻塞其它状态） */
+export interface RealtimeCooldownState {
+  active: boolean;
+  remainingSec: number;
+  attempt: number;
+}
+
+export const realtimeCooldown = createStore<RealtimeCooldownState>({
+  active: false,
+  remainingSec: 0,
+  attempt: 0,
+});
+
+export function useRealtimeCooldown(): RealtimeCooldownState {
+  const [value, setValue] = useState<RealtimeCooldownState>(() => realtimeCooldown.get());
+  useEffect(() => realtimeCooldown.subscribe(() => setValue(realtimeCooldown.get())), []);
+  return value;
+}
+
+let cooldownTicker: ReturnType<typeof setInterval> | null = null;
+
+function startRealtimeCooldown(waitSec: number, attempt: number): void {
+  if (cooldownTicker !== null) {
+    clearInterval(cooldownTicker);
+    cooldownTicker = null;
+  }
+  let remain = Math.max(1, Math.round(waitSec));
+  realtimeCooldown.set({ active: true, remainingSec: remain, attempt });
+  cooldownTicker = setInterval(() => {
+    remain -= 1;
+    if (remain <= 0) stopRealtimeCooldown();
+    else realtimeCooldown.set({ active: true, remainingSec: remain, attempt });
+  }, 1000);
+}
+
+function stopRealtimeCooldown(): void {
+  if (cooldownTicker !== null) {
+    clearInterval(cooldownTicker);
+    cooldownTicker = null;
+  }
+  if (realtimeCooldown.get().active) {
+    realtimeCooldown.set({ active: false, remainingSec: 0, attempt: 0 });
+  }
+}
+
 function notify(text: string, kind: PlayerNotifyKind = 'info'): void {
   notifier(text, kind);
 }
@@ -133,6 +178,8 @@ let rateWarned = false;
  * 这段窗口里 audioBackend 尚不可用，但改倍速绝不能取消合成重启本句。
  */
 let audioLineActive = false;
+/** 「改用离线音色继续」一次性覆盖：让当前句强制走系统离线 TTS */
+let forceSystemLineId: string | null = null;
 
 // --- 阅读进度落盘（节流 1s，暂停 / 章末立即 flush） ---
 
@@ -178,6 +225,7 @@ function bumpGeneration(): void {
   generation += 1;
   // 任何「换句 / 暂停 / 跳转」都意味着当前音频链路已被拆除
   audioLineActive = false;
+  stopRealtimeCooldown();
   controller?.abort();
   controller = null;
   ttsManager.cancel();
@@ -297,7 +345,9 @@ async function playLineWithAudio(
   let entry = await getCachedAudio(key);
   const cached = Boolean(entry);
   if (!entry) {
-    const result = await requestSynthesis(key, plan, line, aborter.signal);
+    const result = await requestSynthesis(key, plan, line, aborter.signal, {
+      onRateLimitCooldown: (waitSec, attempt) => startRealtimeCooldown(waitSec, attempt),
+    });
     entry = await putCachedAudio({
       key,
       bookId: plan.bookId || 'unknown',
@@ -307,6 +357,8 @@ async function playLineWithAudio(
   }
   if (aborter.signal.aborted) return;
 
+  // 音频已就绪：清掉可能残留的限流倒计时横幅
+  stopRealtimeCooldown();
   // 当前句音频已就绪、即将出声，此时才排下一句的预取：
   // 保证当前句永远先进入串行链，不会被预取抢队头，也不会被后续预取取消牵连
   schedulePrefetch(lineIndex + 1);
@@ -356,9 +408,15 @@ function schedulePrefetch(fromIndex: number): void {
   const wanted = new Map<string, { plan: VoicePlan; line: ScriptLine }>();
 
   if (prefetchCount > 0) {
+    let cloneAdded = 0;
     for (const line of snapshot.lines.slice(fromIndex, fromIndex + prefetchCount)) {
       const plan = voiceResolver(line);
       if (!engineToMode(plan.engine)) continue;
+      // 克隆每次请求都要重传参考音频，后台最多预取 1 句，避免突发打穿限流
+      if (plan.engine === 'mimo_clone') {
+        if (cloneAdded >= 1) continue;
+        cloneAdded += 1;
+      }
       wanted.set(cacheKeyFor(plan, line), { plan, line });
     }
   }
@@ -451,7 +509,10 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
 
   const line = snapshot.currentLine;
   const plan = voiceResolver(line);
-  const useAudio = engineToMode(plan.engine) !== null;
+  // 「改用离线音色继续」一次性覆盖：本句强制走系统离线 TTS（读完自动恢复原绑定）
+  const forceSystem = forceSystemLineId === line.id;
+  forceSystemLineId = null;
+  const useAudio = !forceSystem && engineToMode(plan.engine) !== null;
 
   try {
     if (useAudio) {
@@ -512,6 +573,7 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     }
   } catch (error) {
     if (myGeneration !== generation) return;
+    stopRealtimeCooldown();
     playerEngine.pause();
     releaseWakeLock();
     notify(error instanceof Error ? error.message : '语音合成失败，请重试', 'error');
@@ -562,6 +624,17 @@ export function play(): void {
   void speakCurrentLine();
   void acquireWakeLock();
   ensureTicker();
+}
+
+/** 限流冷却期间一键兜底：本句改用系统离线音色继续朗读（仅当前句一次，读完恢复原绑定） */
+export function resumeWithSystemTts(): void {
+  const snapshot = playerEngine.getSnapshot();
+  if (snapshot.status !== 'playing' || !snapshot.currentLine) return;
+  forceSystemLineId = snapshot.currentLine.id;
+  // bump 会中止在途合成 / 冷却等待并清横幅；随后重走一遍本句
+  bumpGeneration();
+  cancelPrefetches();
+  void speakCurrentLine();
 }
 
 export function pause(): void {

@@ -31,6 +31,7 @@ import {
   pause,
   play,
   prev,
+  resumeWithSystemTts,
   setRate,
   setSeekStep,
   setSleepTimer,
@@ -38,6 +39,7 @@ import {
   seekWithinLine,
   usePlaybackProgress,
   usePlayerSnapshot,
+  useRealtimeCooldown,
 } from '../state/player';
 import { assignLineSpeaker, selectChapter, showToast, useAppStore } from '../state/store';
 interface PlayerPageProps {
@@ -47,6 +49,7 @@ interface PlayerPageProps {
 export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const snapshot = usePlayerSnapshot();
   const playback = usePlaybackProgress();
+  const cooldown = useRealtimeCooldown();
   const book = useAppStore((state) => state.activeBook);
   const chapters = useAppStore((state) => state.activeChapters);
   const chapterIndex = useAppStore((state) => state.activeChapterIndex);
@@ -216,6 +219,18 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
           <p class="script-end">本章已排到末尾</p>
         </div>
       </div>
+
+      {cooldown.active ? (
+        <div class="cooldown-inline" role="status">
+          <span class="cooldown-inline__text">
+            MiMo 限流冷却 <strong>{cooldown.remainingSec}s</strong> 后自动续播
+            {cooldown.attempt > 1 ? `（第 ${cooldown.attempt} 次重试）` : ''}
+          </span>
+          <button type="button" class="btn btn--ghost btn--sm" onClick={() => resumeWithSystemTts()}>
+            改用离线音色继续
+          </button>
+        </div>
+      ) : null}
 
       <section class="deck" aria-label="播放控制">
         <div class="deck__progress">

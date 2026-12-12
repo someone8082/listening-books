@@ -33,6 +33,9 @@ export const DEFAULT_GLOBAL_STYLE = '';
 /** 仅在被合成模式强制要求 user 消息时使用的最小兜底（克隆纯原声模式不用） */
 export const FALLBACK_USER_CONTENT = '自然、清晰地朗读';
 
+/** 实时听书 429 阶梯冷却（秒）：依次 15 → 30 → 60；批量导出仍用 rateLimitCooldownSec */
+export const REALTIME_COOLDOWN_LADDER_SEC = [15, 30, 60] as const;
+
 export type { CloneSceneMode };
 
 /**
@@ -441,7 +444,8 @@ export class MimoTtsClient {
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private lastCallEndedAt = 0;
-  private cooldownUntilMs = 0;
+  /** 各模型独立的 429 冷却截止时间，clone / design / preset 互不连坐 */
+  private readonly cooldownUntilByMode = new Map<MimoMode, number>();
   private serialChain: Promise<void> = Promise.resolve();
 
   constructor(deps: MimoClientDeps = {}) {
@@ -450,22 +454,37 @@ export class MimoTtsClient {
     this.sleep = deps.sleep ?? abortableSleep;
   }
 
-  /** 返回当前 429 冷却剩余秒数（0 表示未在冷却中） */
-  getCooldownRemainingSec(): number {
-    const remainingMs = this.cooldownUntilMs - this.now();
-    return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+  /** 返回某模型（缺省为全部模型取最大）的 429 冷却剩余秒数；0 表示未在冷却中 */
+  getCooldownRemainingSec(mode?: MimoMode): number {
+    const now = this.now();
+    if (mode) {
+      const until = this.cooldownUntilByMode.get(mode) ?? 0;
+      return until > now ? Math.ceil((until - now) / 1000) : 0;
+    }
+    let maxUntil = 0;
+    for (const until of this.cooldownUntilByMode.values()) maxUntil = Math.max(maxUntil, until);
+    return maxUntil > now ? Math.ceil((maxUntil - now) / 1000) : 0;
   }
 
-  /** 更换 API Key 或用户手动重置时清除冷却窗口 */
-  resetCooldown(): void {
-    this.cooldownUntilMs = 0;
+  /** 更换 API Key 或用户手动重置时清除冷却窗口（传 mode 只清该模型） */
+  resetCooldown(mode?: MimoMode): void {
+    if (mode) this.cooldownUntilByMode.delete(mode);
+    else this.cooldownUntilByMode.clear();
+  }
+
+  private setModeCooldown(mode: MimoMode, untilMs: number): void {
+    this.cooldownUntilByMode.set(mode, untilMs);
+  }
+
+  private clearModeCooldown(mode: MimoMode): void {
+    this.cooldownUntilByMode.delete(mode);
   }
 
   /** 严格串行调度（并发度 = 1），并强制遵守 429 冷却期与 minIntervalMs 节流 */
   synthesize(request: MimoSynthesisRequest, settings: MimoSettings): Promise<MimoAudioResult> {
     // 实时试听不该被排队中的批量导出拖死：冷却期内直接 fast-fail，不入串行链
     if (request.priority !== 'batch') {
-      const cooldownRemain = this.getCooldownRemainingSec();
+      const cooldownRemain = this.getCooldownRemainingSec(request.mode);
       if (cooldownRemain > 0) {
         return Promise.reject(
           new MimoRateLimitError(
@@ -481,12 +500,12 @@ export class MimoTtsClient {
         throw new DOMException('操作已取消', 'AbortError');
       }
 
-      const cooldownRemain = this.getCooldownRemainingSec();
+      const cooldownRemain = this.getCooldownRemainingSec(request.mode);
       if (cooldownRemain > 0) {
         if (request.priority === 'batch') {
           request.onRateLimitCooldown?.(cooldownRemain, 0);
           await this.sleep(cooldownRemain * 1000, request.signal);
-          this.cooldownUntilMs = 0;
+          this.clearModeCooldown(request.mode);
         } else {
           throw new MimoRateLimitError(
             cooldownRemain,
@@ -495,7 +514,12 @@ export class MimoTtsClient {
         }
       }
 
-      const minInterval = Math.max(0, settings.minIntervalMs ?? 2000);
+      const baseMinInterval = Math.max(0, settings.minIntervalMs ?? 2000);
+      // 克隆模式每次都要重传参考音频、更易触发限流，单独拉宽间隔
+      const minInterval =
+        request.mode === 'mimo_clone'
+          ? Math.max(baseMinInterval, settings.cloneMinIntervalMs ?? 4000)
+          : baseMinInterval;
       if (this.lastCallEndedAt > 0 && minInterval > 0) {
         const elapsed = this.now() - this.lastCallEndedAt;
         if (elapsed < minInterval) {
@@ -595,17 +619,31 @@ export class MimoTtsClient {
       // 显式捕获 HTTP 429 限流（fetch 不会自动 throw），并记录全局冷却截止时间
       if (response.status === 429) {
         const retryAfter = parseRetryAfterSec(getHeader(response.headers, 'retry-after'), this.now());
-        const waitSec = Math.max(
-          5,
-          retryAfter ?? (settings.rateLimitCooldownSec || 90),
-        );
-        this.cooldownUntilMs = this.now() + waitSec * 1000;
 
-        if (rateLimitAttempts < maxRateLimitRetries) {
+        if (isBatch) {
+          // 批量导出：长冷却 + 多次重试，稳妥跑完整章
+          const waitSec = Math.max(5, retryAfter ?? (settings.rateLimitCooldownSec || 90));
+          this.setModeCooldown(request.mode, this.now() + waitSec * 1000);
+          if (rateLimitAttempts < maxRateLimitRetries) {
+            rateLimitAttempts += 1;
+            request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
+            await this.sleep(waitSec * 1000, request.signal);
+            this.clearModeCooldown(request.mode);
+            continue;
+          }
+          throw new MimoRateLimitError(waitSec);
+        }
+
+        // 实时听书：阶梯短冷却（15→30→60），冷却后自动续播，尽量不断播
+        const ladder = REALTIME_COOLDOWN_LADDER_SEC;
+        const attemptIndex = Math.min(rateLimitAttempts, ladder.length - 1);
+        const waitSec = Math.max(5, retryAfter ?? ladder[attemptIndex]);
+        this.setModeCooldown(request.mode, this.now() + waitSec * 1000);
+        if (rateLimitAttempts < ladder.length) {
           rateLimitAttempts += 1;
           request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
           await this.sleep(waitSec * 1000, request.signal);
-          this.cooldownUntilMs = 0;
+          this.clearModeCooldown(request.mode);
           continue;
         }
         throw new MimoRateLimitError(waitSec);

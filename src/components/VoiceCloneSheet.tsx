@@ -423,6 +423,11 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
                   当前参考音频偏短（{prepared.durationSec}s，建议 {RECOMMENDED_MIN_DURATION_SEC}–25 秒），克隆音色相似度可能会明显下降。
                 </p>
               ) : null}
+              {prepared.durationSec > 15 || prepared.sizeBytes > 300 * 1024 ? (
+                <p class="warn-box" role="alert">
+                  参考音频较大（{prepared.durationSec}s · {formatKb(prepared.sizeBytes)}）：克隆每次请求都会重传整段音频，越大越容易触发 429 限流；建议截取最清晰的 10–12 秒或改用 MP3 样本。
+                </p>
+              ) : null}
             </>
           ) : null}
 

@@ -32,6 +32,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     globalStyle: '',
     outputFormat: 'mp3',
     minIntervalMs: 2000,
+    cloneMinIntervalMs: 4000,
     rateLimitCooldownSec: 90,
   },
   customTts: {

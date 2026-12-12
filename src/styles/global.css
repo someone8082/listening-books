@@ -2176,6 +2176,29 @@ p {
   margin-bottom: 6px;
 }
 
+.cooldown-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  border: 1px solid var(--border-hairline);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.cooldown-inline__text strong {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.cooldown-inline .btn {
+  flex: 0 0 auto;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

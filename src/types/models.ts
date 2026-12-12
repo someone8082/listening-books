@@ -135,6 +135,8 @@ export interface MimoSettings {
   globalStyle: string;
   outputFormat: 'mp3' | 'wav';
   minIntervalMs: number;
+  /** 克隆模型专用最小请求间隔（ms），比全局更宽以避开 clone 限流 */
+  cloneMinIntervalMs: number;
   rateLimitCooldownSec: number;
 }
 

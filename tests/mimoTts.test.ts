@@ -290,20 +290,15 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     expect(sleeps).toEqual([2000]);
   });
 
-  it('realtime 模式遇 429 记录冷却截止时间，冷却期内二次请求直接拦截不重复撞上游', async () => {
-    let clock = 100_000;
-    let transportCalls = 0;
+  it('实时听书 429 走阶梯短冷却（15s）后自动重试成功', async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const cooldownEvents: Array<{ waitSec: number; attempt: number }> = [];
 
     const client = new MimoTtsClient({
       transport: async (): Promise<HttpResponse> => {
-        transportCalls += 1;
-        if (transportCalls === 1) {
-          return {
-            status: 429,
-            headers: { 'retry-after': '65' },
-            text: JSON.stringify({ error: { message: 'rate limit' } }),
-          };
-        }
+        calls += 1;
+        if (calls === 1) return { status: 429, headers: {}, text: 'rate limit' };
         return {
           status: 200,
           headers: {},
@@ -312,45 +307,26 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
           }),
         };
       },
-      now: () => clock,
-      sleep: async () => {},
+      now: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
     });
 
-    await expect(
-      client.synthesize(
-        { mode: 'mimo_preset', text: '限流测试', priority: 'realtime' },
-        makeSettings({ minIntervalMs: 0 }),
-      ),
-    ).rejects.toMatchObject({
-      name: 'MimoRateLimitError',
-      status: 429,
-      retryAfterSec: 65,
-    } satisfies Partial<MimoRateLimitError>);
-
-    // 3 秒后再次请求：应直接拦截，不再请求上游
-    clock += 3_000;
-    expect(client.getCooldownRemainingSec()).toBe(62);
-    await expect(
-      client.synthesize(
-        { mode: 'mimo_preset', text: '冷却期内请求', priority: 'realtime' },
-        makeSettings({ minIntervalMs: 0 }),
-      ),
-    ).rejects.toMatchObject({
-      name: 'MimoRateLimitError',
-      status: 429,
-      retryAfterSec: 62,
-    } satisfies Partial<MimoRateLimitError>);
-    expect(transportCalls).toBe(1);
-
-    // 冷却期结束后恢复正常请求
-    clock += 63_000;
-    expect(client.getCooldownRemainingSec()).toBe(0);
-    const ok = await client.synthesize(
-      { mode: 'mimo_preset', text: '冷却后恢复', priority: 'realtime' },
+    const result = await client.synthesize(
+      {
+        mode: 'mimo_preset',
+        text: '自动续播',
+        priority: 'realtime',
+        onRateLimitCooldown: (waitSec, attempt) => cooldownEvents.push({ waitSec, attempt }),
+      },
       makeSettings({ minIntervalMs: 0 }),
     );
-    expect(transportCalls).toBe(2);
-    expect(ok.mimeType).toBe('audio/mpeg');
+
+    expect(result.mimeType).toBe('audio/mpeg');
+    expect(calls).toBe(2);
+    expect(sleeps).toEqual([15_000]);
+    expect(cooldownEvents).toEqual([{ waitSec: 15, attempt: 1 }]);
   });
 
   it('batch 模式遇 429 按配置长冷却重试并在恢复后成功', async () => {
@@ -407,45 +383,49 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     ).rejects.toThrow(MimoApiError);
   });
 
-  it('冷却期内实时试听直接 fast-fail，不再发请求', async () => {
-    let transportCalls = 0;
-    const clock = 0;
+  it('克隆模型按 cloneMinIntervalMs 拉宽间隔（其余模型仍用 minIntervalMs）', async () => {
+    const sleeps: number[] = [];
+    const clock = 50_000;
 
     const client = new MimoTtsClient({
-      transport: async () => {
-        transportCalls += 1;
-        return { status: 429, headers: {}, text: 'rate limit' };
-      },
+      transport: async (): Promise<HttpResponse> => ({
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [{ message: { audio: { data: makeFakeMp3Base64() } } }],
+        }),
+      }),
       now: () => clock,
-      sleep: async () => {},
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
     });
 
-    const settings = makeSettings({ minIntervalMs: 0, rateLimitCooldownSec: 90 });
+    const settings = makeSettings({ minIntervalMs: 500, cloneMinIntervalMs: 4000 });
+    const cloneReq = {
+      mode: 'mimo_clone' as const,
+      text: '克隆第一句',
+      clonedVoice: { mimeType: 'audio/wav' as const, base64Data: 'UklGRg==', defaultStyle: '' },
+    };
+    await client.synthesize(cloneReq, settings);
+    await client.synthesize({ ...cloneReq, text: '克隆第二句' }, settings);
 
-    await expect(
-      client.synthesize({ mode: 'mimo_preset', text: '第一句', priority: 'realtime' }, settings),
-    ).rejects.toBeInstanceOf(MimoRateLimitError);
-    expect(transportCalls).toBe(1);
-
-    // 冷却窗口内：实时请求不排队、不重发
-    await expect(
-      client.synthesize({ mode: 'mimo_preset', text: '第二句', priority: 'realtime' }, settings),
-    ).rejects.toBeInstanceOf(MimoRateLimitError);
-    expect(transportCalls).toBe(1);
+    // 第二次克隆请求前等待克隆专用间隔 4000ms，而非全局 500ms
+    expect(sleeps).toEqual([4000]);
   });
 
-  it('冷却期内批量请求先等待，并回传 attempt=0 的冷却提示', async () => {
-    let clock = 0;
-    let calls = 0;
-    const sleeps: number[] = [];
-    const cooldownEvents: Array<[number, number]> = [];
+  it('分模型冷却互不连坐：克隆限流不禁用预置音色', async () => {
+    let cloneCalls = 0;
+    let presetCalls = 0;
 
     const client = new MimoTtsClient({
-      transport: async (): Promise<HttpResponse> => {
-        calls += 1;
-        if (calls === 1) {
+      transport: async (req: HttpRequest): Promise<HttpResponse> => {
+        const payload = JSON.parse(req.body ?? '{}') as { model: string };
+        if (payload.model.includes('voiceclone')) {
+          cloneCalls += 1;
           return { status: 429, headers: {}, text: 'rate limit' };
         }
+        presetCalls += 1;
         return {
           status: 200,
           headers: {},
@@ -454,31 +434,62 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
           }),
         };
       },
-      now: () => clock,
+      now: () => 0,
+      sleep: async () => {},
+    });
+
+    const settings = makeSettings({ minIntervalMs: 0, cloneMinIntervalMs: 0 });
+    await expect(
+      client.synthesize(
+        {
+          mode: 'mimo_clone',
+          text: '克隆限流',
+          priority: 'realtime',
+          clonedVoice: { mimeType: 'audio/wav', base64Data: 'UklGRg==', defaultStyle: '' },
+        },
+        settings,
+      ),
+    ).rejects.toBeInstanceOf(MimoRateLimitError);
+    expect(cloneCalls).toBe(4);
+
+    // 克隆冷却中，但预置音色冷却桶独立，可立即成功
+    expect(client.getCooldownRemainingSec('mimo_clone')).toBeGreaterThan(0);
+    expect(client.getCooldownRemainingSec('mimo_preset')).toBe(0);
+    const ok = await client.synthesize(
+      { mode: 'mimo_preset', text: '预置不受影响', presetVoice: '茉莉', priority: 'realtime' },
+      settings,
+    );
+    expect(ok.mimeType).toBe('audio/mpeg');
+    expect(presetCalls).toBe(1);
+  });
+
+  it('实时阶梯冷却耗尽后抛错，冷却保留令后续实时请求快速失败', async () => {
+    let transportCalls = 0;
+    const sleeps: number[] = [];
+
+    const client = new MimoTtsClient({
+      transport: async (): Promise<HttpResponse> => {
+        transportCalls += 1;
+        return { status: 429, headers: {}, text: 'rate limit' };
+      },
+      now: () => 0,
       sleep: async (ms) => {
         sleeps.push(ms);
-        clock += ms;
       },
     });
 
-    const settings = makeSettings({ minIntervalMs: 0, rateLimitCooldownSec: 30 });
-
+    const settings = makeSettings({ minIntervalMs: 0 });
     await expect(
-      client.synthesize({ mode: 'mimo_preset', text: '触发限流', priority: 'realtime' }, settings),
+      client.synthesize({ mode: 'mimo_preset', text: '阶梯耗尽', priority: 'realtime' }, settings),
+    ).rejects.toMatchObject({ name: 'MimoRateLimitError', status: 429, retryAfterSec: 60 });
+    expect(transportCalls).toBe(4);
+    expect(sleeps).toEqual([15_000, 30_000, 60_000]);
+    expect(client.getCooldownRemainingSec('mimo_preset')).toBeGreaterThan(0);
+
+    // 冷却保留期内再次实时请求：直接快速失败，不再撞上游
+    await expect(
+      client.synthesize({ mode: 'mimo_preset', text: '冷却内', priority: 'realtime' }, settings),
     ).rejects.toBeInstanceOf(MimoRateLimitError);
-
-    const result = await client.synthesize(
-      {
-        mode: 'mimo_preset',
-        text: '批量续跑',
-        priority: 'batch',
-        onRateLimitCooldown: (sec, attempt) => cooldownEvents.push([sec, attempt]),
-      },
-      settings,
-    );
-
-    expect(result.blob.size).toBeGreaterThan(0);
-    expect(cooldownEvents[0]?.[1]).toBe(0);
-    expect(sleeps).toContain(30_000);
+    expect(transportCalls).toBe(4);
   });
 });
