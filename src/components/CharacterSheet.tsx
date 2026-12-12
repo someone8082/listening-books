@@ -135,7 +135,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
           designPrompt: engine === 'mimo_design' ? description.trim() || trimmedNameFallback(name) : undefined,
           sceneMode: sceneMode === 'inherit' ? undefined : sceneMode,
           roleStyle: description.trim() || undefined,
-          priority: 'realtime',
+          priority: 'preview',
         },
         settings.mimo,
       );

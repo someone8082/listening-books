@@ -463,7 +463,7 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     expect(presetCalls).toBe(1);
   });
 
-  it('实时阶梯冷却耗尽后抛错，冷却保留令后续实时请求快速失败', async () => {
+  it('实时阶梯冷却耗尽后抛错（sleep 15/30/60、打 4 次上游）', async () => {
     let transportCalls = 0;
     const sleeps: number[] = [];
 
@@ -484,12 +484,76 @@ describe('MimoTtsClient 30 RPM 节流与 429 冷却', () => {
     ).rejects.toMatchObject({ name: 'MimoRateLimitError', status: 429, retryAfterSec: 60 });
     expect(transportCalls).toBe(4);
     expect(sleeps).toEqual([15_000, 30_000, 60_000]);
+  });
+
+  it('preview 遇 429 只打一次上游并立即失败，冷却期二次点击本地拦截', async () => {
+    let transportCalls = 0;
+
+    const client = new MimoTtsClient({
+      transport: async (): Promise<HttpResponse> => {
+        transportCalls += 1;
+        return { status: 429, headers: {}, text: 'rate limit' };
+      },
+      now: () => 0,
+      sleep: async () => {},
+    });
+
+    const settings = makeSettings({ minIntervalMs: 0 });
+    await expect(
+      client.synthesize({ mode: 'mimo_preset', text: '试听 429', priority: 'preview' }, settings),
+    ).rejects.toBeInstanceOf(MimoRateLimitError);
+    expect(transportCalls).toBe(1);
     expect(client.getCooldownRemainingSec('mimo_preset')).toBeGreaterThan(0);
 
-    // 冷却保留期内再次实时请求：直接快速失败，不再撞上游
+    // 冷却期内再次点击：本地拦截，不撞上游
     await expect(
-      client.synthesize({ mode: 'mimo_preset', text: '冷却内', priority: 'realtime' }, settings),
+      client.synthesize({ mode: 'mimo_preset', text: '冷却内', priority: 'preview' }, settings),
     ).rejects.toBeInstanceOf(MimoRateLimitError);
-    expect(transportCalls).toBe(4);
+    expect(transportCalls).toBe(1);
+  });
+
+  it('实时连播在残留冷却期内先等待（回传 attempt=0）再继续，不直接报错', async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const cooldownEvents: Array<[number, number]> = [];
+
+    const client = new MimoTtsClient({
+      transport: async (): Promise<HttpResponse> => {
+        calls += 1;
+        if (calls === 1) return { status: 429, headers: {}, text: 'rate limit' };
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{ message: { audio: { data: makeFakeMp3Base64() } } }],
+          }),
+        };
+      },
+      now: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const settings = makeSettings({ minIntervalMs: 0 });
+    // 先用 preview 打一次 429，写入 15s 冷却
+    await expect(
+      client.synthesize({ mode: 'mimo_preset', text: '试听撞限流', priority: 'preview' }, settings),
+    ).rejects.toBeInstanceOf(MimoRateLimitError);
+    expect(calls).toBe(1);
+
+    // 连播请求进来：应等待冷却（attempt=0）而不是直接抛错
+    const ok = await client.synthesize(
+      {
+        mode: 'mimo_preset',
+        text: '冷却后续播',
+        priority: 'realtime',
+        onRateLimitCooldown: (sec, attempt) => cooldownEvents.push([sec, attempt]),
+      },
+      settings,
+    );
+    expect(ok.mimeType).toBe('audio/mpeg');
+    expect(sleeps).toContain(15_000);
+    expect(cooldownEvents).toContainEqual([15, 0]);
   });
 });

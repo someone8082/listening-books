@@ -217,7 +217,7 @@ export function SettingsPage() {
             mode === 'mimo_clone' && cloneScene !== 'voice' ? cloneScene : undefined,
           designPrompt: mode === 'mimo_design' ? designSamplePrompt : undefined,
           presetVoice: mode === 'mimo_preset' ? settings.mimo.defaultPresetVoice : undefined,
-          priority: 'realtime',
+          priority: 'preview',
           signal: aborter.signal,
         },
         settings.mimo,

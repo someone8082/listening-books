@@ -128,8 +128,14 @@ export interface MimoSynthesisRequest {
   sceneMode?: CloneSceneMode;
   /** mimo_preset 专用：预置音色名 */
   presetVoice?: string;
-  /** 实时试听 vs 批量导出（决定 429 冷却策略） */
-  priority?: 'realtime' | 'batch';
+  /**
+   * 请求类型，决定 429 冷却策略：
+   * - realtime：播放器连播，阶梯冷却 15→30→60s 自动重试续播
+   * - batch：整章导出，长冷却（默认 90s）多次重试
+   * - preview：设置页/角色试听，遇 429 立即失败并亮冷却横幅（不排队、不等待）
+   * - prefetch：后台预取，遇 429 立即失败、不占串行链（不阻塞前台播放）
+   */
+  priority?: 'realtime' | 'batch' | 'preview' | 'prefetch';
   signal?: AbortSignal;
   onRateLimitCooldown?: (waitSec: number, attempt: number) => void;
 }
@@ -443,7 +449,8 @@ export class MimoTtsClient {
   private readonly transport: HttpTransport;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  private lastCallEndedAt = 0;
+  /** 各模型独立的上次调用结束时刻，避免一个模型刚结束就拖慢其它模型的间隔 */
+  private readonly lastCallEndedByMode = new Map<MimoMode, number>();
   /** 各模型独立的 429 冷却截止时间，clone / design / preset 互不连坐 */
   private readonly cooldownUntilByMode = new Map<MimoMode, number>();
   private serialChain: Promise<void> = Promise.resolve();
@@ -480,16 +487,18 @@ export class MimoTtsClient {
     this.cooldownUntilByMode.delete(mode);
   }
 
-  /** 严格串行调度（并发度 = 1），并强制遵守 429 冷却期与 minIntervalMs 节流 */
+  /** 串行调度（全局并发度 = 1，遵守 AGENTS §6.4），并强制遵守 429 冷却与节流 */
   synthesize(request: MimoSynthesisRequest, settings: MimoSettings): Promise<MimoAudioResult> {
-    // 实时试听不该被排队中的批量导出拖死：冷却期内直接 fast-fail，不入串行链
-    if (request.priority !== 'batch') {
-      const cooldownRemain = this.getCooldownRemainingSec(request.mode);
-      if (cooldownRemain > 0) {
+    const priority = request.priority ?? 'realtime';
+
+    // 试听 / 后台预取：冷却期内立即失败、不入串行链，避免被批量导出或预取拖住、也不无声等待
+    if (priority === 'preview' || priority === 'prefetch') {
+      const remain = this.getCooldownRemainingSec(request.mode);
+      if (remain > 0) {
         return Promise.reject(
           new MimoRateLimitError(
-            cooldownRemain,
-            `小米 MiMo 仍在限流冷却中（剩余 ${cooldownRemain} 秒），请稍后重试或改用系统离线音色`,
+            remain,
+            `小米 MiMo 仍在限流冷却中（剩余 ${remain} 秒），请稍后重试或改用系统离线音色`,
           ),
         );
       }
@@ -502,16 +511,16 @@ export class MimoTtsClient {
 
       const cooldownRemain = this.getCooldownRemainingSec(request.mode);
       if (cooldownRemain > 0) {
-        if (request.priority === 'batch') {
-          request.onRateLimitCooldown?.(cooldownRemain, 0);
-          await this.sleep(cooldownRemain * 1000, request.signal);
-          this.clearModeCooldown(request.mode);
-        } else {
+        if (priority === 'preview' || priority === 'prefetch') {
           throw new MimoRateLimitError(
             cooldownRemain,
             `小米 MiMo 仍在限流冷却中（剩余 ${cooldownRemain} 秒），请稍后重试或改用系统离线音色`,
           );
         }
+        // 连播 / 批量导出：排队等待冷却结束（不连坐、不报错），并回传倒计时
+        request.onRateLimitCooldown?.(cooldownRemain, 0);
+        await this.sleep(cooldownRemain * 1000, request.signal);
+        this.clearModeCooldown(request.mode);
       }
 
       const baseMinInterval = Math.max(0, settings.minIntervalMs ?? 2000);
@@ -520,8 +529,9 @@ export class MimoTtsClient {
         request.mode === 'mimo_clone'
           ? Math.max(baseMinInterval, settings.cloneMinIntervalMs ?? 4000)
           : baseMinInterval;
-      if (this.lastCallEndedAt > 0 && minInterval > 0) {
-        const elapsed = this.now() - this.lastCallEndedAt;
+      const lastEnded = this.lastCallEndedByMode.get(request.mode) ?? 0;
+      if (lastEnded > 0 && minInterval > 0) {
+        const elapsed = this.now() - lastEnded;
         if (elapsed < minInterval) {
           await this.sleep(minInterval - elapsed, request.signal);
         }
@@ -530,7 +540,7 @@ export class MimoTtsClient {
       try {
         return await this.executeWithRetries(request, settings);
       } finally {
-        this.lastCallEndedAt = this.now();
+        this.lastCallEndedByMode.set(request.mode, this.now());
       }
     };
 
@@ -554,8 +564,8 @@ export class MimoTtsClient {
     const headers = buildMimoHeaders(settings);
     const payload = buildMimoPayload(request, settings);
     const body = JSON.stringify(payload);
-    const isBatch = request.priority === 'batch';
-    const maxRateLimitRetries = isBatch ? 6 : 0;
+    const priority = request.priority ?? 'realtime';
+    const isBatch = priority === 'batch';
     const maxTransientRetries = 3;
 
     let rateLimitAttempts = 0;
@@ -616,7 +626,7 @@ export class MimoTtsClient {
         };
       }
 
-      // 显式捕获 HTTP 429 限流（fetch 不会自动 throw），并记录全局冷却截止时间
+      // 显式捕获 HTTP 429 限流（fetch 不会自动 throw），按请求类型分策略处理
       if (response.status === 429) {
         const retryAfter = parseRetryAfterSec(getHeader(response.headers, 'retry-after'), this.now());
 
@@ -624,7 +634,7 @@ export class MimoTtsClient {
           // 批量导出：长冷却 + 多次重试，稳妥跑完整章
           const waitSec = Math.max(5, retryAfter ?? (settings.rateLimitCooldownSec || 90));
           this.setModeCooldown(request.mode, this.now() + waitSec * 1000);
-          if (rateLimitAttempts < maxRateLimitRetries) {
+          if (rateLimitAttempts < 6) {
             rateLimitAttempts += 1;
             request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
             await this.sleep(waitSec * 1000, request.signal);
@@ -634,18 +644,25 @@ export class MimoTtsClient {
           throw new MimoRateLimitError(waitSec);
         }
 
-        // 实时听书：阶梯短冷却（15→30→60），冷却后自动续播，尽量不断播
-        const ladder = REALTIME_COOLDOWN_LADDER_SEC;
-        const attemptIndex = Math.min(rateLimitAttempts, ladder.length - 1);
-        const waitSec = Math.max(5, retryAfter ?? ladder[attemptIndex]);
-        this.setModeCooldown(request.mode, this.now() + waitSec * 1000);
-        if (rateLimitAttempts < ladder.length) {
-          rateLimitAttempts += 1;
-          request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
-          await this.sleep(waitSec * 1000, request.signal);
-          this.clearModeCooldown(request.mode);
-          continue;
+        if (priority === 'realtime') {
+          // 播放连播：阶梯短冷却（15→30→60），冷却后自动续播，尽量不断播
+          const ladder = REALTIME_COOLDOWN_LADDER_SEC;
+          const attemptIndex = Math.min(rateLimitAttempts, ladder.length - 1);
+          const waitSec = Math.max(5, retryAfter ?? ladder[attemptIndex]);
+          this.setModeCooldown(request.mode, this.now() + waitSec * 1000);
+          if (rateLimitAttempts < ladder.length) {
+            rateLimitAttempts += 1;
+            request.onRateLimitCooldown?.(waitSec, rateLimitAttempts);
+            await this.sleep(waitSec * 1000, request.signal);
+            this.clearModeCooldown(request.mode);
+            continue;
+          }
+          throw new MimoRateLimitError(waitSec);
         }
+
+        // 试听 / 预取：立即失败（只打一次上游即止），写入冷却供设置页横幅与后续本地拦截
+        const waitSec = Math.max(5, retryAfter ?? REALTIME_COOLDOWN_LADDER_SEC[0]);
+        this.setModeCooldown(request.mode, this.now() + waitSec * 1000);
         throw new MimoRateLimitError(waitSec);
       }
 

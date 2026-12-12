@@ -178,8 +178,8 @@ let rateWarned = false;
  * 这段窗口里 audioBackend 尚不可用，但改倍速绝不能取消合成重启本句。
  */
 let audioLineActive = false;
-/** 「改用离线音色继续」一次性覆盖：让当前句强制走系统离线 TTS */
-let forceSystemLineId: string | null = null;
+/** 「改用离线音色继续」：该模型冷却未清除前持续用系统离线 TTS 连读，冷却归零后自动切回原音色 */
+let systemFallback = false;
 
 // --- 阅读进度落盘（节流 1s，暂停 / 章末立即 flush） ---
 
@@ -270,7 +270,7 @@ function engineToMode(engine: TtsEngine): MimoMode | null {
 }
 
 interface SynthesizeOptions {
-  priority?: 'realtime' | 'batch';
+  priority?: 'realtime' | 'batch' | 'preview' | 'prefetch';
   onRateLimitCooldown?: (waitSec: number, attempt: number) => void;
 }
 
@@ -436,7 +436,7 @@ function schedulePrefetch(fromIndex: number): void {
       try {
         if (await getCachedAudio(key)) return;
         const result = await requestSynthesis(key, job.plan, job.line, controller.signal, {
-          priority: 'batch',
+          priority: 'prefetch',
         });
         await putCachedAudio({
           key,
@@ -509,10 +509,12 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
 
   const line = snapshot.currentLine;
   const plan = voiceResolver(line);
-  // 「改用离线音色继续」一次性覆盖：本句强制走系统离线 TTS（读完自动恢复原绑定）
-  const forceSystem = forceSystemLineId === line.id;
-  forceSystemLineId = null;
-  const useAudio = !forceSystem && engineToMode(plan.engine) !== null;
+  const mode = engineToMode(plan.engine);
+  // 离线兜底：若该模型仍在限流冷却则继续离线连读；冷却已解除（或本就是离线句）则恢复原绑定
+  if (systemFallback && (mode === null || mimoTtsClient.getCooldownRemainingSec(mode) <= 0)) {
+    systemFallback = false;
+  }
+  const useAudio = mode !== null && !systemFallback;
 
   try {
     if (useAudio) {
@@ -626,11 +628,11 @@ export function play(): void {
   ensureTicker();
 }
 
-/** 限流冷却期间一键兜底：本句改用系统离线音色继续朗读（仅当前句一次，读完恢复原绑定） */
+/** 限流冷却期间一键兜底：冷却未清除前持续改用系统离线音色连读，冷却归零后自动切回原音色 */
 export function resumeWithSystemTts(): void {
   const snapshot = playerEngine.getSnapshot();
   if (snapshot.status !== 'playing' || !snapshot.currentLine) return;
-  forceSystemLineId = snapshot.currentLine.id;
+  systemFallback = true;
   // bump 会中止在途合成 / 冷却等待并清横幅；随后重走一遍本句
   bumpGeneration();
   cancelPrefetches();
@@ -752,6 +754,7 @@ export function releasePlaybackResources(): void {
   persistProgressNow();
   bumpGeneration();
   cancelPrefetches();
+  systemFallback = false;
   audioLineActive = false;
   audioBackend.stop();
   releaseWakeLock();
