@@ -25,7 +25,13 @@ function startsWith(bytes: Uint8Array, signature: number[], offset = 0): boolean
 
 export function isMp3(bytes: Uint8Array): boolean {
   if (startsWith(bytes, [0x49, 0x44, 0x33])) return true; // 'ID3'
-  return bytes.length > 1 && bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0;
+  // 帧同步 + 层号不能为 0（与 voiceRecorder 的魔数判断保持一致）
+  return (
+    bytes.length > 1 &&
+    bytes[0] === 0xff &&
+    ((bytes[1] ?? 0) & 0xe0) === 0xe0 &&
+    ((bytes[1] ?? 0) & 0x06) !== 0
+  );
 }
 
 export function isWav(bytes: Uint8Array): boolean {

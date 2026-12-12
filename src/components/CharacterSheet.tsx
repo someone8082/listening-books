@@ -8,9 +8,11 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { CharacterProfile, CloneSceneMode, TtsEngine } from '../types/models';
 import { CLONE_SCENE_OPTIONS, MIMO_PRESET_VOICES, MimoRateLimitError, mimoTtsClient } from '../core/mimoTts';
+import { ttsManager } from '../core/ttsManager';
 import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
-import { saveCharacterProfile, showToast, useAppStore } from '../state/store';
-import { PlayIcon, SoundWaveIcon, StopIcon } from './icons';
+import { deleteCharacterProfile, saveCharacterProfile, showToast, useAppStore } from '../state/store';
+import { ConfirmDialog } from './Overlay';
+import { PlayIcon, SoundWaveIcon, StopIcon, TrashIcon } from './icons';
 
 interface CharacterSheetProps {
   open: boolean;
@@ -42,6 +44,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const characterId = character?.id ?? null;
 
@@ -92,6 +95,23 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
 
   const handlePreview = async (): Promise<void> => {
     if (previewing) return;
+
+    // 离线音色试听不需要 Key，直接走系统语音
+    if (engine === 'system_tts') {
+      setPreviewing(true);
+      try {
+        await ttsManager.speak(
+          { text: '风轻轻吹过长街，灯影里传来熟悉的声音。', engine: 'system_tts', rate: 1 },
+          undefined,
+        );
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '离线试听失败', 'error');
+      } finally {
+        setPreviewing(false);
+      }
+      return;
+    }
+
     if (!settings.mimo.apiKey.trim()) {
       showToast('请先在设置中填写小米 MiMo API Key', 'error');
       return;
@@ -134,6 +154,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
   };
 
   return (
+    <>
     <div class="scrim scrim--bottom" role="presentation" onClick={onClose}>
       <div
         class="sheet sheet--tall"
@@ -255,6 +276,17 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
               音色资产与演出身份已解耦：改这里不会影响音色库里的原始录音，也不会影响其它角色的绑定。
             </span>
           </div>
+
+          {!character.isNarrator ? (
+            <button
+              type="button"
+              class="text-btn"
+              style={{ color: 'var(--danger)', padding: '8px 0' }}
+              onClick={() => setConfirmDelete(true)}
+            >
+              <TrashIcon size={12} /> 删除这个角色（其台词将归回旁白）
+            </button>
+          ) : null}
         </div>
 
         <div class="sheet__footer">
@@ -281,6 +313,26 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
         </div>
       </div>
     </div>
+
+    {confirmDelete ? (
+      <ConfirmDialog
+        title={`删除角色「${character.name}」？`}
+        danger
+        confirmText="删除"
+        onConfirm={() => {
+          setConfirmDelete(false);
+          void (async () => {
+            await deleteCharacterProfile(character.id);
+            showToast(`已删除角色「${character.name}」，台词已归回旁白`, 'success');
+            onClose();
+          })();
+        }}
+        onCancel={() => setConfirmDelete(false)}
+      >
+        该角色绑定的音色会一并解绑，原本属于它的台词将统一归到旁白，不会丢失。
+      </ConfirmDialog>
+    ) : null}
+    </>
   );
 }
 

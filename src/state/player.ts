@@ -62,9 +62,13 @@ export interface VoicePlan {
   clonedVoice?: ClonedVoice;
   presetVoice?: string;
   designPrompt?: string;
+  /** 角色声音设定（透传 MiMo user role） */
+  roleStyle?: string;
+  /** 单句指导语 */
+  directingHint?: string;
   /** 角色级场景覆盖 */
   sceneMode?: CloneSceneMode;
-  /** 缓存键：音色标识（克隆 id / 预设名 / 捏声文案） */
+  /** 缓存键：音色标识（克隆 id + 参考音频指纹 / 预设名 / 捏声文案） */
   voiceKey: string;
   /** 缓存键：风格标识 */
   styleKey: string;
@@ -206,33 +210,67 @@ function engineToMode(engine: TtsEngine): MimoMode | null {
   return null;
 }
 
-async function synthesizeLine(
+interface SynthesizeOptions {
+  priority?: 'realtime' | 'batch';
+  onRateLimitCooldown?: (waitSec: number, attempt: number) => void;
+}
+
+type SynthResult = { bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav' };
+
+/** 同 cacheKey 的在途合成去重，避免预取与正式播放对同一句发两次请求 */
+const inFlightSynthesis = new Map<string, Promise<SynthResult>>();
+
+function synthesizeLine(
   plan: VoicePlan,
-  text: string,
+  line: ScriptLine,
   signal: AbortSignal,
-): Promise<{ bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav' }> {
+  options: SynthesizeOptions = {},
+): Promise<SynthResult> {
   const mode = engineToMode(plan.engine);
-  if (!mode) throw new Error('当前音色不支持在线合成');
-  const result = await mimoTtsClient.synthesize(
-    {
-      mode,
-      text,
-      clonedVoice: plan.clonedVoice,
-      presetVoice: plan.presetVoice,
-      designPrompt: plan.designPrompt,
-      sceneMode: plan.sceneMode,
-      priority: 'realtime',
-      signal,
-    },
-    loadSettings().mimo,
-  );
-  return { bytes: result.bytes, mimeType: result.mimeType };
+  if (!mode) return Promise.reject(new Error('当前音色不支持在线合成'));
+
+  return mimoTtsClient
+    .synthesize(
+      {
+        mode,
+        text: line.text,
+        styleTag: line.styleTag,
+        roleStyle: plan.roleStyle,
+        directingHint: plan.directingHint,
+        clonedVoice: plan.clonedVoice,
+        presetVoice: plan.presetVoice,
+        designPrompt: plan.designPrompt,
+        sceneMode: plan.sceneMode,
+        priority: options.priority ?? 'realtime',
+        onRateLimitCooldown: options.onRateLimitCooldown,
+        signal,
+      },
+      loadSettings().mimo,
+    )
+    .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
+}
+
+function synthesizeOnce(
+  key: string,
+  plan: VoicePlan,
+  line: ScriptLine,
+  signal: AbortSignal,
+  options: SynthesizeOptions = {},
+): Promise<SynthResult> {
+  const existing = inFlightSynthesis.get(key);
+  if (existing) return existing;
+
+  const promise = synthesizeLine(plan, line, signal, options).finally(() => {
+    inFlightSynthesis.delete(key);
+  });
+  inFlightSynthesis.set(key, promise);
+  return promise;
 }
 
 /** 走 HTMLAudio：缓存命中零消耗，未命中现合成并回写缓存 */
 async function playLineWithAudio(
   plan: VoicePlan,
-  text: string,
+  line: ScriptLine,
   rate: number,
   startAtSec: number,
   aborter: AbortController,
@@ -241,13 +279,13 @@ async function playLineWithAudio(
     engine: plan.engine,
     voiceKey: plan.voiceKey,
     style: plan.styleKey,
-    text,
+    text: line.text,
   });
 
   let entry = await getCachedAudio(key);
   const cached = Boolean(entry);
   if (!entry) {
-    const result = await synthesizeLine(plan, text, aborter.signal);
+    const result = await synthesizeOnce(key, plan, line, aborter.signal);
     entry = await putCachedAudio({
       key,
       bookId: plan.bookId || 'unknown',
@@ -309,7 +347,9 @@ function schedulePrefetch(fromIndex: number): void {
           text: line.text,
         });
         if (await getCachedAudio(key)) continue;
-        const result = await synthesizeLine(plan, line.text, aborter.signal);
+        const result = await synthesizeOnce(key, plan, line, aborter.signal, {
+          priority: 'batch',
+        });
         await putCachedAudio({
           key,
           bookId: plan.bookId || 'unknown',
@@ -325,10 +365,11 @@ function schedulePrefetch(fromIndex: number): void {
   })();
 }
 
-/** 导出用：取一句音频（缓存优先，未命中现合成并回写） */
+/** 导出用：取一句音频（缓存优先，未命中现合成并回写），走 batch 冷却策略 */
 export async function synthesizeLineAudio(
   line: ScriptLine,
   signal: AbortSignal,
+  onRateLimitCooldown?: (waitSec: number, attempt: number) => void,
 ): Promise<{ bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav'; cached: boolean }> {
   const plan = voiceResolver(line);
   const mode = engineToMode(plan.engine);
@@ -349,7 +390,10 @@ export async function synthesizeLineAudio(
     return { bytes, mimeType: hit.mimeType as 'audio/mpeg' | 'audio/wav', cached: true };
   }
 
-  const result = await synthesizeLine(plan, line.text, signal);
+  const result = await synthesizeOnce(key, plan, line, signal, {
+    priority: 'batch',
+    onRateLimitCooldown,
+  });
   await putCachedAudio({
     key,
     bookId: plan.bookId || 'unknown',
@@ -357,6 +401,14 @@ export async function synthesizeLineAudio(
     mimeType: result.mimeType,
   });
   return { ...result, cached: false };
+}
+
+/** 句内进度跳转（仅音频模式，ratio ∈ [0,1]） */
+export function seekWithinLine(ratio: number): void {
+  if (!playerEngine.supportsPreciseSeek || !audioBackend.available) return;
+  const duration = audioBackend.durationSec;
+  if (duration <= 0) return;
+  audioBackend.seek(duration * Math.min(1, Math.max(0, ratio)));
 }
 
 async function speakCurrentLine(startAtSec = 0): Promise<void> {
@@ -374,7 +426,9 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
 
   try {
     if (useAudio) {
-      await playLineWithAudio(plan, line.text, snapshot.rate, startAtSec, aborter);
+      // 先挂预取再去合成当前句：预取排在串行链后面，当前句一开播它就能继续吃满额度
+      schedulePrefetch(snapshot.lineIndex + 1);
+      await playLineWithAudio(plan, line, snapshot.rate, startAtSec, aborter);
     } else {
       playerEngine.setSupportsPreciseSeek(false);
       const outcome = await ttsManager.speak(
@@ -393,8 +447,6 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     }
 
     if (myGeneration !== generation) return;
-
-    if (useAudio) schedulePrefetch(snapshot.lineIndex + 1);
 
     const finished = playerEngine.finishCurrentLine();
 
@@ -549,10 +601,15 @@ export function setRate(rate: number): number {
   const applied = playerEngine.setRate(rate);
   patchSettings({ playback: { rate: applied } });
 
-  // 规格要求倍速实时生效；离线 TTS 无法中途变速，从本句开头按新倍速重读
   if (playerEngine.getSnapshot().status === 'playing') {
-    bumpGeneration();
-    void speakCurrentLine();
+    if (audioBackend.available) {
+      // 音频后端可实时变速，绝不打断当前句
+      audioBackend.setRate(applied);
+    } else {
+      // 系统离线 TTS 无法中途变速，只能从本句开头按新倍速重读
+      bumpGeneration();
+      void speakCurrentLine();
+    }
   }
   return applied;
 }

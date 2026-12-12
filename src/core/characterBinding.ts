@@ -25,6 +25,8 @@ export interface ResolvedVoice {
   clonedVoice?: ClonedVoice;
   presetVoice?: string;
   designPrompt?: string;
+  /** 角色声音设定（透传 MiMo user role） */
+  roleStyle?: string;
   sceneMode?: CloneSceneMode;
   voiceKey: string;
   styleKey: string;
@@ -112,56 +114,70 @@ function buildStyleKey(sceneMode: CloneSceneMode | undefined, character: Charact
   return [sceneMode ?? 'voice-default', character?.voiceDescription ?? '', character?.id ?? 'narrator'].join('|');
 }
 
+/** 参考音频指纹：替换录音后缓存键必须变化，否则会命中旧音色的音频 */
+function voiceFingerprint(voice: ClonedVoice): string {
+  return `${voice.id}:${voice.sizeBytes}:${voice.base64Data.slice(0, 24)}`;
+}
+
+function systemVoice(bookId: string, styleKey: string): ResolvedVoice {
+  return { engine: 'system_tts', bookId, voiceKey: 'system', styleKey };
+}
+
 export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
   const { line, book, characters, clonedVoices, settings } = input;
-  const narrator =
-    characters.find((character) => character.isNarrator) ?? null;
+  const narrator = characters.find((character) => character.isNarrator) ?? null;
+  const mimoReady = Boolean(settings.mimo.apiKey.trim());
+  const singleVoice = book.castMode === 'single' || settings.playback.forceSingleVoice;
 
-  // 单音色通读：全书统一使用书籍默认 / 全局默认克隆音色
-  if (book.castMode === 'single') {
-    const preferred =
-      pickClonedVoice(book.defaultClonedVoiceId, clonedVoices) ??
-      pickClonedVoice(settings.globalDefaultClonedVoiceId, clonedVoices);
+  // 单音色通读（书籍开关 或 设置页全局开关）：全书统一使用默认克隆音色
+  if (singleVoice) {
+    const preferred = mimoReady
+      ? (pickClonedVoice(book.defaultClonedVoiceId, clonedVoices) ??
+        pickClonedVoice(settings.globalDefaultClonedVoiceId, clonedVoices) ??
+        pickClonedVoice(narrator?.clonedVoiceId, clonedVoices))
+      : undefined;
 
     if (preferred) {
       return {
         engine: 'mimo_clone',
         bookId: book.id,
         clonedVoice: preferred,
-        voiceKey: preferred.id,
+        roleStyle: narrator?.voiceDescription.trim() || undefined,
+        voiceKey: voiceFingerprint(preferred),
         styleKey: buildStyleKey(undefined, narrator),
       };
     }
 
-    return {
-      engine: 'system_tts',
-      bookId: book.id,
-      voiceKey: 'system',
-      styleKey: 'single-fallback',
-    };
+    return systemVoice(book.id, 'single-fallback');
   }
 
   const character = findSpeakerCharacter(characters, line.speakerId);
   const sceneMode = character?.sceneMode;
+  const roleStyle = character?.voiceDescription.trim() || undefined;
 
   // 未绑定任何角色（角色表为空）时走旁白设置，再回退系统音色
   if (!character) {
-    const fallback = pickClonedVoice(
-      book.defaultClonedVoiceId ?? settings.globalDefaultClonedVoiceId,
-      clonedVoices,
-    );
+    const fallback = mimoReady
+      ? pickClonedVoice(
+          book.defaultClonedVoiceId ?? settings.globalDefaultClonedVoiceId,
+          clonedVoices,
+        )
+      : undefined;
     return fallback
       ? {
           engine: 'mimo_clone',
           bookId: book.id,
           clonedVoice: fallback,
-          voiceKey: fallback.id,
+          voiceKey: voiceFingerprint(fallback),
           styleKey: `fallback|${line.styleTag ?? ''}`,
         }
-      : { engine: 'system_tts', bookId: book.id, voiceKey: 'system', styleKey: 'fallback' };
+      : systemVoice(book.id, 'fallback');
   }
 
   const styleKey = `${buildStyleKey(sceneMode, character)}|${line.styleTag ?? ''}`;
+
+  // 没填 Key 时所有 MiMo 引擎都回退离线音色，而不是播放时报错暂停
+  if (!mimoReady) return systemVoice(book.id, `${styleKey}|no-key`);
 
   if (character.engine === 'mimo_design') {
     const designPrompt = character.voiceDescription.trim() || character.name;
@@ -170,6 +186,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       bookId: book.id,
       designPrompt,
       sceneMode,
+      roleStyle,
       voiceKey: `design:${designPrompt}`,
       styleKey,
     };
@@ -182,6 +199,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       bookId: book.id,
       presetVoice: preset,
       sceneMode,
+      roleStyle,
       voiceKey: `preset:${preset}`,
       styleKey,
     };
@@ -199,7 +217,8 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
         bookId: book.id,
         clonedVoice: cloned,
         sceneMode,
-        voiceKey: cloned.id,
+        roleStyle,
+        voiceKey: voiceFingerprint(cloned),
         styleKey,
       };
     }
@@ -209,12 +228,13 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       bookId: book.id,
       presetVoice: settings.mimo.defaultPresetVoice,
       sceneMode,
+      roleStyle,
       voiceKey: `preset:${settings.mimo.defaultPresetVoice}`,
       styleKey,
     };
   }
 
-  return { engine: 'system_tts', bookId: book.id, voiceKey: 'system', styleKey };
+  return systemVoice(book.id, styleKey);
 }
 
 /** 统计每个角色在给定章节集合中的台词句数（旁白按 isNarrator 归并） */

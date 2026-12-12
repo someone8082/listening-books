@@ -144,7 +144,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
             <div class="book-hero__chips">
               <span class="chip chip--accent">
                 <span class="chip__dot" />
-                多人配音
+                {book.castMode === 'single' ? '单音色通读' : '多人配音'}
               </span>
               <span class="chip">
                 <span class="chip__dot" style={{ background: 'var(--warning)' }} />
@@ -179,7 +179,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           <>
         <div class="engine-note">
           <SoundWaveIcon size={15} />
-          <span>当前使用系统离线音色，零 Key 即可试听；克隆音色将在阶段 2B 接入。</span>
+          <span>
+            旁白与角色共用同一份克隆录音，绑定后可在此试听；未填 MiMo Key 时自动回退系统离线音色。
+          </span>
         </div>
 
         <button

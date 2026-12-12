@@ -23,6 +23,8 @@ function clamp(value: number, min: number, max: number): number {
 export class HtmlAudioBackend {
   private element: HTMLAudioElement | null = null;
   private objectUrl: string | null = null;
+  /** stop() 时必须主动结束挂起的 play() Promise，否则调用方的 finally 永不执行 */
+  private pendingResolve: (() => void) | null = null;
 
   /** 当前音频是否可做秒级定位 */
   get available(): boolean {
@@ -68,28 +70,46 @@ export class HtmlAudioBackend {
     const element = this.ensureElement();
     element.src = url;
     element.playbackRate = clamp(options.rate, 0.5, 3);
-    element.currentTime = options.startAtSec ?? 0;
 
     try {
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
+
         const cleanup = (): void => {
           element.onended = null;
           element.onerror = null;
-          element.onpause = null;
+          this.pendingResolve = null;
         };
 
-        element.onended = () => {
+        const settle = (error?: Error): void => {
+          if (settled) return;
+          settled = true;
           cleanup();
-          resolve();
+          if (error) reject(error);
+          else resolve();
         };
-        element.onerror = () => {
-          cleanup();
-          reject(new Error('音频播放失败，可能是格式不受支持'));
-        };
+
+        this.pendingResolve = () => settle();
+
+        element.onended = () => settle();
+        element.onerror = () => settle(new Error('音频播放失败，可能是格式不受支持'));
+
+        const startAt = options.startAtSec ?? 0;
+        if (startAt > 0) {
+          const applySeek = (): void => {
+            try {
+              element.currentTime = startAt;
+            } catch {
+              // 极短音频可能无法定位到末尾，忽略
+            }
+          };
+          // readyState === 0 时直接赋值会被浏览器忽略，必须等元数据
+          if (element.readyState >= 1) applySeek();
+          else element.addEventListener('loadedmetadata', applySeek, { once: true });
+        }
 
         element.play().catch((error: unknown) => {
-          cleanup();
-          reject(error instanceof Error ? error : new Error('音频播放被浏览器拒绝'));
+          settle(error instanceof Error ? error : new Error('音频播放被浏览器拒绝'));
         });
       });
     } finally {
@@ -127,6 +147,10 @@ export class HtmlAudioBackend {
       element.onended = null;
       element.onerror = null;
     }
+    // 主动结束挂起的 play()，让调用方 finally 正常清理定时器与进度 store
+    const resolve = this.pendingResolve;
+    this.pendingResolve = null;
+    resolve?.();
     this.releaseUrl();
   }
 

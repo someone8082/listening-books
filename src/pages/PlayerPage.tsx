@@ -35,6 +35,8 @@ import {
   setSeekStep,
   setSleepTimer,
   skipBy,
+  seekWithinLine,
+  usePlaybackProgress,
   usePlayerSnapshot,
 } from '../state/player';
 import { assignLineSpeaker, selectChapter, showToast, useAppStore } from '../state/store';
@@ -44,6 +46,7 @@ interface PlayerPageProps {
 
 export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const snapshot = usePlayerSnapshot();
+  const playback = usePlaybackProgress();
   const book = useAppStore((state) => state.activeBook);
   const chapters = useAppStore((state) => state.activeChapters);
   const chapterIndex = useAppStore((state) => state.activeChapterIndex);
@@ -132,6 +135,10 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
 
   const playing = status === 'playing';
   const progressPercent = lines.length === 0 ? 0 : ((lineIndex + 1) / lines.length) * 100;
+  const hasAudioProgress = (playback.durationSec ?? 0) > 0;
+  const barPercent = hasAudioProgress
+    ? Math.min(100, ((playback.positionSec || 0) / (playback.durationSec ?? 1)) * 100)
+    : progressPercent;
   const timerLabel =
     snapshot.sleepTimer.mode === 'duration' && snapshot.sleepRemainingSec != null
       ? formatRemaining(snapshot.sleepRemainingSec)
@@ -212,11 +219,28 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
 
       <section class="deck" aria-label="播放控制">
         <div class="deck__progress">
-          <div class="progress">
-            <span class="progress__fill" style={{ width: `${progressPercent}%` }} />
+          <div
+            class={`progress${hasAudioProgress ? ' progress--seek' : ''}`}
+            role="slider"
+            aria-label="句内播放进度"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(barPercent)}
+            onClick={(event) => {
+              if (!hasAudioProgress) return;
+              const rect = event.currentTarget.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              seekWithinLine((event.clientX - rect.left) / rect.width);
+            }}
+          >
+            <span class="progress__fill" style={{ width: `${barPercent}%` }} />
           </div>
           <span class="deck__count">
-            {lineIndex + 1} / {lines.length} 句
+            {hasAudioProgress
+              ? `${formatRemaining(playback.positionSec)} / ${formatRemaining(
+                  playback.durationSec ?? 0,
+                )}`
+              : `${lineIndex + 1} / ${lines.length} 句`}
           </span>
         </div>
 

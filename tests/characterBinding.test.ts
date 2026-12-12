@@ -57,7 +57,7 @@ function makeSettings(overrides: Partial<AppSettings['mimo']> = {}, globalDefaul
   return {
     ...DEFAULT_SETTINGS,
     globalDefaultClonedVoiceId: globalDefault,
-    mimo: { ...DEFAULT_SETTINGS.mimo, ...overrides },
+    mimo: { ...DEFAULT_SETTINGS.mimo, apiKey: 'sk-test', ...overrides },
   };
 }
 
@@ -121,7 +121,7 @@ describe('resolveVoiceForLine', () => {
       settings: makeSettings(),
     });
     expect(resolved.engine).toBe('mimo_clone');
-    expect(resolved.voiceKey).toBe('v2');
+    expect(resolved.voiceKey).toContain('v2');
   });
 
   it('单音色模式且无任何克隆音色时回退系统离线', () => {
@@ -144,7 +144,7 @@ describe('resolveVoiceForLine', () => {
       settings: makeSettings(),
     });
     expect(resolved.engine).toBe('mimo_clone');
-    expect(resolved.voiceKey).toBe('v1');
+    expect(resolved.voiceKey).toContain('v1');
   });
 
   it('角色绑定的克隆音色被删除时按书籍默认 → 全局默认回退', () => {
@@ -157,7 +157,7 @@ describe('resolveVoiceForLine', () => {
       settings: makeSettings(),
     });
     expect(resolved.engine).toBe('mimo_clone');
-    expect(resolved.voiceKey).toBe('v2');
+    expect(resolved.voiceKey).toContain('v2');
   });
 
   it('全部音色都不可用时退到预置音色而不是崩溃', () => {
@@ -170,6 +170,53 @@ describe('resolveVoiceForLine', () => {
     });
     expect(resolved.engine).toBe('mimo_preset');
     expect(resolved.presetVoice).toBe('冰糖');
+  });
+
+  it('未填 API Key 时 MiMo 引擎回退系统离线，而不是报错', () => {
+    const resolved = resolveVoiceForLine({
+      line: makeLine('c1'),
+      book: makeBook(),
+      characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+      clonedVoices: voices,
+      settings: makeSettings({ apiKey: '' }),
+    });
+    expect(resolved.engine).toBe('system_tts');
+  });
+
+  it('设置页 forceSingleVoice 全局开关生效', () => {
+    const settings: AppSettings = {
+      ...makeSettings(),
+      playback: { ...DEFAULT_SETTINGS.playback, forceSingleVoice: true },
+    };
+    const resolved = resolveVoiceForLine({
+      line: makeLine('c1'),
+      book: makeBook({ castMode: 'multi' }),
+      characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+      clonedVoices: voices,
+      settings,
+    });
+    // 单音色通读取旁白绑定的 v1，而不是角色自己的 v2
+    expect(resolved.engine).toBe('mimo_clone');
+    expect(resolved.voiceKey).toContain('v1');
+  });
+
+  it('替换参考音频后缓存键必须变化', () => {
+    const replaced = { ...voices[1], sizeBytes: 2048, base64Data: 'AAAAAAAAAAAAAAAAAAAAAAAA' };
+    const before = resolveVoiceForLine({
+      line: makeLine('c1'),
+      book: makeBook(),
+      characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+      clonedVoices: voices,
+      settings: makeSettings(),
+    });
+    const after = resolveVoiceForLine({
+      line: makeLine('c1'),
+      book: makeBook(),
+      characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+      clonedVoices: [voices[0], replaced],
+      settings: makeSettings(),
+    });
+    expect(after.voiceKey).not.toBe(before.voiceKey);
   });
 
   it('文字捏声角色用声音设定作为 designPrompt', () => {

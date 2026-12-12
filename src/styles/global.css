@@ -1264,6 +1264,11 @@ p {
   gap: 8px;
 }
 
+.progress--seek {
+  height: 6px;
+  cursor: pointer;
+}
+
 .deck__count {
   flex: 0 0 auto;
   font-size: 10.5px;

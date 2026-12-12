@@ -22,9 +22,16 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
   const [done, setDone] = useState(0);
   const [cached, setCached] = useState(0);
   const [message, setMessage] = useState('');
+  const [cooldownSec, setCooldownSec] = useState(0);
   const aborterRef = useRef<AbortController | null>(null);
 
   const total = chapter?.lines.length ?? 0;
+
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const timer = setInterval(() => setCooldownSec((prev) => Math.max(0, prev - 1)), 1000);
+    return () => clearInterval(timer);
+  }, [cooldownSec > 0]);
 
   useEffect(() => {
     if (!open || !chapter) {
@@ -49,7 +56,10 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
           if (aborter.signal.aborted) return;
           const line = chapter.lines[index];
           if (!line) continue;
-          const chunk = await synthesizeLineAudio(line, aborter.signal);
+          const chunk = await synthesizeLineAudio(line, aborter.signal, (waitSec) => {
+            setCooldownSec(waitSec);
+          });
+          setCooldownSec(0);
           if (chunk.cached) cachedCount += 1;
           chunks.push({ bytes: chunk.bytes, mimeType: chunk.mimeType });
           setDone(index + 1);
@@ -106,7 +116,9 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
 
         <p class="modal__body">
           {status === 'running'
-            ? `正在合成 ${done} / ${total} 句 · 命中缓存 ${cached} 句`
+            ? `正在合成 ${done} / ${total} 句 · 命中缓存 ${cached} 句${
+                cooldownSec > 0 ? ` · 限流冷却 ${cooldownSec}s` : ''
+              }`
             : message}
         </p>
 
