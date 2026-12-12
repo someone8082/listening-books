@@ -2319,6 +2319,7 @@ p {
   /* Toast 放宽，避免折孤字 */
   .toast {
     max-width: min(560px, calc(100vw - 48px));
+    left: calc(50% + 110px);
     bottom: 24px;
   }
 
@@ -2329,8 +2330,15 @@ p {
   /* 播放甲板：对齐内容区、横向铺开 */
   .deck {
     left: calc(50% + 110px);
-    bottom: 16px;
-    width: min(calc(100vw - 280px), 760px);
+    bottom: 0;
+    width: min(calc(100vw - 280px), 820px);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    box-shadow: var(--shadow-float);
+    padding: 10px 16px 12px;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   .player-page {

@@ -220,19 +220,22 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         </div>
       </div>
 
-      {cooldown.active ? (
-        <div class="cooldown-inline" role="status">
-          <span class="cooldown-inline__text">
-            MiMo 限流冷却 <strong>{cooldown.remainingSec}s</strong> 后自动续播
-            {cooldown.attempt > 1 ? `（第 ${cooldown.attempt} 次重试）` : ''}
-          </span>
-          <button type="button" class="btn btn--ghost btn--sm" onClick={() => resumeWithSystemTts()}>
-            改用离线音色继续
-          </button>
-        </div>
-      ) : null}
-
       <section class="deck" aria-label="播放控制">
+        {cooldown.active ? (
+          <div class="cooldown-inline" role="status">
+            <span class="cooldown-inline__text">
+              MiMo 限流冷却 <strong>{cooldown.remainingSec}s</strong> 后自动续播
+              {cooldown.attempt > 1 ? `（第 ${cooldown.attempt} 次重试）` : ''}
+            </span>
+            <button
+              type="button"
+              class="btn btn--ghost btn--sm"
+              onClick={() => resumeWithSystemTts()}
+            >
+              改用离线音色继续
+            </button>
+          </div>
+        ) : null}
         <div class="deck__progress">
           <div
             class={`progress${hasAudioProgress ? ' progress--seek' : ''}`}

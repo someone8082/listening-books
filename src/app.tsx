@@ -32,22 +32,21 @@ export function App() {
   }, [tab]);
 
   // 桌面端键盘快捷键（空格播放/暂停、←/→ 快退/快进、↑/↓ 切句、[ ] 调倍速）
-  // 输入控件聚焦时全部放行，避免干扰打字。
+  // 规则：模态弹窗打开时全部放行；输入控件内全部放行；
+  //       按钮/链接聚焦时仅放行空格（保留原生点击），方向键与倍速键照常生效。
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      // 任何模态弹窗打开时，快捷键不得穿透到背后的播放器
+      if (document.querySelector('[aria-modal="true"]')) return;
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (
-        tag === 'INPUT' ||
-        tag === 'TEXTAREA' ||
-        tag === 'SELECT' ||
-        tag === 'BUTTON' ||
-        tag === 'A' ||
-        target?.isContentEditable
-      ) {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
         return;
       }
+      const isSpace = event.key === ' ' || event.key === 'Spacebar';
+      // 按钮/链接聚焦时，空格交给原生点击处理，其余快捷键照常
+      if ((tag === 'BUTTON' || tag === 'A') && isSpace) return;
       const snapshot = playerEngine.getSnapshot();
       if (snapshot.lines.length === 0) return;
       switch (event.key) {

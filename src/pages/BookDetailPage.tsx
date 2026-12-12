@@ -182,6 +182,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           <div
             class={`detail-col detail-col--chapters${view === 'chapters' ? ' is-mobile-active' : ''}`}
           >
+          <div class="stack">
         <div class="engine-note">
           <SoundWaveIcon size={15} />
           <span>
@@ -244,6 +245,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
             );
           })}
         </ul>
+          </div>
           </div>
           <div
             class={`detail-col detail-col--cast${view === 'cast' ? ' is-mobile-active' : ''}`}

@@ -603,7 +603,7 @@ export function SettingsPage() {
                 >
                   {MIMO_PRESET_VOICES.map((voice) => (
                     <option key={voice.id} value={voice.id}>
-                      {voice.label} · {voice.desc}
+                      {voice.label.replace(/\s*\(.*\)$/, '')}
                     </option>
                   ))}
                 </select>
