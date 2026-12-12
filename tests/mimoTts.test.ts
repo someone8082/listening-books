@@ -104,7 +104,7 @@ describe('buildMimoHeaders 与 buildMimoPayload（三模型）', () => {
     });
   });
 
-  it('voiceclone 模型正确构造 data URI 并附带非空 user 指令', () => {
+  it('voiceclone 默认纯原声：不发 user 指令，仅保留 assistant 正文', () => {
     const payload = buildMimoPayload(
       {
         mode: 'mimo_clone',
@@ -119,12 +119,65 @@ describe('buildMimoHeaders 与 buildMimoPayload（三模型）', () => {
       makeSettings({ globalStyle: '' }),
     );
     expect(payload.model).toBe('mimo-v2.5-tts-voiceclone');
-    expect(payload.messages[0]).toEqual({ role: 'user', content: '沉稳磁性男声' });
-    expect(payload.messages[1]).toEqual({ role: 'assistant', content: '[轻叹]灯还得有人点着。' });
+    expect(payload.messages).toEqual([{ role: 'assistant', content: '[轻叹]灯还得有人点着。' }]);
     expect(payload.audio).toEqual({
       format: 'mp3',
       voice: 'data:audio/wav;base64,UklGRg==',
     });
+  });
+
+  it('voiceclone 选导演场景时下发不改音色的语气指令', () => {
+    const payload = buildMimoPayload(
+      {
+        mode: 'mimo_clone',
+        text: '夜色渐深。',
+        sceneMode: 'narration',
+        clonedVoice: {
+          mimeType: 'audio/wav',
+          base64Data: 'UklGRg==',
+          defaultStyle: '沉稳磁性男声',
+        },
+      },
+      makeSettings({ globalStyle: '' }),
+    );
+    expect(payload.messages[0]?.role).toBe('user');
+    expect(payload.messages[0]?.content).toContain('保持参考音频的原始音色特质');
+    expect(payload.messages[1]?.role).toBe('assistant');
+  });
+
+  it('voiceclone 自定义场景使用填入文案', () => {
+    const payload = buildMimoPayload(
+      {
+        mode: 'mimo_clone',
+        text: '嗯。',
+        sceneMode: 'custom',
+        roleStyle: '压低音量，语速放慢，像在耳边说话',
+        clonedVoice: {
+          mimeType: 'audio/mpeg',
+          base64Data: 'SUQz',
+          defaultStyle: '',
+        },
+      },
+      makeSettings({ globalStyle: '' }),
+    );
+    expect(payload.messages[0]?.content).toContain('像在耳边说话');
+  });
+
+  it('音色自带的默认场景会被继承（未显式覆盖时）', () => {
+    const payload = buildMimoPayload(
+      {
+        mode: 'mimo_clone',
+        text: '她抬头看了一眼。',
+        clonedVoice: {
+          mimeType: 'audio/wav',
+          base64Data: 'UklGRg==',
+          defaultStyle: '',
+          styleMode: 'dialogue',
+        },
+      },
+      makeSettings({ globalStyle: '' }),
+    );
+    expect(payload.messages[0]?.content).toContain('自然聊天');
   });
 
   it('voicedesign 模型严禁在 audio 中传 voice 字段', () => {

@@ -7,15 +7,16 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { ClonedVoice } from '../types/models';
+import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
 import { joinEndpoint } from '../core/httpClient';
 import {
-  DEFAULT_GLOBAL_STYLE,
+  CLONE_SCENE_OPTIONS,
   MIMO_BASE_URL_PRESETS,
   MIMO_PRESET_VOICES,
   MimoRateLimitError,
   mimoTtsClient,
+  type MimoRequestDiagnostics,
 } from '../core/mimoTts';
 import {
   createBlobFromBase64,
@@ -33,6 +34,7 @@ import {
 import { ConfirmDialog } from '../components/Overlay';
 import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
 import {
+  EditIcon,
   EyeIcon,
   EyeOffIcon,
   PlayIcon,
@@ -57,6 +59,12 @@ const AGE_LABEL: Record<ClonedVoice['ageGroup'], string> = {
   youth: '青年',
   middle: '中年',
   elder: '老年',
+};
+
+const VOICE_KIND_LABEL: Record<MimoRequestDiagnostics['voiceKind'], string> = {
+  clone: '克隆音色',
+  preset: '预置音色',
+  design: '文字捏声',
 };
 
 const STORE_LABELS: Record<StoreStat['name'], string> = {
@@ -90,6 +98,13 @@ export function SettingsPage() {
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
+
+  // 试听场景（A/B 对比「无 user 指令」与「导演提示词」）
+  const [cloneScene, setCloneScene] = useState<CloneSceneMode>('pure');
+  // 编辑中的音色；null 表示新建
+  const [editingVoice, setEditingVoice] = useState<ClonedVoice | null>(null);
+  // 上一次试听实际发出的请求参数，便于定位是参考音频问题还是提示词问题
+  const [lastDiagnostics, setLastDiagnostics] = useState<MimoRequestDiagnostics | null>(null);
 
   // 当前正在播放或合成试听的标识（如 `raw:id` / `clone:id` / `preset` / `design`）
   const [activePreviewKey, setActivePreviewKey] = useState<string | null>(null);
@@ -185,6 +200,7 @@ export function SettingsPage() {
           mode,
           text: testSentence.trim() || '你好，这是一段小米 MiMo 语音合成试听。',
           clonedVoice: voice,
+          sceneMode: mode === 'mimo_clone' ? cloneScene : undefined,
           designPrompt: mode === 'mimo_design' ? designSamplePrompt : undefined,
           presetVoice: mode === 'mimo_preset' ? settings.mimo.defaultPresetVoice : undefined,
           priority: 'realtime',
@@ -194,6 +210,7 @@ export function SettingsPage() {
       );
       if (abortRef.current !== aborter) return;
       setBusyKey(null);
+      setLastDiagnostics(result.diagnostics ?? null);
       showToast(`合成成功（${result.model} · ${formatKb(result.bytes.byteLength)}）`, 'success');
       playBlobWithKey(key, result.blob);
     } catch (error) {
@@ -231,6 +248,12 @@ export function SettingsPage() {
     await loadStats();
   };
 
+  const openEditor = (target: ClonedVoice | null): void => {
+    stopAudioPreview();
+    setEditingVoice(target);
+    setSheetOpen(true);
+  };
+
   return (
     <>
       <div class="stack">
@@ -246,12 +269,66 @@ export function SettingsPage() {
             <button
               type="button"
               class="btn btn--primary"
-              onClick={() => setSheetOpen(true)}
+              onClick={() => openEditor(null)}
             >
               <PlusIcon size={16} />
               新建音色
             </button>
           </div>
+
+          <div class="scene-bar">
+            <div class="scene-bar__head">
+              <span class="scene-bar__label">试听场景</span>
+              <span class="scene-bar__hint">只改语气节奏，不改音色本体</span>
+            </div>
+            <div class="pill-row">
+              {CLONE_SCENE_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  class={`pill${cloneScene === option.id ? ' is-active' : ''}`}
+                  title={option.hint}
+                  onClick={() => setCloneScene(option.id)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <p class="scene-bar__note">
+              {cloneScene === 'pure'
+                ? '纯原声不发 user 指令：先确认参考音频本身的相似度，再叠加导演提示对比。'
+                : '同一段台词点两次不同场景即可 A/B 对比；自定义场景使用该音色保存的文案。'}
+            </p>
+          </div>
+
+          {lastDiagnostics ? (
+            <details class="advanced-box">
+              <summary>上次试听实际请求（{lastDiagnostics.model}）</summary>
+              <dl class="diag-list">
+                <div>
+                  <dt>音频格式</dt>
+                  <dd>{lastDiagnostics.format.toUpperCase()}</dd>
+                </div>
+                <div>
+                  <dt>音色类型</dt>
+                  <dd>{VOICE_KIND_LABEL[lastDiagnostics.voiceKind]}</dd>
+                </div>
+                {lastDiagnostics.sceneMode ? (
+                  <div>
+                    <dt>演出场景</dt>
+                    <dd>
+                      {CLONE_SCENE_OPTIONS.find((option) => option.id === lastDiagnostics.sceneMode)
+                        ?.label ?? lastDiagnostics.sceneMode}
+                    </dd>
+                  </div>
+                ) : null}
+                <div>
+                  <dt>user 指令</dt>
+                  <dd>{lastDiagnostics.userContent ?? '（未发送 · 纯原声）'}</dd>
+                </div>
+              </dl>
+            </details>
+          ) : null}
 
           {cooldownSec > 0 ? (
             <div class="cooldown-banner" role="status">
@@ -301,6 +378,9 @@ export function SettingsPage() {
             <div class="voice-list">
               {filteredVoices.map((voice) => {
                 const isDefault = settings.globalDefaultClonedVoiceId === voice.id;
+                const sceneOption = CLONE_SCENE_OPTIONS.find(
+                  (option) => option.id === (voice.styleMode ?? 'pure'),
+                );
                 const rawKey = `raw:${voice.id}`;
                 const cloneKey = `clone:${voice.id}`;
                 const rawPlaying = activePreviewKey === rawKey;
@@ -338,8 +418,16 @@ export function SettingsPage() {
                             {voice.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV'}
                           </span>
                         </div>
-                        {voice.tags.length > 0 ? (
+                        {sceneOption || voice.tags.length > 0 ? (
                           <div class="voice-card__tags">
+                            {sceneOption ? (
+                              <span
+                                class={`chip${sceneOption.id === 'pure' ? ' chip--success' : ''}`}
+                                title={sceneOption.hint}
+                              >
+                                {sceneOption.label}
+                              </span>
+                            ) : null}
                             {voice.tags.map((tag) => (
                               <span key={tag} class="chip">
                                 {tag}
@@ -348,6 +436,14 @@ export function SettingsPage() {
                           </div>
                         ) : null}
                       </div>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        aria-label={`编辑音色「${voice.name}」`}
+                        onClick={() => openEditor(voice)}
+                      >
+                        <EditIcon size={16} />
+                      </button>
                       <button
                         type="button"
                         class="icon-btn"
@@ -514,11 +610,11 @@ export function SettingsPage() {
             </div>
 
             <label class="field">
-              <span class="field__label">全局兜底风格指令（确保克隆 user 不为空）</span>
+              <span class="field__label">全局兜底风格指令（留空则按纯原声处理，不发 user）</span>
               <input
                 type="text"
                 class="text-input"
-                placeholder={DEFAULT_GLOBAL_STYLE}
+                placeholder="例如：语速偏慢，语气温和"
                 value={settings.mimo.globalStyle}
                 onInput={(event) =>
                   updateAppSettings({ mimo: { globalStyle: event.currentTarget.value } })
@@ -770,7 +866,11 @@ export function SettingsPage() {
       <VoiceCloneSheet
         open={sheetOpen}
         hasGlobalDefault={Boolean(settings.globalDefaultClonedVoiceId)}
-        onClose={() => setSheetOpen(false)}
+        voice={editingVoice}
+        onClose={() => {
+          setSheetOpen(false);
+          setEditingVoice(null);
+        }}
       />
 
       {pendingDelete ? (

@@ -1,11 +1,13 @@
 /**
- * 新建克隆音色抽屉（支持本地上传与麦克风直录）
+ * 音色抽屉（新建 / 编辑双模式，支持本地上传与麦克风直录）
  * 规格依据：设计规格书 v1.1 §3.2 / §7.1
+ *
+ * 编辑模式只改元信息与参考音频，Voice id 保持不变，已绑定的书籍/角色不会失联。
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { AgeTag, ClonedVoice, GenderTag } from '../types/models';
-import { DEFAULT_GLOBAL_STYLE } from '../core/mimoTts';
+import type { AgeTag, CloneSceneMode, ClonedVoice, GenderTag } from '../types/models';
+import { CLONE_SCENE_OPTIONS, resolveCloneScenePrompt } from '../core/mimoTts';
 import {
   MAX_CLONE_DURATION_SEC,
   RECOMMENDED_MIN_DURATION_SEC,
@@ -24,8 +26,12 @@ import { MicIcon, PlayIcon, SoundWaveIcon, StopIcon, UploadIcon } from './icons'
 interface VoiceCloneSheetProps {
   open: boolean;
   hasGlobalDefault: boolean;
+  /** 传入则为编辑模式：保留 id / createdAt，可选择性替换参考音频 */
+  voice?: ClonedVoice | null;
   onClose: () => void;
 }
+
+const STYLE_PLACEHOLDER = '例如：语速放慢，压低音量，像在耳边说话';
 
 const GENDER_OPTIONS: ReadonlyArray<{ value: GenderTag; label: string }> = [
   { value: 'female', label: '女声' },
@@ -59,9 +65,11 @@ function newVoiceId(): string {
     : `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneSheetProps) {
+export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: VoiceCloneSheetProps) {
+  const editing = voice ?? null;
   const [sourceTab, setSourceTab] = useState<'upload' | 'record'>('upload');
-  const [preserveOriginal, setPreserveOriginal] = useState(false);
+  // 默认保留原文件：二次重采样会损伤声纹细节，只有非标准格式/超限时才转码
+  const [preserveOriginal, setPreserveOriginal] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [prepared, setPrepared] = useState<PreparedVoiceAudio | null>(null);
   const [sourceFileName, setSourceFileName] = useState('');
@@ -79,14 +87,28 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
   const [gender, setGender] = useState<GenderTag>('female');
   const [ageGroup, setAgeGroup] = useState<AgeTag>('youth');
   const [tagsText, setTagsText] = useState('旁白, 自然');
-  const [defaultStyle, setDefaultStyle] = useState(DEFAULT_GLOBAL_STYLE);
+  const [styleMode, setStyleMode] = useState<CloneSceneMode>('pure');
+  const [defaultStyle, setDefaultStyle] = useState('');
   const [setAsDefault, setSetAsDefault] = useState(!hasGlobalDefault);
   const [saving, setSaving] = useState(false);
 
+  const editingId = editing?.id ?? null;
+
   useEffect(() => {
     if (!open) return;
-    setSetAsDefault(!hasGlobalDefault);
-  }, [open, hasGlobalDefault]);
+    setName(editing?.name ?? '');
+    setGender(editing?.gender ?? 'female');
+    setAgeGroup(editing?.ageGroup ?? 'youth');
+    setTagsText(editing && editing.tags.length > 0 ? editing.tags.join(', ') : '旁白, 自然');
+    setStyleMode(editing?.styleMode ?? 'pure');
+    setDefaultStyle(editing?.defaultStyle ?? '');
+    setSetAsDefault(editing ? false : !hasGlobalDefault);
+    setPrepared(null);
+    setSourceFileName('');
+    setSourceTab('upload');
+    // editing 以 id 为稳定标识，避免同 id 内容变化时反复重置表单
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, editingId, hasGlobalDefault]);
 
   const stopPreview = (): void => {
     previewHandleRef.current?.stop();
@@ -112,7 +134,8 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
     setSourceFileName('');
     setName('');
     setTagsText('旁白, 自然');
-    setDefaultStyle(DEFAULT_GLOBAL_STYLE);
+    setStyleMode('pure');
+    setDefaultStyle('');
     onClose();
   };
 
@@ -207,7 +230,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
   };
 
   const handleSave = async (): Promise<void> => {
-    if (!prepared) {
+    if (!prepared && !editing) {
       showToast('请先上传音频或录制一段人声', 'error');
       return;
     }
@@ -216,6 +239,11 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
       showToast('请为这个克隆音色起一个名字', 'error');
       return;
     }
+    if (styleMode === 'custom' && !defaultStyle.trim()) {
+      showToast('自定义场景请填写情绪、语速或场景描述', 'error');
+      return;
+    }
+
     setSaving(true);
     try {
       const tags = tagsText
@@ -224,21 +252,39 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
         .filter(Boolean)
         .slice(0, 6);
 
-      const voice: ClonedVoice = {
-        id: newVoiceId(),
+      // 未重新上传时沿用原参考音频，避免「改个名字就要重传 10MB」
+      const audio = prepared ?? (editing
+        ? {
+            mimeType: editing.mimeType,
+            base64Data: editing.base64Data,
+            durationSec: editing.durationSec,
+            sizeBytes: editing.sizeBytes,
+          }
+        : null);
+      if (!audio) {
+        showToast('缺少参考音频，请重新上传', 'error');
+        return;
+      }
+
+      const next: ClonedVoice = {
+        id: editing?.id ?? newVoiceId(),
         name: trimmedName,
         gender,
         ageGroup,
         tags,
-        defaultStyle: defaultStyle.trim() || DEFAULT_GLOBAL_STYLE,
-        mimeType: prepared.mimeType,
-        base64Data: prepared.base64Data,
-        durationSec: prepared.durationSec,
-        sizeBytes: prepared.sizeBytes,
-        createdAt: Date.now(),
+        styleMode,
+        defaultStyle: defaultStyle.trim(),
+        mimeType: audio.mimeType,
+        base64Data: audio.base64Data,
+        durationSec: audio.durationSec,
+        sizeBytes: audio.sizeBytes,
+        createdAt: editing?.createdAt ?? Date.now(),
       };
-      await saveClonedVoice(voice, { setAsGlobalDefault: setAsDefault });
-      showToast(`已保存克隆音色「${voice.name}」`, 'success');
+      await saveClonedVoice(next, { setAsGlobalDefault: setAsDefault });
+      showToast(
+        editing ? `已更新音色「${next.name}」` : `已保存克隆音色「${next.name}」`,
+        'success',
+      );
       resetAndClose();
     } catch (error) {
       showToast(error instanceof Error ? error.message : '保存音色失败', 'error');
@@ -257,11 +303,11 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
         class="sheet sheet--tall"
         role="dialog"
         aria-modal="true"
-        aria-label="新建克隆音色"
+        aria-label={editing ? '编辑克隆音色' : '新建克隆音色'}
         onClick={(event) => event.stopPropagation()}
       >
         <span class="sheet__handle" />
-        <h2 class="sheet__title">新建克隆音色</h2>
+        <h2 class="sheet__title">{editing ? `编辑音色 · ${editing.name}` : '新建克隆音色'}</h2>
 
         <div class="segmented" role="tablist" aria-label="音频采集方式">
           <button
@@ -323,7 +369,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
                   checked={preserveOriginal}
                   onChange={(event) => setPreserveOriginal(event.currentTarget.checked)}
                 />
-                <span>≤2MB 的标准 MP3 / WAV 直接保留原文件（不二次重采样）</span>
+                <span>≤2MB 的标准 MP3 / WAV 默认原文件直传（不重采样、不裁静音）</span>
               </label>
             </div>
           ) : (
@@ -373,6 +419,23 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
                 </p>
               ) : null}
             </>
+          ) : null}
+
+          {!prepared && editing ? (
+            <div class="prepared-card">
+              <div class="prepared-card__info">
+                <SoundWaveIcon size={18} />
+                <div>
+                  <div class="prepared-card__title">沿用当前参考音频</div>
+                  <div class="prepared-card__meta">
+                    {editing.mimeType === 'audio/mpeg' ? 'MP3' : 'WAV'}
+                    {editing.durationSec > 0 ? ` · ${editing.durationSec}s` : ''} ·{' '}
+                    {formatKb(editing.sizeBytes)}
+                  </div>
+                </div>
+              </div>
+              <span class="chip">重新上传可替换</span>
+            </div>
           ) : null}
 
           <div class="field-stack">
@@ -431,16 +494,38 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
               />
             </label>
 
-            <label class="field">
-              <span class="field__label">默认风格指令（透传给 MiMo user 角色，避免平淡念稿）</span>
-              <input
-                type="text"
-                class="text-input"
-                placeholder={DEFAULT_GLOBAL_STYLE}
-                value={defaultStyle}
-                onInput={(event) => setDefaultStyle(event.currentTarget.value)}
-              />
-            </label>
+            <div class="field">
+              <span class="field__label">默认演出场景（只控语气与节奏，不改音色本体）</span>
+              <div class="pill-row">
+                {CLONE_SCENE_OPTIONS.map((option) => (
+                  <button
+                    type="button"
+                    key={option.id}
+                    class={`pill${styleMode === option.id ? ' is-active' : ''}`}
+                    onClick={() => setStyleMode(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <p class="sheet__hint">
+                {CLONE_SCENE_OPTIONS.find((option) => option.id === styleMode)?.hint}
+              </p>
+
+              {styleMode === 'custom' ? (
+                <textarea
+                  class="text-input text-area"
+                  rows={3}
+                  placeholder={STYLE_PLACEHOLDER}
+                  value={defaultStyle}
+                  onInput={(event) => setDefaultStyle(event.currentTarget.value)}
+                />
+              ) : null}
+
+              <p class="sheet__hint sheet__hint--accent">
+                实际下发：{resolveCloneScenePrompt(styleMode, defaultStyle) || '（不发送 user 指令）'}
+              </p>
+            </div>
 
             <label class="check-row">
               <input
@@ -460,10 +545,10 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, onClose }: VoiceCloneS
           <button
             type="button"
             class="btn btn--primary"
-            disabled={saving || processing || !prepared}
+            disabled={saving || processing || (!prepared && !editing)}
             onClick={() => void handleSave()}
           >
-            {saving ? '保存中…' : '保存到音色库'}
+            {saving ? '保存中…' : editing ? '保存修改' : '保存到音色库'}
           </button>
         </div>
       </div>

@@ -107,6 +107,15 @@ export function MoonIcon({ size }: { size?: number }) {
   );
 }
 
+export function EditIcon({ size }: { size?: number }) {
+  return (
+    <Svg size={size}>
+      <path d="M4.5 19.5h3.2l9.4-9.4a2.1 2.1 0 0 0 0-3l-.2-.2a2.1 2.1 0 0 0-3 0l-9.4 9.4v3.2Z" />
+      <path d="m15.2 6.3 3.5 3.5" />
+    </Svg>
+  );
+}
+
 export function TrashIcon({ size }: { size?: number }) {
   return (
     <Svg size={size}>

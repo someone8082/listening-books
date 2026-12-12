@@ -7,6 +7,12 @@ export type AgeTag = 'child' | 'teen' | 'youth' | 'middle' | 'elder';
 export type TtsEngine = 'mimo_clone' | 'mimo_design' | 'mimo_preset' | 'custom_tts' | 'system_tts';
 export type AudioMimeType = 'audio/wav' | 'audio/mpeg';
 
+/**
+ * 克隆音色的默认演出场景。
+ * pure = 不向 MiMo 发送 user 指令，完全依赖参考音频，用于测音色相似度基准。
+ */
+export type CloneSceneMode = 'pure' | 'narration' | 'dialogue' | 'tension' | 'custom';
+
 /** 固定内置说话人 ID */
 export const NARRATOR_ID = 'narrator';
 export const UNKNOWN_SPEAKER_ID = 'unknown';
@@ -18,7 +24,9 @@ export interface ClonedVoice {
   ageGroup: AgeTag;
   /** 如 ['温柔', '旁白', '磁性'] */
   tags: string[];
-  /** 透传给 MiMo user role 的默认风格提示 */
+  /** 默认演出场景（新建默认 pure 纯原声）；custom 时配合 defaultStyle */
+  styleMode?: CloneSceneMode;
+  /** 自定义场景文案；也用于追加导演提示 */
   defaultStyle: string;
   mimeType: AudioMimeType;
   /** 不含 `data:...` 前缀的纯 Base64 */

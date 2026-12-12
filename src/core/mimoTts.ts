@@ -5,12 +5,18 @@
  * - 三模型：mimo-v2.5-tts-voiceclone / mimo-v2.5-tts-voicedesign / mimo-v2.5-tts
  * - 鉴权：默认 api-key 请求头（兼容标准与 Token Plan），支持切换 Bearer
  * - Base URL 归一化：防止用户粘贴含 /chat/completions 地址导致双重拼接 404
- * - user 指令绝不留空，全空时兜底「自然、清晰地朗读」
+ * - 克隆默认「纯原声」：不注入 user 指令，先验证参考音频本身的相似度
+ * - 全局风格默认空，不再强塞「自然、清晰地朗读」诱发播音腔
  * - 30 RPM 串行节流（默认 2000ms）+ HTTP 429 显式捕获与冷却重试
  * - Base64 音频按魔数识别转 Blob（播放走 Blob URL，严禁 data: URI）
  */
 
-import type { AudioMimeType, ClonedVoice, MimoSettings } from '../types/models';
+import type {
+  AudioMimeType,
+  CloneSceneMode,
+  ClonedVoice,
+  MimoSettings,
+} from '../types/models';
 import {
   defaultHttpTransport,
   getHeader,
@@ -21,7 +27,47 @@ import {
 } from './httpClient';
 import { base64ToBytes, createAudioBlob, detectSupportedAudioMime } from './voiceRecorder';
 
-export const DEFAULT_GLOBAL_STYLE = '自然、清晰地朗读';
+/** 全局风格默认留空：泛泛的「自然、清晰地朗读」容易诱发播音腔，交给用户按需填写 */
+export const DEFAULT_GLOBAL_STYLE = '';
+
+/** 仅在被合成模式强制要求 user 消息时使用的最小兜底（克隆纯原声模式不用） */
+export const FALLBACK_USER_CONTENT = '自然、清晰地朗读';
+
+export type { CloneSceneMode };
+
+/**
+ * 克隆演出场景：控制语气/节奏，但绝不改写音色本体。
+ * pure = 完全不发 user 消息，用参考音频做基准相似度测试。
+ */
+export const CLONE_SCENE_PRESETS: Record<'narration' | 'dialogue' | 'tension', string> = {
+  narration:
+    '保持参考音频的原始音色特质，像深夜电台讲故事一样从容平和，语速适中，句间带有自然的轻微呼吸感与留白。',
+  dialogue:
+    '保持参考音频的原始音色特质，像和身边人面对面自然聊天，口语化有轻重起伏，不要播音腔念稿。',
+  tension:
+    '保持参考音频的原始音色特质，情绪起伏更鲜明，停顿和重音紧贴台词情境。',
+};
+
+export interface CloneSceneOption {
+  id: CloneSceneMode;
+  label: string;
+  hint: string;
+}
+
+export const CLONE_SCENE_OPTIONS: readonly CloneSceneOption[] = [
+  { id: 'pure', label: '纯原声', hint: '不发 user 指令，用于测克隆相似度基准' },
+  { id: 'narration', label: '旁白·娓娓道来', hint: '从容平和、语速适中、句间呼吸感' },
+  { id: 'dialogue', label: '角色·自然对话', hint: '口语化、有轻重起伏、不念稿' },
+  { id: 'tension', label: '角色·情绪张力', hint: '情绪起伏鲜明、停顿重音贴台词' },
+  { id: 'custom', label: '自定义', hint: '只写情绪/语速/场景，不写性别与音高' },
+];
+
+/** 场景 → 实际下发的 user 指令（pure 返回空串） */
+export function resolveCloneScenePrompt(mode: CloneSceneMode, customStyle = ''): string {
+  if (mode === 'pure') return '';
+  if (mode === 'custom') return customStyle.trim();
+  return CLONE_SCENE_PRESETS[mode];
+}
 
 export const MIMO_BASE_URL_PRESETS = [
   { label: '官方平台', url: 'https://api.xiaomimimo.com/v1' },
@@ -62,7 +108,9 @@ export interface MimoSynthesisRequest {
   /** mimo_design 专用：1-4 句白描声音本身 */
   designPrompt?: string;
   /** mimo_clone 专用：克隆参考音色 */
-  clonedVoice?: Pick<ClonedVoice, 'mimeType' | 'base64Data' | 'defaultStyle'>;
+  clonedVoice?: Pick<ClonedVoice, 'mimeType' | 'base64Data' | 'defaultStyle' | 'styleMode'>;
+  /** mimo_clone 专用：本次试听覆盖音色默认场景（A/B 对比用） */
+  sceneMode?: CloneSceneMode;
   /** mimo_preset 专用：预置音色名 */
   presetVoice?: string;
   /** 实时试听 vs 批量导出（决定 429 冷却策略） */
@@ -71,11 +119,21 @@ export interface MimoSynthesisRequest {
   onRateLimitCooldown?: (waitSec: number, attempt: number) => void;
 }
 
+export interface MimoRequestDiagnostics {
+  model: string;
+  format: 'mp3' | 'wav';
+  voiceKind: 'clone' | 'preset' | 'design';
+  /** 实际下发的 user 指令；null 表示本次没有 user 消息（纯原声） */
+  userContent: string | null;
+  sceneMode?: CloneSceneMode;
+}
+
 export interface MimoAudioResult {
   bytes: Uint8Array;
   mimeType: AudioMimeType;
   blob: Blob;
   model: string;
+  diagnostics?: MimoRequestDiagnostics;
 }
 
 export interface MimoPayload {
@@ -127,7 +185,10 @@ export function cleanTextForTts(raw: string): string {
     .trim();
 }
 
-/** 拼装 MiMo user role 指令，严格保证非空（空 user 会导致克隆退化为平淡念稿） */
+/**
+ * 拼装 MiMo user role 指令。
+ * 允许返回空串：调用方据此决定「不发 user 消息」（纯原声模式）。
+ */
 export function composeUserContent(parts: {
   designPrompt?: string;
   roleStyle?: string;
@@ -141,13 +202,26 @@ export function composeUserContent(parts: {
     parts.globalStyle?.trim(),
   ].filter((item): item is string => Boolean(item));
 
-  if (ordered.length === 0) return DEFAULT_GLOBAL_STYLE;
-  // 去重相邻相同描述
+  if (ordered.length === 0) return '';
+  // 去重相同描述
   const deduped: string[] = [];
   for (const item of ordered) {
     if (!deduped.includes(item)) deduped.push(item);
   }
   return deduped.join('。').replace(/。{2,}/g, '。');
+}
+
+/** 有 user 指令才下发 user 消息；纯原声模式仅保留 assistant 文本 */
+function buildMessages(
+  userContent: string,
+  assistantContent: string,
+): MimoPayload['messages'] {
+  const messages: MimoPayload['messages'] = [];
+  if (userContent.trim()) {
+    messages.push({ role: 'user', content: userContent });
+  }
+  messages.push({ role: 'assistant', content: assistantContent });
+  return messages;
 }
 
 /** 拼装 assistant role 待朗读正文，支持保留段首情绪/动作标签 */
@@ -197,17 +271,17 @@ export function buildMimoPayload(
     if (voice.mimeType !== 'audio/wav' && voice.mimeType !== 'audio/mpeg') {
       throw new Error('小米 MiMo 音色克隆仅支持 MP3 或 WAV 参考音频');
     }
+    // 场景优先级：本次试听覆盖 > 音色默认场景 > 纯原声
+    const sceneMode: CloneSceneMode = request.sceneMode ?? voice.styleMode ?? 'pure';
+    const scenePrompt = resolveCloneScenePrompt(sceneMode, request.roleStyle || voice.defaultStyle);
     const userContent = composeUserContent({
-      roleStyle: request.roleStyle || voice.defaultStyle,
+      roleStyle: scenePrompt,
       directingHint: request.directingHint,
       globalStyle: settings.globalStyle,
     });
     return {
       model: settings.cloneModel.trim() || 'mimo-v2.5-tts-voiceclone',
-      messages: [
-        { role: 'user', content: userContent },
-        { role: 'assistant', content: assistantContent },
-      ],
+      messages: buildMessages(userContent, assistantContent),
       audio: {
         format,
         voice: `data:${voice.mimeType};base64,${voice.base64Data}`,
@@ -229,15 +303,12 @@ export function buildMimoPayload(
     // 关键规范：voicedesign 模式 audio 对象内严禁传 voice 字段
     return {
       model: settings.designModel.trim() || 'mimo-v2.5-tts-voicedesign',
-      messages: [
-        { role: 'user', content: userContent },
-        { role: 'assistant', content: assistantContent },
-      ],
+      messages: buildMessages(userContent || FALLBACK_USER_CONTENT, assistantContent),
       audio: { format },
     };
   }
 
-  // mimo_preset
+  // mimo_preset：预置音色不依赖克隆样本，指令为空时仍给最小兜底，避免个别服务端拒绝无 user 请求
   const userContent = composeUserContent({
     roleStyle: request.roleStyle,
     directingHint: request.directingHint,
@@ -245,10 +316,7 @@ export function buildMimoPayload(
   });
   return {
     model: settings.presetModel.trim() || 'mimo-v2.5-tts',
-    messages: [
-      { role: 'user', content: userContent },
-      { role: 'assistant', content: assistantContent },
-    ],
+    messages: buildMessages(userContent || FALLBACK_USER_CONTENT, assistantContent),
     audio: {
       format,
       voice: request.presetVoice?.trim() || settings.defaultPresetVoice.trim() || 'mimo_default',
@@ -468,7 +536,27 @@ export class MimoTtsClient {
         } catch {
           throw new Error('MiMo 返回了非 JSON 响应体，请检查接口地址是否正确');
         }
-        return decodeMimoAudioResponse(parsed, payload.audio.format, payload.model);
+        const decoded = decodeMimoAudioResponse(parsed, payload.audio.format, payload.model);
+        const userMessage = payload.messages.find((message) => message.role === 'user');
+        const voiceKind =
+          request.mode === 'mimo_clone'
+            ? 'clone'
+            : request.mode === 'mimo_design'
+              ? 'design'
+              : 'preset';
+        return {
+          ...decoded,
+          diagnostics: {
+            model: payload.model,
+            format: payload.audio.format,
+            voiceKind,
+            userContent: userMessage?.content ?? null,
+            sceneMode:
+              request.mode === 'mimo_clone'
+                ? (request.sceneMode ?? request.clonedVoice?.styleMode ?? 'pure')
+                : undefined,
+          },
+        };
       }
 
       // 显式捕获 HTTP 429 限流（fetch 不会自动 throw），并记录全局冷却截止时间
