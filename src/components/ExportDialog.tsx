@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Chapter } from '../types/models';
 import { buildExportAudio, buildExportFileName } from '../core/mp3Exporter';
-import { synthesizeLineAudio } from '../state/player';
+import { planChapterExportSegments, synthesizeSegmentAudio } from '../state/player';
 
 interface ExportDialogProps {
   open: boolean;
@@ -52,19 +52,22 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
     void (async () => {
       try {
         const chunks: Array<{ bytes: Uint8Array; mimeType: string }> = [];
+        // 与播放一致的合并规则：连续同说话人短句合成一段，显著减少导出请求次数
+        const segments = planChapterExportSegments(chapter);
         let cachedCount = 0;
+        let doneLines = 0;
 
-        for (let index = 0; index < chapter.lines.length; index += 1) {
+        for (const segment of segments) {
           if (aborter.signal.aborted) return;
-          const line = chapter.lines[index];
-          if (!line) continue;
-          const chunk = await synthesizeLineAudio(line, aborter.signal, (waitSec) => {
+          const chunk = await synthesizeSegmentAudio(segment, aborter.signal, (waitSec) => {
             setCooldownSec(waitSec);
           });
           setCooldownSec(0);
-          if (chunk.cached) cachedCount += 1;
+          const lineCount = segment.lines.length;
+          if (chunk.cached) cachedCount += lineCount;
           chunks.push({ bytes: chunk.bytes, mimeType: chunk.mimeType });
-          setDone(index + 1);
+          doneLines += lineCount;
+          setDone(doneLines);
           setCached(cachedCount);
         }
 

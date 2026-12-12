@@ -9,6 +9,8 @@ export interface PlayAudioOptions {
   rate: number;
   /** 起播位置（秒），用于跨句快进后的偏移 */
   startAtSec?: number;
+  /** 起播比例（0–1，基于整段时长），用于合并块内「从某一句中途开始」 */
+  startAtFraction?: number;
 }
 
 export interface AudioBackendSnapshot {
@@ -111,11 +113,17 @@ export class HtmlAudioBackend {
         element.onerror = () => settle(new Error('音频播放失败，可能是格式不受支持'));
 
         const startAt = options.startAtSec ?? 0;
-        if (startAt > 0) {
+        const startFraction = options.startAtFraction ?? 0;
+        if (startAt > 0 || startFraction > 0) {
           seekListener = (): void => {
             seekListener = null;
             try {
-              element.currentTime = startAt;
+              if (startFraction > 0) {
+                const dur = Number.isFinite(element.duration) ? element.duration : 0;
+                element.currentTime = Math.max(0, Math.min(1, startFraction)) * dur;
+              } else {
+                element.currentTime = startAt;
+              }
             } catch {
               // 极短音频可能无法定位到末尾，忽略
             }

@@ -25,11 +25,21 @@ import {
 import { audioBackend } from '../core/audioBackend';
 import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
 import { mimoTtsClient, type MimoMode } from '../core/mimoTts';
+import {
+  coalesceLines,
+  lineAtRatio,
+  lineStartRatio,
+  segmentIndexOf,
+  type LineSegment,
+} from '../core/segmentPlanner';
 import { SynthesisHub } from '../core/synthesisHub';
 import { ttsManager } from '../core/ttsManager';
 import { requestWakeLock, type WakeLockHandle } from '../core/wakeLock';
 import { loadSettings, patchSettings } from '../storage/settings';
 import { createStore } from './signal';
+
+/** 单个合并段的目标字数上限（180–240 字，平衡请求量与单次时长） */
+const SEGMENT_MAX_CHARS = 240;
 
 export type PlayerNotifyKind = 'info' | 'success' | 'error';
 type Notifier = (text: string, kind?: PlayerNotifyKind) => void;
@@ -332,20 +342,97 @@ function cacheKeyFor(plan: VoicePlan, line: ScriptLine): string {
   });
 }
 
-/** 走 HTMLAudio：缓存命中零消耗，未命中现合成并回写缓存 */
-async function playLineWithAudio(
+/** 合成一段合并文本（多句合并块专用；无 styleTag/directingHint） */
+function synthesizeSegmentText(
   plan: VoicePlan,
-  line: ScriptLine,
+  text: string,
+  signal: AbortSignal,
+  options: SynthesizeOptions = {},
+): Promise<SynthResult> {
+  const mode = engineToMode(plan.engine);
+  if (!mode) return Promise.reject(new Error('当前音色不支持在线合成'));
+
+  return mimoTtsClient
+    .synthesize(
+      {
+        mode,
+        text,
+        roleStyle: plan.roleStyle,
+        clonedVoice: plan.clonedVoice,
+        presetVoice: plan.presetVoice,
+        designPrompt: plan.designPrompt,
+        sceneMode: plan.sceneMode,
+        priority: options.priority ?? 'realtime',
+        onRateLimitCooldown: options.onRateLimitCooldown,
+        signal,
+      },
+      loadSettings().mimo,
+    )
+    .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
+}
+
+function segmentCacheKey(plan: VoicePlan, segment: LineSegment): string {
+  return buildCacheKey({
+    engine: plan.engine,
+    voiceKey: plan.voiceKey,
+    style: plan.styleKey,
+    text: segment.text,
+  });
+}
+
+/** 段级合成：单句（可能含 styleTag/directingHint）走 synthesizeLine，多句块走整段文本 */
+function synthSegment(
+  plan: VoicePlan,
+  segment: LineSegment,
+  signal: AbortSignal,
+  options: SynthesizeOptions = {},
+): Promise<SynthResult> {
+  const single = segment.lines.length === 1 ? segment.lines[0] : null;
+  if (single) return synthesizeLine(plan, single, signal, options);
+  return synthesizeSegmentText(plan, segment.text, signal, options);
+}
+
+function requestSegmentSynthesis(
+  key: string,
+  plan: VoicePlan,
+  segment: LineSegment,
+  signal: AbortSignal | undefined,
+  options: SynthesizeOptions = {},
+): Promise<SynthResult> {
+  return synthesisHub.request(key, (inner) => synthSegment(plan, segment, inner, options), signal);
+}
+
+/**
+ * 把当前章节按「同说话人 + 同解析音色 + 无独立标签」合并成段，并返回每行解析出的配音计划。
+ * 每次开播前重算（O(lines)），音色绑定变化后立即生效，无需重建解析结果。
+ */
+function planChapterSegments(): { segments: LineSegment[]; plans: VoicePlan[] } {
+  const snapshot = playerEngine.getSnapshot();
+  const plans = snapshot.lines.map((l) => voiceResolver(l));
+  const keyOf = (_line: ScriptLine, i: number): string => {
+    const plan = plans[i];
+    if (!engineToMode(plan.engine)) return ''; // 离线音色不合并
+    return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
+  };
+  const segments = coalesceLines(snapshot.lines, keyOf, { maxChars: SEGMENT_MAX_CHARS });
+  return { segments, plans };
+}
+
+/** 走 HTMLAudio 播放一个「段」（1 句或多句合并块），按字符占比推进句级高亮。 */
+async function playSegmentWithAudio(
+  plan: VoicePlan,
+  segment: LineSegment,
   lineIndex: number,
   startAtSec: number,
   aborter: AbortController,
 ): Promise<void> {
-  const key = cacheKeyFor(plan, line);
+  const multi = segment.lines.length > 1;
+  const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
 
   let entry = await getCachedAudio(key);
   const cached = Boolean(entry);
   if (!entry) {
-    const result = await requestSynthesis(key, plan, line, aborter.signal, {
+    const result = await requestSegmentSynthesis(key, plan, segment, aborter.signal, {
       onRateLimitCooldown: (waitSec, attempt) => startRealtimeCooldown(waitSec, attempt),
     });
     entry = await putCachedAudio({
@@ -357,19 +444,26 @@ async function playLineWithAudio(
   }
   if (aborter.signal.aborted) return;
 
-  // 音频已就绪：清掉可能残留的限流倒计时横幅
+  // 段音频已就绪：清掉可能残留的限流倒计时横幅，再预取下一段（不抢队头）
   stopRealtimeCooldown();
-  // 当前句音频已就绪、即将出声，此时才排下一句的预取：
-  // 保证当前句永远先进入串行链，不会被预取抢队头，也不会被后续预取取消牵连
-  schedulePrefetch(lineIndex + 1);
+  schedulePrefetch(segment.endIndex + 1);
 
   playerEngine.setSupportsPreciseSeek(true);
+  // 从段内某一句中途开始：按该句字符起点比例 seek，避免重放整块之前的句子
+  const startFraction = lineIndex > segment.startIndex ? lineStartRatio(segment, lineIndex) : 0;
   playbackProgress.set({ positionSec: startAtSec, durationSec: null, engine: plan.engine, cached });
 
   const progressTimer = setInterval(() => {
+    const position = audioBackend.positionSec;
+    const duration = audioBackend.durationSec;
+    if (multi && duration > 0) {
+      // 块内按字符占比把播放位置映射回「当前高亮句」
+      const targetLine = lineAtRatio(segment, position / duration);
+      if (playerEngine.getSnapshot().lineIndex !== targetLine) playerEngine.goToLine(targetLine);
+    }
     playbackProgress.set({
-      positionSec: audioBackend.positionSec,
-      durationSec: audioBackend.durationSec || null,
+      positionSec: position,
+      durationSec: duration || null,
       engine: plan.engine,
       cached,
     });
@@ -379,9 +473,13 @@ async function playLineWithAudio(
   aborter.signal.addEventListener('abort', onAbort, { once: true });
 
   try {
-    // 合成等待期间用户可能拖过倍速：开播时读最新值，而不是发起时捕获的旧值
+    // 合成等待期间用户可能拖过倍速：开播时读最新值
     const liveRate = playerEngine.getSnapshot().rate;
-    await audioBackend.play(entry.blob, { rate: liveRate, startAtSec });
+    await audioBackend.play(entry.blob, {
+      rate: liveRate,
+      startAtSec,
+      startAtFraction: startFraction > 0 ? startFraction : undefined,
+    });
   } finally {
     clearInterval(progressTimer);
     aborter.signal.removeEventListener('abort', onAbort);
@@ -398,26 +496,36 @@ function cancelPrefetches(): void {
 }
 
 /**
- * 后台串行预取后续句子。
- * - 只提交「目标集合」内的任务；离开集合的预取立即取消，不再消耗配额
+ * 后台串行预取后续「段」。
+ * - 从 fromLineIndex 起的若干段（按 prefetchCount）；克隆段最多预取 1 段，避免突发
+ * - 只保留仍在目标集合内的预取，离开集合立即取消
  * - 失败（含 429 冷却与主动取消）静默，真正播到时会重试并提示
  */
-function schedulePrefetch(fromIndex: number): void {
+function schedulePrefetch(fromLineIndex: number): void {
   const prefetchCount = Math.max(0, Math.min(3, loadSettings().playback.prefetchCount));
-  const snapshot = playerEngine.getSnapshot();
-  const wanted = new Map<string, { plan: VoicePlan; line: ScriptLine }>();
+  const wanted = new Map<string, { plan: VoicePlan; segment: LineSegment }>();
 
   if (prefetchCount > 0) {
+    const { segments, plans } = planChapterSegments();
+    const found = segmentIndexOf(segments, fromLineIndex);
+    const startSeg = found < 0 ? segments.length : found;
     let cloneAdded = 0;
-    for (const line of snapshot.lines.slice(fromIndex, fromIndex + prefetchCount)) {
-      const plan = voiceResolver(line);
+    let added = 0;
+    for (let s = startSeg; s < segments.length && added < prefetchCount; s += 1) {
+      const segment = segments[s];
+      const plan = plans[segment.startIndex];
       if (!engineToMode(plan.engine)) continue;
-      // 克隆每次请求都要重传参考音频，后台最多预取 1 句，避免突发打穿限流
+      // 克隆每次请求都要重传参考音频，后台最多预取 1 段，避免突发打穿限流
       if (plan.engine === 'mimo_clone') {
         if (cloneAdded >= 1) continue;
         cloneAdded += 1;
       }
-      wanted.set(cacheKeyFor(plan, line), { plan, line });
+      const key =
+        segment.lines.length > 1
+          ? segmentCacheKey(plan, segment)
+          : cacheKeyFor(plan, segment.lines[0]);
+      wanted.set(key, { plan, segment });
+      added += 1;
     }
   }
 
@@ -435,7 +543,7 @@ function schedulePrefetch(fromIndex: number): void {
     void (async () => {
       try {
         if (await getCachedAudio(key)) return;
-        const result = await requestSynthesis(key, job.plan, job.line, controller.signal, {
+        const result = await requestSegmentSynthesis(key, job.plan, job.segment, controller.signal, {
           priority: 'prefetch',
         });
         await putCachedAudio({
@@ -486,6 +594,50 @@ export async function synthesizeLineAudio(
   return { ...result, cached: false };
 }
 
+/** 导出用：把章节按段规划（与播放一致的合并规则） */
+export function planChapterExportSegments(chapter: Chapter): LineSegment[] {
+  const plans = chapter.lines.map((l) => voiceResolver(l));
+  const keyOf = (_line: ScriptLine, i: number): string => {
+    const plan = plans[i];
+    if (!engineToMode(plan.engine)) return '';
+    return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
+  };
+  return coalesceLines(chapter.lines, keyOf, { maxChars: SEGMENT_MAX_CHARS });
+}
+
+/** 导出用：取一段音频（缓存优先，未命中现合成并回写），走 batch 冷却策略 */
+export async function synthesizeSegmentAudio(
+  segment: LineSegment,
+  signal: AbortSignal,
+  onRateLimitCooldown?: (waitSec: number, attempt: number) => void,
+): Promise<{ bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav'; cached: boolean }> {
+  const plan = voiceResolver(segment.lines[0]);
+  const mode = engineToMode(plan.engine);
+  if (!mode) {
+    throw new Error('当前离线音色无法导出音频，请先为角色绑定 MiMo 克隆 / 预置音色');
+  }
+  const multi = segment.lines.length > 1;
+  const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
+
+  const hit = await getCachedAudio(key);
+  if (hit) {
+    const bytes = new Uint8Array(await hit.blob.arrayBuffer());
+    return { bytes, mimeType: hit.mimeType as 'audio/mpeg' | 'audio/wav', cached: true };
+  }
+
+  const result = await requestSegmentSynthesis(key, plan, segment, signal, {
+    priority: 'batch',
+    onRateLimitCooldown,
+  });
+  await putCachedAudio({
+    key,
+    bookId: plan.bookId || 'unknown',
+    bytes: result.bytes,
+    mimeType: result.mimeType,
+  });
+  return { ...result, cached: false };
+}
+
 /** 句内进度跳转（仅音频模式，ratio ∈ [0,1]） */
 export function seekWithinLine(ratio: number): void {
   if (!playerEngine.supportsPreciseSeek || !audioBackend.available) return;
@@ -508,7 +660,19 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
   controller = aborter;
 
   const line = snapshot.currentLine;
-  const plan = voiceResolver(line);
+  // 当前行所在的「合成段」（相邻同说话人/同音色短句会合并成块只发一次请求）
+  const { segments, plans } = planChapterSegments();
+  const segIdx = Math.max(0, segmentIndexOf(segments, snapshot.lineIndex));
+  const segment: LineSegment =
+    segments[segIdx] ?? {
+      startIndex: snapshot.lineIndex,
+      endIndex: snapshot.lineIndex,
+      lines: [line],
+      text: line.text,
+      charCounts: [line.text.length],
+      totalChars: line.text.length,
+    };
+  const plan = plans[segment.startIndex] ?? voiceResolver(line);
   const mode = engineToMode(plan.engine);
   // 离线兜底：若该模型仍在限流冷却则继续离线连读；冷却已解除（或本就是离线句）则恢复原绑定
   if (systemFallback && (mode === null || mimoTtsClient.getCooldownRemainingSec(mode) <= 0)) {
@@ -520,7 +684,7 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     if (useAudio) {
       // 合成等待期也属于「本条正在用音频链路」：此时改倍速不应重启本句
       audioLineActive = true;
-      await playLineWithAudio(plan, line, snapshot.lineIndex, startAtSec, aborter);
+      await playSegmentWithAudio(plan, segment, snapshot.lineIndex, startAtSec, aborter);
     } else {
       audioLineActive = false;
       playerEngine.setSupportsPreciseSeek(false);
@@ -540,6 +704,11 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     }
 
     if (myGeneration !== generation) return;
+
+    // 音频块整段读完：把游标推进到段末，再走「读完本句」逻辑（含章末判定）
+    if (useAudio && playerEngine.getSnapshot().lineIndex !== segment.endIndex) {
+      playerEngine.goToLine(segment.endIndex);
+    }
 
     const finished = playerEngine.finishCurrentLine();
 
