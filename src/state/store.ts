@@ -492,7 +492,7 @@ export async function applyAnnotation(
       ...characters[idx],
       gender: ac.gender ?? characters[idx].gender,
       ageGroup: ac.ageGroup ?? characters[idx].ageGroup,
-      voiceDescription: ac.voiceDescription ?? characters[idx].voiceDescription,
+      voiceDescription: ac.voiceDescription || characters[idx].voiceDescription,
       aliases: mergedAliases,
     };
     characters[idx] = updated;

@@ -55,6 +55,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
   const booksLoading = useAppStore((state) => state.booksLoading);
   const clonedVoices = useAppStore((state) => state.clonedVoices);
   const defaultVoiceId = useAppStore((state) => state.settings.globalDefaultClonedVoiceId);
+  const forceSingleVoice = useAppStore((state) => state.settings.playback.forceSingleVoice);
 
   const defaultVoice = clonedVoices.find((v) => v.id === defaultVoiceId) ?? null;
 
@@ -230,7 +231,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
                   <span class="dot-sep">{formatChars(book.totalChars)}</span>
                   <span class="chip chip--accent">
                     <span class="chip__dot" />
-                    多人配音
+                    {book.castMode === 'single' || forceSingleVoice ? '单音色通读' : '多人配音'}
                   </span>
                 </div>
 
@@ -251,7 +252,9 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
                     <PlayIcon size={14} />
                     {openingId === book.id ? '正在打开…' : '打开本书'}
                   </button>
-                  <span class="chip">{book.chapterCount} 章 · {label}</span>
+                  {book.aiParsedChapters > 0 ? (
+                    <span class="chip">已解析 {book.aiParsedChapters}/{book.chapterCount} 章</span>
+                  ) : null}
                 </div>
               </div>
             </article>

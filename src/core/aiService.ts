@@ -180,7 +180,8 @@ export function buildAnnotationMessages(input: {
     content:
       `已有角色：${known}\n\n请按行号对以下台词做归属标注：\n${numbered}\n\n` +
       `只返回形如 {"characters":[{"name":"顾念","aliases":["小念"],"gender":"female","ageGroup":"youth","voiceDescription":"清冷慵懒的年轻女声"}],` +
-      `"lines":[{"i":7,"speaker":"顾念","tag":"(慵懒)","hint":"接电话","skip":false}]} 的 JSON；` +
+      `"lines":[{"i":7,"speaker":"顾念","tag":"(哽咽)","hint":"[轻叹] 接电话，声音发颤","skip":false}]} 的 JSON；` +
+      `段首情绪用括号 (风格) 如 (慵懒)/(哽咽)，句中音频标签用方括号 [音频标签] 如 [叹气]/[轻笑]；` +
       `行号 i 必须来自上面列表；${directingRule}`,
   };
   return [system, user];
@@ -522,8 +523,11 @@ export async function annotateChapter(
       if (!known.includes(c.name)) known.push(c.name);
     }
     for (const l of res.lines) {
-      merged.lines.push(l);
-      if (l.speaker !== '旁白' && !known.includes(l.speaker)) known.push(l.speaker);
+      // 只接纳本批行号范围，防止模型回吐越批旧行覆盖已解析结果
+      if (l.i >= start && l.i < start + slice.length) {
+        merged.lines.push(l);
+        if (l.speaker !== '旁白' && !known.includes(l.speaker)) known.push(l.speaker);
+      }
     }
   }
 

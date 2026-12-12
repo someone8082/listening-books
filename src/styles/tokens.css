@@ -13,6 +13,7 @@
   --fs-title: 15px;
   --fs-meta: 12px;
   --fs-ui: 13.5px;
+  --fs-xs: 11px;
 
   /* 圆角 */
   --radius-card: 14px;
@@ -110,14 +111,15 @@
 }
 
 /* ----------------------------------------------------------------
- * 字号档位（A1）：data-font-scale 驱动 --fs-body / --fs-title / --fs-meta / --fs-ui
- * 默认 comfortable；移动端与桌面端均生效，桌面端（≥1024px）再整体抬升一档。
+ * 字号档位：data-font-scale 驱动 --fs-body/title/ui/meta/xs
+ * 移动端紧凑；桌面端（≥1024px）整体放大，comfortable 档正文 19px、元信息 ≥13px。
  * ---------------------------------------------------------------- */
 :root[data-font-scale='compact'] {
   --fs-body: 15px;
   --fs-title: 14px;
   --fs-meta: 12px;
   --fs-ui: 12.5px;
+  --fs-xs: 11px;
 }
 
 :root[data-font-scale='standard'] {
@@ -125,6 +127,7 @@
   --fs-title: 15px;
   --fs-meta: 12.5px;
   --fs-ui: 13px;
+  --fs-xs: 11.5px;
 }
 
 :root[data-font-scale='comfortable'] {
@@ -132,6 +135,7 @@
   --fs-title: 16px;
   --fs-meta: 13px;
   --fs-ui: 14px;
+  --fs-xs: 12px;
 }
 
 :root[data-font-scale='large'] {
@@ -139,31 +143,36 @@
   --fs-title: 17px;
   --fs-meta: 14px;
   --fs-ui: 15px;
+  --fs-xs: 13px;
 }
 
 @media (min-width: 1024px) {
   :root[data-font-scale='compact'] {
-    --fs-body: 15.5px;
-    --fs-title: 14.5px;
-    --fs-meta: 12.5px;
-    --fs-ui: 13px;
-  }
-  :root[data-font-scale='standard'] {
-    --fs-body: 16.5px;
-    --fs-title: 15.5px;
-    --fs-meta: 13px;
-    --fs-ui: 13.5px;
-  }
-  :root[data-font-scale='comfortable'] {
     --fs-body: 17.5px;
     --fs-title: 16.5px;
-    --fs-meta: 13.5px;
+    --fs-meta: 13px;
     --fs-ui: 14.5px;
+    --fs-xs: 12.5px;
+  }
+  :root[data-font-scale='standard'] {
+    --fs-body: 18px;
+    --fs-title: 17px;
+    --fs-meta: 13.5px;
+    --fs-ui: 15px;
+    --fs-xs: 13px;
+  }
+  :root[data-font-scale='comfortable'] {
+    --fs-body: 19px;
+    --fs-title: 18px;
+    --fs-meta: 14px;
+    --fs-ui: 15.5px;
+    --fs-xs: 13.5px;
   }
   :root[data-font-scale='large'] {
-    --fs-body: 19px;
-    --fs-title: 17.5px;
-    --fs-meta: 14.5px;
-    --fs-ui: 15.5px;
+    --fs-body: 20.5px;
+    --fs-title: 19.5px;
+    --fs-meta: 15px;
+    --fs-ui: 16.5px;
+    --fs-xs: 14.5px;
   }
 }

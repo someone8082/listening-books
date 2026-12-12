@@ -98,7 +98,7 @@ const LLM_PRESETS: ReadonlyArray<{
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     model: 'gemini-2.5-flash',
   },
-  { id: 'mimo', label: 'MiMo LLM', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2' },
+  { id: 'mimo', label: 'MiMo LLM', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.6-flash' },
   { id: 'custom', label: '自定义', baseUrl: '', model: '' },
 ];
 
@@ -574,8 +574,8 @@ export function SettingsPage() {
                 }}
               />
               <span class="field__hint">
-                支持每行填一个 Key 自动轮询；仅在平台按 Key 独立限流时提效，若同账号共享配额则无效（当前识别{' '}
-                {parseApiKeys(settings.mimo.apiKey).length} 个 Key）
+                支持每行填一个 Key；同一账号下多个 Key 共享 RPM/TPM 配额，仅多账号独立 Key 轮询才可提升吞吐（当前识别{' '}
+                {parseApiKeys(settings.mimo.apiKey).length} 个 Key；MiMo LLM 也支持 mimo-v2.6-pro）
               </span>
             </label>
 
