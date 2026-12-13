@@ -504,9 +504,20 @@ type UnsupportedParam = 'temperature' | 'json';
 
 const unsupportedParams = new Map<string, Set<UnsupportedParam>>();
 
+/** 归一化端点：协议与主机小写，路径/查询保留大小写（HTTP 路径区分大小写） */
+function normalizeCapabilityEndpoint(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const url = new URL(trimmed);
+    const path = url.pathname.replace(/\/+$/, '');
+    return `${url.protocol}//${url.host.toLowerCase()}${path}${url.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
 function capabilityKey(settings: LlmSettings): string {
-  const endpoint = settings.baseUrl.trim().replace(/\/+$/, '').toLowerCase();
-  return `${endpoint}|${settings.model.trim()}`;
+  return `${normalizeCapabilityEndpoint(settings.baseUrl)}|${settings.model.trim()}`;
 }
 
 function markUnsupported(key: string, param: UnsupportedParam): void {
@@ -577,15 +588,18 @@ export async function llmChat(
   if (response.status !== 200) {
     const detail = extractLlmError(response.text);
     if (response.status === 400) {
-      // 模型不接受自定义温度：记住结论并去掉该参数重试（未知模型也能自动兼容）
+      // 降级只有「重试成功」才写入能力缓存：
+      // 上下文超长等普通 400 重试同样会失败，不能因此永久关掉 JSON 模式。
       if (!skipTemperature && /temperature/i.test(detail)) {
+        const content = await llmChat(settings, messages, deps, { ...options, omitTemperature: true });
         markUnsupported(capKey, 'temperature');
-        return llmChat(settings, messages, deps, { ...options, omitTemperature: true });
+        return content;
       }
-      // 有些 OpenAI 兼容端点不支持 response_format：记住并降级重试一次
-      if (wantJson) {
+      // 仅当错误明确指向 response_format / json_object 时才降级，避免无关 400 误判
+      if (wantJson && /response[_\s-]?format|json[_\s-]?object|json\s*mode|json mode/i.test(detail)) {
+        const content = await llmChat(settings, messages, deps, { ...options, json: false });
         markUnsupported(capKey, 'json');
-        return llmChat(settings, messages, deps, { ...options, json: false });
+        return content;
       }
     }
     throw new LlmApiError(

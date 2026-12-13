@@ -129,6 +129,21 @@ export function SettingsPage() {
   const lastAppliedKeyRef = useRef(settings.mimo.apiKey.trim());
 
   /**
+   * LLM Base URL 用草稿承接输入，失焦/回车才提交。
+   * 直接逐字写设置会导致「先清空再输入同源地址」的中间态被当成换端点而清空 Key。
+   */
+  const [llmBaseDraft, setLlmBaseDraft] = useState(settings.llm.baseUrl);
+  useEffect(() => {
+    setLlmBaseDraft(settings.llm.baseUrl);
+  }, [settings.llm.baseUrl]);
+
+  const commitLlmBaseUrl = (value: string): void => {
+    const next = value.trim();
+    if (next === settings.llm.baseUrl) return;
+    updateAppSettings({ llm: { baseUrl: next } });
+  };
+
+  /**
    * 上一次试听实际发出的请求参数，便于定位是参考音频问题还是提示词问题
    */
   const [lastDiagnostics, setLastDiagnostics] = useState<MimoRequestDiagnostics | null>(null);
@@ -892,11 +907,14 @@ export function SettingsPage() {
                 <input
                   type="url"
                   class="text-input"
-                  value={settings.llm.baseUrl}
-                  onInput={(event) =>
-                    updateAppSettings({ llm: { baseUrl: event.currentTarget.value } })
-                  }
+                  value={llmBaseDraft}
+                  onInput={(event) => setLlmBaseDraft(event.currentTarget.value)}
+                  onBlur={(event) => commitLlmBaseUrl(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                  }}
                 />
+                <span class="field__hint">失焦或回车后生效；改主机会清空上面的 Key</span>
               </label>
             </div>
             <label class="field">

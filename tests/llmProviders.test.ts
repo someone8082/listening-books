@@ -201,3 +201,89 @@ describe('批量标注的参数能力记忆', () => {
     expect(bodies.filter((body) => 'temperature' in body)).toHaveLength(1);
   });
 });
+
+describe('参数降级缓存的边界', () => {
+  const messages = [{ role: 'user' as const, content: 'hi' }];
+
+  it('上下文超长等无关 400 不会关闭后续请求的 JSON 模式', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let failOnce = true;
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      bodies.push(JSON.parse(req.body ?? '{}') as Record<string, unknown>);
+      if (failOnce) {
+        failOnce = false;
+        return {
+          status: 400,
+          headers: {},
+          text: JSON.stringify({ error: { message: 'maximum context length exceeded' } }),
+        };
+      }
+      return okResponse();
+    };
+
+    await expect(
+      llmChat(llm(), messages, { transport }, { json: true }),
+    ).rejects.toThrow(/HTTP 400/);
+
+    await llmChat(llm(), messages, { transport }, { json: true });
+    expect(bodies).toHaveLength(2);
+    expect('response_format' in bodies[1]).toBe(true);
+  });
+
+  it('确认供应商拒绝 response_format 且重试成功后，才记住并省略', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      if ('response_format' in body) {
+        return {
+          status: 400,
+          headers: {},
+          text: JSON.stringify({ error: { message: 'response_format is not supported' } }),
+        };
+      }
+      return okResponse();
+    };
+
+    await llmChat(llm(), messages, { transport }, { json: true });
+    await llmChat(llm(), messages, { transport }, { json: true });
+
+    // 第一条：带 response_format 失败 + 降级成功；第二条：直接省略
+    expect(bodies).toHaveLength(3);
+    expect('response_format' in bodies[0]).toBe(true);
+    expect('response_format' in bodies[1]).toBe(false);
+    expect('response_format' in bodies[2]).toBe(false);
+  });
+
+  it('路径大小写不同不共享能力缓存', async () => {
+    const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push({ url: req.url, body });
+      if (req.url.includes('/TeamA/') && 'response_format' in body) {
+        return {
+          status: 400,
+          headers: {},
+          text: JSON.stringify({ error: { message: 'response_format is not supported' } }),
+        };
+      }
+      return okResponse();
+    };
+
+    const teamA = llm({ provider: 'custom', baseUrl: 'https://proxy.example/TeamA/v1', model: 'm' });
+    const teamLower = llm({ provider: 'custom', baseUrl: 'https://proxy.example/teama/v1', model: 'm' });
+
+    await llmChat(teamA, messages, { transport }, { json: true });
+    await llmChat(teamA, messages, { transport }, { json: true });
+    await llmChat(teamLower, messages, { transport }, { json: true });
+
+    const teamABody = bodies.filter((entry) => entry.url.includes('/TeamA/'));
+    const lowerBody = bodies.filter((entry) => entry.url.includes('/teama/'));
+    // TeamA 第一次失败后重试 + 第二次省略 response_format
+    expect(teamABody).toHaveLength(3);
+    expect('response_format' in teamABody[2]?.body).toBe(false);
+    // 另一条路由不受影响，仍带 response_format
+    expect(lowerBody).toHaveLength(1);
+    expect('response_format' in (lowerBody[0]?.body ?? {})).toBe(true);
+  });
+});
