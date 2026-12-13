@@ -3,7 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getBookCacheStat, clearBookAudioCache } from '../src/core/audioCache';
 import { makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
 import { mimoTtsClient, type MimoAudioResult } from '../src/core/mimoTts';
-import { idleCacheProgress, startIdleCache, stopIdleCache, type IdleCacheInput } from '../src/state/idleCache';
+import {
+  analyzeIdleCacheChapters,
+  idleCacheProgress,
+  loadPersistedIdleQueue,
+  resetIdleCacheForTest,
+  resumeIdleCache,
+  startIdleCache,
+  stopIdleCache,
+  type IdleCacheInput,
+} from '../src/state/idleCache';
 import { planChapterExportSegments, playerEngine, setVoiceResolver, synthesizeSegmentAudio } from '../src/state/player';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Chapter, ClonedVoice } from '../src/types/models';
@@ -40,6 +49,7 @@ const audio: MimoAudioResult = {
 };
 
 beforeEach(async () => {
+  resetIdleCacheForTest();
   await clearBookAudioCache(bookId);
   playerEngine.loadChapter(firstChapter);
   setVoiceResolver((line) => resolveVoiceForLine({ ...input, line }));
@@ -47,6 +57,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await stopIdleCache();
+  resetIdleCacheForTest();
   playerEngine.pause();
   vi.restoreAllMocks();
 });
@@ -75,7 +86,39 @@ describe('闲时缓存', () => {
     expect(synthesize).toHaveBeenCalledOnce();
   });
 
-  it('在播放开始时取消冷却中的任务，保留先前写入的段', async () => {
+  it('运行中可直接追加新章节到同一条队列并自动去重，不中断当前合成', async () => {
+    let releaseFirst: (res: MimoAudioResult) => void = () => {};
+    const synthesize = vi
+      .spyOn(mimoTtsClient, 'synthesize')
+      .mockImplementationOnce(
+        () =>
+          new Promise<MimoAudioResult>((resolve) => {
+            releaseFirst = resolve;
+          }),
+      )
+      .mockResolvedValue(audio);
+
+    startIdleCache({ ...input, chapters: [firstChapter] });
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(1));
+
+    // 运行中途追加包含重复第 1 章与新第 2 章
+    const appended = startIdleCache({ ...input, chapters: [firstChapter, secondChapter] });
+    expect(appended).toEqual({ addedCount: 1, skippedDuplicates: 1 });
+    expect(idleCacheProgress.get()?.chapterCount).toBe(2);
+
+    releaseFirst(audio);
+    await vi.waitFor(() => expect(idleCacheProgress.get()?.status).toBe('done'));
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    expect(idleCacheProgress.get()).toMatchObject({
+      status: 'done',
+      ready: 3,
+      cacheableTotal: 3,
+      chapterCount: 2,
+    });
+    expect(loadPersistedIdleQueue()).toBeNull();
+  });
+
+  it('在播放开始时暂停队列、释放冷却并保留剩余待办与已写入音频，暂停播放后可继续缓存', async () => {
     const synthesize = vi.spyOn(mimoTtsClient, 'synthesize')
       .mockResolvedValueOnce(audio)
       .mockImplementationOnce((request) => {
@@ -83,22 +126,74 @@ describe('闲时缓存', () => {
         return new Promise((_, reject) => {
           request.signal?.addEventListener('abort', () => reject(new DOMException('已取消', 'AbortError')), { once: true });
         });
-      });
+      })
+      .mockResolvedValueOnce(audio);
     startIdleCache(input);
     await vi.waitFor(() => expect(idleCacheProgress.get()?.cooldownUntil).toBeGreaterThan(Date.now()));
     playerEngine.play();
-    await vi.waitFor(() => expect(idleCacheProgress.get()).toMatchObject({ status: 'stopped', ready: 2, cooldownUntil: 0 }));
+    await vi.waitFor(() =>
+      expect(idleCacheProgress.get()).toMatchObject({
+        status: 'paused',
+        phase: 'paused',
+        ready: 2,
+        cooldownUntil: 0,
+      }),
+    );
 
     expect(synthesize.mock.calls[1]?.[0].signal?.aborted).toBe(true);
     expect((await getBookCacheStat(bookId)).count).toBe(1);
     expect(playerEngine.getSnapshot().lineIndex).toBe(0);
+
+    // 试听结束后暂停播放，恢复队列只补第二章
+    playerEngine.pause();
+    resumeIdleCache();
+    await vi.waitFor(() => expect(idleCacheProgress.get()?.status).toBe('done'));
+    expect(idleCacheProgress.get()).toMatchObject({ ready: 3, cacheableTotal: 3 });
   });
 
-  it('仅绑定系统语音时明确提示，没有外部合成请求', async () => {
+  it('仅绑定系统语音时明确提示，离线句不计入可缓存进度，且 analyzeIdleCacheChapters 准确统计旁白', async () => {
     const synthesize = vi.spyOn(mimoTtsClient, 'synthesize');
     const characters = input.characters.map((character) => ({ ...character, engine: 'system_tts' as const }));
+    const analysis = analyzeIdleCacheChapters({ ...input, characters });
+    expect(analysis).toMatchObject({
+      narratorEngine: 'system_tts',
+      narratorLineCount: 3,
+      cacheableLines: 0,
+      offlineLines: 3,
+      offlineNarratorLines: 3,
+    });
+
     startIdleCache({ ...input, characters });
-    await vi.waitFor(() => expect(idleCacheProgress.get()).toMatchObject({ status: 'error', offline: 3, ready: 0 }));
+    await vi.waitFor(() =>
+      expect(idleCacheProgress.get()).toMatchObject({
+        status: 'error',
+        offline: 3,
+        cacheableTotal: 0,
+        ready: 0,
+      }),
+    );
     expect(synthesize).not.toHaveBeenCalled();
+  });
+
+  it('旁白绑定 MiMo 预置音色后，旁白与对白均被缓存且可离线复用', async () => {
+    const synthesize = vi.spyOn(mimoTtsClient, 'synthesize').mockResolvedValue(audio);
+    const narrator = makeNarratorCharacter(bookId, { presetVoice: '白桦' });
+    const presetInput: IdleCacheInput = {
+      ...input,
+      characters: [narrator],
+      clonedVoices: [],
+    };
+    const analysis = analyzeIdleCacheChapters(presetInput);
+    expect(analysis.narratorEngine).toBe('mimo_preset');
+    expect(analysis.narratorVoiceLabel).toContain('白桦');
+    expect(analysis.cacheableLines).toBe(3);
+
+    startIdleCache({ ...presetInput, chapters: [firstChapter] });
+    await vi.waitFor(() => expect(idleCacheProgress.get()?.status).toBe('done'));
+    expect(synthesize).toHaveBeenCalledOnce();
+    expect(synthesize.mock.calls[0]?.[0]).toMatchObject({
+      mode: 'mimo_preset',
+      presetVoice: '白桦',
+    });
   });
 });

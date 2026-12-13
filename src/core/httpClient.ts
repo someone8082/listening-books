@@ -39,12 +39,16 @@ interface CapacitorHttpPluginLike {
     headers?: Record<string, string>;
     data?: unknown;
     responseType?: 'text' | 'json';
+    connectTimeout?: number;
+    readTimeout?: number;
   }): Promise<{
     status: number;
     headers?: Record<string, string>;
     data: unknown;
   }>;
 }
+
+const DEFAULT_NATIVE_CONNECT_TIMEOUT_MS = 30_000;
 
 interface CapacitorGlobalLike {
   isNativePlatform?: () => boolean;
@@ -205,6 +209,35 @@ function originKey(url: string): string {
   }
 }
 
+/** 等待前置槽位释放，同时允许当前调用方提前取消（绝不提前放行前置原生请求占用的槽位） */
+function waitForSlotOrAbort(previous: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return previous;
+  if (signal.aborted) return Promise.reject(new DOMException('请求已取消', 'AbortError'));
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(new DOMException('请求已取消', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    previous.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+    );
+  });
+}
+
 async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginLike): Promise<HttpResponse> {
   if (req.signal?.aborted) {
     throw new DOMException('请求已取消', 'AbortError');
@@ -235,8 +268,15 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
     }
   };
 
-  // 等上一个原生请求真正结束；等待期间被取消就不发起新请求
-  await previous;
+  // 等上一个原生请求真正结束；等待期间被取消则立即退出并释放自己的空门闸，
+  // 但 tail 仍挂在 previous 之后，确保上一个仍在途的原生请求不被并发打穿。
+  try {
+    await waitForSlotOrAbort(previous, req.signal);
+  } catch (error) {
+    release();
+    cleanupSlot();
+    throw error;
+  }
   if (req.signal?.aborted) {
     release();
     cleanupSlot();
@@ -252,8 +292,11 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
     release();
     cleanupSlot();
   };
-  // 原生请求失联时兜底放行，避免整条链路被永久堵住
+  // 原生请求失联时兜底放行，避免整条链路被永久堵住（保持 300s 不误伤仍在途请求）
   slotTimer = setTimeout(releaseSlot, NATIVE_SLOT_MAX_MS);
+
+  const timeoutMs = req.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const connectTimeout = Math.min(DEFAULT_NATIVE_CONNECT_TIMEOUT_MS, Math.max(1000, timeoutMs));
 
   let nativePromise: Promise<{ status: number; headers?: Record<string, string>; data: unknown }>;
   try {
@@ -263,6 +306,8 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
       headers: req.headers,
       data,
       responseType: 'text',
+      connectTimeout,
+      readTimeout: timeoutMs,
     });
   } catch (error) {
     releaseSlot();
@@ -271,11 +316,7 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
   // 槽位只看原生是否真的结束，与调用方是否已取消无关
   void nativePromise.then(releaseSlot, releaseSlot);
 
-  const response = await withAbortAndTimeout(
-    nativePromise,
-    req.signal,
-    req.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
-  );
+  const response = await withAbortAndTimeout(nativePromise, req.signal, timeoutMs);
   // 超时/取消后原生请求仍可能返回，这里只是不再有调用方在等它
   if (req.signal?.aborted) {
     throw new DOMException('请求已取消', 'AbortError');

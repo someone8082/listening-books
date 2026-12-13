@@ -213,17 +213,23 @@ describe('buildMimoHeaders 与 buildMimoPayload（三模型）', () => {
     expect(payload.messages[0]?.content).toContain('声音清冷慵懒');
   });
 
-  it('preset 模型使用指定的中文预置音色', () => {
+  it('preset 模型使用指定的中文预置音色并支持自然语言风格场景与音频标签', () => {
     const payload = buildMimoPayload(
       {
         mode: 'mimo_preset',
         text: '夜市热闹起来。',
-        presetVoice: '茉莉',
+        presetVoice: '白桦',
+        sceneMode: 'narration',
+        inlineTag: '[轻叹]',
       },
       makeSettings(),
     );
     expect(payload.model).toBe('mimo-v2.5-tts');
-    expect(payload.audio).toEqual({ format: 'mp3', voice: '茉莉' });
+    expect(payload.audio).toEqual({ format: 'mp3', voice: '白桦' });
+    expect(payload.messages[0]?.role).toBe('user');
+    expect(payload.messages[0]?.content).toContain('从容平和');
+    expect(payload.messages[0]?.content).not.toContain('参考音频');
+    expect(payload.messages[1]?.content).toBe('[轻叹]夜市热闹起来。');
   });
 });
 

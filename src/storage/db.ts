@@ -345,3 +345,50 @@ export async function clearAllStores(): Promise<void> {
   for (const name of STORE_NAMES) tx.objectStore(name).clear();
   await wrapTransaction(tx);
 }
+
+// ---------------------------------------------------------------------------
+// 备份与恢复（不含可重新合成的 audioCache 音频缓存）
+// ---------------------------------------------------------------------------
+
+export interface BackupDbSnapshot {
+  books: Book[];
+  chapters: Chapter[];
+  characters: CharacterProfile[];
+  clonedVoices: ClonedVoice[];
+  aiHistory: AiHistoryRecord[];
+}
+
+export async function exportBackupDbSnapshot(): Promise<BackupDbSnapshot> {
+  const db = await openDb();
+  const tx = db.transaction(['books', 'chapters', 'characters', 'clonedVoices', 'aiHistory'], 'readonly');
+  const [books, chapters, characters, clonedVoices, aiHistory] = await Promise.all([
+    wrapRequest(tx.objectStore('books').getAll() as IDBRequest<Book[]>),
+    wrapRequest(tx.objectStore('chapters').getAll() as IDBRequest<Chapter[]>),
+    wrapRequest(tx.objectStore('characters').getAll() as IDBRequest<CharacterProfile[]>),
+    wrapRequest(tx.objectStore('clonedVoices').getAll() as IDBRequest<ClonedVoice[]>),
+    wrapRequest(tx.objectStore('aiHistory').getAll() as IDBRequest<AiHistoryRecord[]>),
+  ]);
+  return { books, chapters, characters, clonedVoices, aiHistory };
+}
+
+/** 合并恢复备份数据到本机 IndexedDB（按主键 upsert，保留既有音频缓存） */
+export async function importBackupDbSnapshot(snapshot: BackupDbSnapshot): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(
+    ['books', 'chapters', 'characters', 'clonedVoices', 'aiHistory'],
+    'readwrite',
+  );
+  const booksStore = tx.objectStore('books');
+  const chaptersStore = tx.objectStore('chapters');
+  const charactersStore = tx.objectStore('characters');
+  const voicesStore = tx.objectStore('clonedVoices');
+  const historyStore = tx.objectStore('aiHistory');
+
+  for (const book of snapshot.books) booksStore.put(book);
+  for (const chapter of snapshot.chapters) chaptersStore.put(chapter);
+  for (const character of snapshot.characters) charactersStore.put(character);
+  for (const voice of snapshot.clonedVoices) voicesStore.put(voice);
+  for (const history of snapshot.aiHistory) historyStore.put(history);
+
+  await wrapTransaction(tx);
+}

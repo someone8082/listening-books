@@ -7,7 +7,7 @@ import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
 import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
-import { mergeAnnotationLine, sanitizeChapterInlineTags } from '../core/aiService';
+import { applyAnnotationToLines, sanitizeChapterInlineTags } from '../core/aiService';
 import {
   computeSentenceCounts,
   makeCharacterProfile,
@@ -240,11 +240,17 @@ export async function openBook(bookId: string, chapterIndex?: number): Promise<v
 
     loadChapter(target, chapterIndex == null ? book.lastLineIndex : 0);
 
-    // 每本书首次打开时自动创建旁白角色
+    // 每本书首次打开时自动创建旁白角色：优先全局默认克隆音色，其次全局默认 MiMo 预置音色，
+    // 已填 MiMo Key 时默认使用 MiMo 预置音色（零 Key 时仍用系统离线 TTS 保底）
     let characters = await listCharacters(bookId);
     if (!characters.some((character) => character.isNarrator)) {
+      const currentSettings = appStore.get().settings;
+      const defaultPreset =
+        currentSettings.globalDefaultPresetVoice?.trim() ||
+        (currentSettings.mimo.apiKey.trim() ? currentSettings.mimo.defaultPresetVoice.trim() || 'mimo_default' : undefined);
       const narrator = makeNarratorCharacter(bookId, {
-        clonedVoiceId: appStore.get().settings.globalDefaultClonedVoiceId,
+        clonedVoiceId: currentSettings.globalDefaultClonedVoiceId,
+        presetVoice: currentSettings.globalDefaultClonedVoiceId ? undefined : defaultPreset,
       });
       await putCharacter(narrator);
       characters = [narrator, ...characters];
@@ -491,11 +497,15 @@ export async function applyAnnotation(
         ...(ac.aliases ?? []).map((a) => a.trim()).filter(Boolean),
       ]),
     ];
+    const existing = characters[idx];
+    const keepGender =
+      existing.manualProfile || (existing.gender && existing.gender !== 'neutral');
+    const keepAge = existing.manualProfile || Boolean(existing.ageGroup);
     const updated: CharacterProfile = {
-      ...characters[idx],
-      gender: ac.gender ?? characters[idx].gender,
-      ageGroup: ac.ageGroup ?? characters[idx].ageGroup,
-      voiceDescription: ac.voiceDescription || characters[idx].voiceDescription,
+      ...existing,
+      gender: keepGender ? existing.gender : (ac.gender ?? existing.gender),
+      ageGroup: keepAge ? existing.ageGroup : (ac.ageGroup ?? existing.ageGroup),
+      voiceDescription: ac.voiceDescription || existing.voiceDescription,
       aliases: mergedAliases,
     };
     characters[idx] = updated;
@@ -510,20 +520,8 @@ export async function applyAnnotation(
     if (name && name !== '旁白' && !nameToId.has(name)) await ensureCharacter(name);
   }
 
-  // 3) 按行号回填
-  const byIndex = new Map(result.lines.map((l) => [l.i, l]));
-  const lines = chapter.lines.map((line, pos) => {
-    const ann = byIndex.get(pos);
-    if (!ann) return line;
-    const speakerName = ann.speaker?.trim();
-    const speakerId =
-      speakerName === '旁白'
-        ? narratorId
-        : speakerName
-          ? (nameToId.get(speakerName) ?? line.speakerId)
-          : line.speakerId;
-    return mergeAnnotationLine(line, ann, speakerId);
-  });
+  // 3) 按行号回填（区分手动指定、有意省略普通旁白与模型漏行）
+  const { lines } = applyAnnotationToLines(chapter.lines, result, nameToId, narratorId);
 
   const nextChapter: Chapter = { ...chapter, lines, aiAnnotated: true };
   const activeChapters = state.activeChapters.map((c) => (c.id === chapterId ? nextChapter : c));
@@ -577,9 +575,9 @@ export async function assignLineSpeaker(
 
   let changed = false;
   const lines = chapter.lines.map((line) => {
-    if (line.id !== lineId || line.speakerId === speakerId) return line;
+    if (line.id !== lineId || (line.speakerId === speakerId && line.manualSpeaker)) return line;
     changed = true;
-    return { ...line, speakerId };
+    return { ...line, speakerId, manualSpeaker: true };
   });
   if (!changed) return chapter;
 
@@ -667,8 +665,19 @@ export async function removeClonedVoice(voiceId: string): Promise<void> {
 }
 
 export function setGlobalDefaultClonedVoice(voiceId: string | undefined): void {
-  updateAppSettings({ globalDefaultClonedVoiceId: voiceId });
+  updateAppSettings({
+    globalDefaultClonedVoiceId: voiceId,
+    ...(voiceId ? { globalDefaultPresetVoice: undefined } : {}),
+  });
   showToast(voiceId ? '已设为全局默认克隆音色' : '已取消全局默认克隆音色', 'success');
+}
+
+export function setGlobalDefaultPresetVoice(voiceId: string | undefined): void {
+  updateAppSettings({
+    globalDefaultPresetVoice: voiceId,
+    ...(voiceId ? { globalDefaultClonedVoiceId: undefined } : {}),
+  });
+  showToast(voiceId ? `已将「${voiceId}」设为全局默认音色` : '已取消全局默认预置音色', 'success');
 }
 
 export function updateAppSettings(

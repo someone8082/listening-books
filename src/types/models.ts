@@ -77,6 +77,8 @@ export interface ScriptLine {
   directingHint?: string;
   /** 跳过标记：音效 / 纯标点 / 配音指导为「跳过」的行不送 TTS，仅淡色展示 */
   skip?: boolean;
+  /** 用户手动改派过说话人：重跑 AI 解析时保留人工指定，不覆写 */
+  manualSpeaker?: boolean;
 }
 
 export interface Chapter {
@@ -111,6 +113,10 @@ export interface CharacterProfile {
   voiceDescription: string;
   sentenceCount: number;
   isAmbiguous?: boolean;
+  /** 用户手动指定过音色或引擎：一键智能匹配默认保留 */
+  manualVoice?: boolean;
+  /** 用户手动编辑过性别或年龄段：后续 AI 解析不覆写 */
+  manualProfile?: boolean;
 }
 
 export interface AudioCacheEntry {
@@ -184,6 +190,8 @@ export interface AppSettings {
   readingFont: 'sans' | 'serif';
   fontScale: FontScale;
   globalDefaultClonedVoiceId?: string;
+  /** 全局默认 MiMo 预置音色 Voice ID（与克隆音色互斥，供新书旁白与单音色通读使用） */
+  globalDefaultPresetVoice?: string;
   playback: PlaybackSettings;
   mimo: MimoSettings;
   customTts: CustomTtsSettings;

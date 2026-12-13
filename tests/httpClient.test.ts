@@ -52,6 +52,60 @@ describe('CapacitorHttp 原生传输', () => {
     expect(res.headers['content-type']).toBe('application/json');
   });
 
+  it('原生请求透传 connectTimeout 与 readTimeout，防止移动端底层连接无限悬挂', async () => {
+    const request = vi.fn(async () => ({ status: 200, headers: {}, data: 'ok' }));
+    installNative({ request });
+
+    await defaultHttpTransport({
+      url: 'https://api.example.com/v1',
+      method: 'POST',
+      timeoutMs: 45_000,
+    });
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectTimeout: 30_000,
+        readTimeout: 45_000,
+      }),
+    );
+  });
+
+  it('在等待前置原生槽位期间被取消：立即退出且不破坏前置请求的独占槽位', async () => {
+    const resolvers: Array<(value: NativeResponse) => void> = [];
+    const request = vi.fn(
+      () =>
+        new Promise<NativeResponse>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    installNative({ request });
+    const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const first = defaultHttpTransport({ url: 'https://api.example.com/v1' });
+    await flush();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    const secondCtrl = new AbortController();
+    const second = defaultHttpTransport({
+      url: 'https://api.example.com/v1',
+      signal: secondCtrl.signal,
+    });
+    const third = defaultHttpTransport({ url: 'https://api.example.com/v1' });
+    await flush();
+
+    // 取消排在队里的第二个请求：应立即抛出 AbortError，且第一个仍在途、第三个不得抢跑
+    secondCtrl.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // 第一个完成后，第三个正常发出
+    resolvers[0]?.({ status: 200, data: '1' });
+    await expect(first).resolves.toMatchObject({ text: '1' });
+    await flush();
+    expect(request).toHaveBeenCalledTimes(2);
+    resolvers[1]?.({ status: 200, data: '3' });
+    await expect(third).resolves.toMatchObject({ text: '3' });
+  });
+
   it('请求发出后取消：调用方立即收到 AbortError，不再等待原生返回', async () => {
     let resolveNative: (value: NativeResponse) => void = () => {};
     installNative({

@@ -85,6 +85,12 @@ describe('角色基础构造', () => {
     expect(narrator.clonedVoiceId).toBe('v1');
   });
 
+  it('旁白角色支持直接绑定具体 MiMo 预置音色 Voice ID', () => {
+    const narrator = makeNarratorCharacter('book-1', { presetVoice: '白桦' });
+    expect(narrator.engine).toBe('mimo_preset');
+    expect(narrator.presetVoice).toBe('白桦');
+  });
+
   it('新角色颜色在 1..5 循环，不占用旁白 0', () => {
     const colors = [1, 2, 3, 4, 5, 6].map((index) => makeCharacterProfile('b', `角色${index}`, index).colorIndex);
     expect(colors).toEqual([1, 2, 3, 4, 5, 1]);
@@ -122,6 +128,23 @@ describe('resolveVoiceForLine', () => {
     });
     expect(resolved.engine).toBe('mimo_clone');
     expect(resolved.voiceKey).toContain('v2');
+  });
+
+  it('单音色模式无克隆音色但设置了全局默认预置音色时，使用具体预置 Voice ID', () => {
+    const settings: AppSettings = {
+      ...makeSettings(),
+      globalDefaultPresetVoice: '白桦',
+    };
+    const resolved = resolveVoiceForLine({
+      line: makeLine('c1'),
+      book: makeBook({ castMode: 'single' }),
+      characters: [narrator],
+      clonedVoices: [],
+      settings,
+    });
+    expect(resolved.engine).toBe('mimo_preset');
+    expect(resolved.presetVoice).toBe('白桦');
+    expect(resolved.voiceKey).toBe('preset:白桦');
   });
 
   it('单音色模式且无任何克隆音色时回退系统离线', () => {

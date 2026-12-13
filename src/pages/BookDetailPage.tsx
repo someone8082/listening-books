@@ -3,7 +3,7 @@
  * 角色与音色绑定（阶段 2B）会在本页顶部补上「多人配音 / 单音色通读」切换。
  */
 
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { CharacterSheet } from '../components/CharacterSheet';
@@ -12,6 +12,7 @@ import { speakerColorVar } from '../core/characterBinding';
 import { annotateChapter, matchVoicesToCharacters } from '../core/aiService';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
+import { idleCacheProgress } from '../state/idleCache';
 import { play } from '../state/player';
 import {
   addCharacter,
@@ -70,7 +71,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [detailedDirecting, setDetailedDirecting] = useState(false);
   const [aiBusy, setAiBusy] = useState<'chapter' | 'all' | 'match' | null>(null);
   const [aiProgress, setAiProgress] = useState('');
+  const [cacheSnap, setCacheSnap] = useState(idleCacheProgress.get);
   const aiAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const sync = (): void => setCacheSnap(idleCacheProgress.get());
+    const unsub = idleCacheProgress.subscribe(sync);
+    sync();
+    return unsub;
+  }, []);
 
   if (!book) {
     return (
@@ -104,10 +113,20 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const annotateOne = async (chIndex: number, signal?: AbortSignal): Promise<void> => {
     const chapter = chapters[chIndex];
     if (!chapter) return;
+    const liveCharacters = appStore.get().characters;
     const result = await annotateChapter(settings.llm, {
       lines: chapter.lines.map((l) => l.text),
-      // 读实时角色表，避免「解析全书」沿用循环开始前的旧闭包导致角色名分裂
-      knownNames: appStore.get().characters.map((c) => c.name),
+      lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
+      // 读实时角色表（含别名与性别年龄），避免「解析全书」沿用旧闭包导致角色分裂或性别漂移
+      knownNames: liveCharacters.map((c) => c.name),
+      knownCharacters: liveCharacters
+        .filter((c) => !c.isNarrator)
+        .map((c) => ({
+          name: c.name,
+          aliases: c.aliases,
+          gender: c.gender,
+          ageGroup: c.ageGroup,
+        })),
       detailedDirecting,
       signal,
     });
@@ -155,9 +174,13 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const runMatchVoices = async (): Promise<void> => {
     setAiBusy('match');
     try {
-      const matches = matchVoicesToCharacters(characters, clonedVoices);
+      const matches = matchVoicesToCharacters(characters, clonedVoices, {
+        includeUnboundNarrator: Boolean(settings.mimo.apiKey.trim()),
+        defaultClonedVoiceId: settings.globalDefaultClonedVoiceId,
+        defaultPresetVoice: settings.globalDefaultPresetVoice ?? settings.mimo.defaultPresetVoice,
+      });
       const moved = await applyVoiceMatches(matches);
-      showToast(moved > 0 ? `已为 ${moved} 个角色智能匹配音色` : '没有可匹配的角色', 'success');
+      showToast(moved > 0 ? `已为 ${moved} 个角色智能匹配音色` : '没有可匹配的角色（已手改角色会保留）', 'success');
     } finally {
       setAiBusy(null);
     }
@@ -301,7 +324,11 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           disabled={loading || chapters.length === 0}
           onClick={() => setIdleCacheOpen(true)}
         >
-          闲时缓存
+          {cacheSnap?.bookId === book.id && cacheSnap.status === 'running'
+            ? `闲时缓存中 · ${cacheSnap.ready}/${cacheSnap.cacheableTotal} 句（点击查看或追加章节）`
+            : cacheSnap?.bookId === book.id && cacheSnap.status === 'paused'
+              ? `闲时缓存已暂停 · 待办 ${cacheSnap.chapters.filter((c) => c.state !== 'done').length} 章`
+              : '闲时缓存'}
         </button>
 
         {loading && chapters.length === 0 ? <div class="skeleton" style={{ height: '220px' }} /> : null}
@@ -419,7 +446,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 {forceSingleVoice
                   ? '设置页已开启「全书单音色通读」，此处的多人配音开关暂不生效。'
                   : book.castMode === 'single'
-                    ? '全书统一使用书籍默认克隆音色，角色绑定暂不生效。'
+                    ? '全书统一使用默认音色（克隆或 MiMo 预置），角色绑定暂不生效。'
                     : '旁白与各角色分别绑定音色；未指派的台词自动归旁白。'}
               </p>
             </div>

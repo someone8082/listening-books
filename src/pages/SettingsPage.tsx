@@ -19,6 +19,7 @@ import {
   MIMO_BASE_URL_PRESETS,
   MIMO_PRESET_VOICES,
   MimoRateLimitError,
+  formatMimoPresetLabel,
   mimoTtsClient,
   parseApiKeys,
   type MimoRequestDiagnostics,
@@ -30,12 +31,20 @@ import {
 } from '../core/voiceRecorder';
 import {
   clearAllAudioCache,
+  initApp,
   removeClonedVoice,
   setGlobalDefaultClonedVoice,
+  setGlobalDefaultPresetVoice,
   showToast,
   updateAppSettings,
   useAppStore,
 } from '../state/store';
+import {
+  MIN_PASSPHRASE_LENGTH,
+  createLocalBackup,
+  inspectBackupFile,
+  restoreLocalBackup,
+} from '../core/backup';
 import { ConfirmDialog } from '../components/Overlay';
 import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
 import {
@@ -108,6 +117,7 @@ export function SettingsPage() {
 
   const [sheetOpen, setSheetOpen] = useState(false);
   const [filterText, setFilterText] = useState('');
+  const [presetFilter, setPresetFilter] = useState<'all' | 'zh' | 'en'>('all');
   const [testSentence, setTestSentence] = useState('风轻轻吹过长街，灯影里传来熟悉的声音。');
   const [designSamplePrompt, setDesignSamplePrompt] = useState(
     '一位二十多岁的年轻女性，声音清冷略带慵懒，语速舒缓克制，情感内敛。',
@@ -117,6 +127,11 @@ export function SettingsPage() {
   const [stats, setStats] = useState<StoreStat[]>([]);
   const [llmTesting, setLlmTesting] = useState(false);
   const [llmTestMsg, setLlmTestMsg] = useState('');
+  const [backupIncludeKeys, setBackupIncludeKeys] = useState(false);
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [pendingRestoreRaw, setPendingRestoreRaw] = useState<string | null>(null);
+  const [restorePassphrase, setRestorePassphrase] = useState('');
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
@@ -173,6 +188,82 @@ export function SettingsPage() {
   useEffect(() => {
     void loadStats();
   }, [clonedVoices.length]);
+
+  const exportBackup = async (): Promise<void> => {
+    if (backupBusy) return;
+    if (backupIncludeKeys && backupPassphrase.trim().length < MIN_PASSPHRASE_LENGTH) {
+      showToast(`包含 API Key 时，请设置至少 ${MIN_PASSPHRASE_LENGTH} 位加密口令`, 'error');
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      const json = await createLocalBackup({
+        includeApiKeys: backupIncludeKeys,
+        passphrase: backupPassphrase.trim() || undefined,
+      });
+      const now = new Date();
+      const pad = (n: number): string => String(n).padStart(2, '0');
+      const stampText =
+        `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+        `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const fileName = `qinggu-tts-backup-${stampText}${backupIncludeKeys ? '.enc' : ''}.json`;
+      if (await shareTextFile(fileName, json)) {
+        showToast('已打开系统分享面板保存备份', 'success');
+      } else {
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        showToast('备份已导出到本地', 'success');
+      }
+      setBackupPassphrase('');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '导出备份失败', 'error');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const applyRestore = async (rawText: string, passphrase: string): Promise<void> => {
+    setBackupBusy(true);
+    try {
+      const summary = await restoreLocalBackup(rawText, passphrase);
+      await initApp();
+      await loadStats();
+      setPendingRestoreRaw(null);
+      setRestorePassphrase('');
+      showToast(
+        `已恢复 ${summary.books} 本书、${summary.clonedVoices} 个音色` +
+          (summary.restoredApiKeys ? '（含加密 API Key）' : '（保留当前设备 Key）'),
+        'success',
+      );
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '恢复备份失败', 'error');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFile = async (file: File | undefined): Promise<void> => {
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const meta = inspectBackupFile(rawText);
+      if (meta.encrypted) {
+        setPendingRestoreRaw(rawText);
+        setRestorePassphrase('');
+        return;
+      }
+      await applyRestore(rawText, '');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '读取备份文件失败', 'error');
+    }
+  };
 
   /** 导出诊断日志（已脱敏）：原生端拉起分享面板，Web 端直接下载 */
   const exportDiagnostics = async (): Promise<void> => {
@@ -253,6 +344,7 @@ export function SettingsPage() {
     key: string,
     mode: 'mimo_clone' | 'mimo_design' | 'mimo_preset',
     voice?: ClonedVoice,
+    presetVoiceOverride?: string,
   ): Promise<void> => {
     if (activePreviewKey === key || busyKey === key) {
       stopAudioPreview();
@@ -269,15 +361,24 @@ export function SettingsPage() {
     setBusyKey(key);
 
     try {
+      const presetTarget = presetVoiceOverride ?? settings.mimo.defaultPresetVoice;
+      const presetSample =
+        mode === 'mimo_preset' &&
+        MIMO_PRESET_VOICES.find((v) => v.id === presetTarget)?.lang === 'en' &&
+        testSentence.trim() === '风轻轻吹过长街，灯影里传来熟悉的声音。'
+          ? 'The night breeze drifts through the quiet street as the lanterns glow warmly.'
+          : testSentence.trim() || '你好，这是一段小米 MiMo 语音合成试听。';
       const result = await mimoTtsClient.synthesize(
         {
           mode,
-          text: testSentence.trim() || '你好，这是一段小米 MiMo 语音合成试听。',
+          text: presetSample,
           clonedVoice: voice,
           sceneMode:
-            mode === 'mimo_clone' && cloneScene !== 'voice' ? cloneScene : undefined,
+            (mode === 'mimo_clone' || mode === 'mimo_preset') && cloneScene !== 'voice'
+              ? cloneScene
+              : undefined,
           designPrompt: mode === 'mimo_design' ? designSamplePrompt : undefined,
-          presetVoice: mode === 'mimo_preset' ? settings.mimo.defaultPresetVoice : undefined,
+          presetVoice: mode === 'mimo_preset' ? presetTarget : undefined,
           priority: 'preview',
           signal: aborter.signal,
         },
@@ -574,6 +675,108 @@ export function SettingsPage() {
           )}
         </section>
 
+        {/* 1.5 MiMo 内置预置音色库（8 个具名音色 + 1 个集群默认） */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">MiMo 内置预置音色</h2>
+              <p class="settings-card__sub">
+                免录音直接使用（mimo-v2.5-tts）· 支持自然语言风格指令与音频标签 · 首次云端合成需填写 MiMo Key
+              </p>
+            </div>
+          </div>
+
+          <div class="pill-row">
+            {(
+              [
+                { id: 'all', label: `全部 (${MIMO_PRESET_VOICES.length})` },
+                { id: 'zh', label: '中文 (4)' },
+                { id: 'en', label: '英文 (4)' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                class={`pill${presetFilter === tab.id ? ' is-active' : ''}`}
+                onClick={() => setPresetFilter(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <p class="field__hint">
+            提示：<code>mimo_default</code> 随部署集群变化（中国集群默认冰糖，其他集群默认 Mia）；若想固定旁白或角色声线，请直接选用「冰糖 / 茉莉 / 苏打 / 白桦」等具名音色。
+          </p>
+
+          <div class="voice-list">
+            {MIMO_PRESET_VOICES.filter((voice) =>
+              presetFilter === 'all' ? true : voice.lang === presetFilter,
+            ).map((voice) => {
+              const isDefault =
+                !settings.globalDefaultClonedVoiceId &&
+                settings.globalDefaultPresetVoice === voice.id;
+              const previewKey = `preset:${voice.id}`;
+              const isBusy = busyKey === previewKey;
+              const isPlaying = activePreviewKey === previewKey;
+              const langLabel = voice.lang === 'zh' ? '中文' : voice.lang === 'en' ? '英文' : '随集群';
+              const genderLabel =
+                voice.gender === 'female' ? '女' : voice.gender === 'male' ? '男' : '集群默认';
+
+              return (
+                <article
+                  key={voice.id}
+                  class={`voice-card${isDefault ? ' is-default' : ''}`}
+                >
+                  <div class="voice-card__top">
+                    <div class="voice-avatar" aria-hidden="true">
+                      {voice.label.charAt(0)}
+                    </div>
+                    <div class="voice-card__body">
+                      <div class="voice-card__title-row">
+                        <span class="voice-card__name">{voice.label}</span>
+                        {isDefault ? (
+                          <span class="chip chip--accent">
+                            <StarIcon size={11} filled />
+                            全局默认
+                          </span>
+                        ) : null}
+                      </div>
+                      <div class="voice-card__meta">
+                        <span>
+                          {langLabel} · {genderLabel} · ID: {voice.id}
+                        </span>
+                      </div>
+                      <p class="field__hint" style={{ margin: '2px 0 0' }}>
+                        {voice.desc}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div class="voice-card__actions">
+                    <button
+                      type="button"
+                      class="btn btn--primary btn--sm"
+                      onClick={() => void runMimoTest(previewKey, 'mimo_preset', undefined, voice.id)}
+                    >
+                      {isPlaying ? <StopIcon size={13} /> : <PlayIcon size={13} />}
+                      {isBusy ? '合成中…' : isPlaying ? '停止试听' : '试听'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn--ghost btn--sm"
+                      onClick={() => setGlobalDefaultPresetVoice(isDefault ? undefined : voice.id)}
+                    >
+                      <StarIcon size={13} filled={isDefault} />
+                      {isDefault ? '取消默认' : '设为全局默认'}
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
         {/* 2. 小米 MiMo 三模型配置 */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -671,7 +874,7 @@ export function SettingsPage() {
                 >
                   {MIMO_PRESET_VOICES.map((voice) => (
                     <option key={voice.id} value={voice.id}>
-                      {voice.label.replace(/\s*\(.*\)$/, '')}
+                      {formatMimoPresetLabel(voice)}
                     </option>
                   ))}
                 </select>
@@ -1073,6 +1276,109 @@ export function SettingsPage() {
           >
             清空全部音频缓存
           </button>
+        </section>
+
+        {/* 4.5 数据备份与恢复 */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">数据备份与恢复</h2>
+              <p class="settings-card__sub">
+                导出/恢复书架、角色绑定、克隆音色库与偏好设置（不含可重新合成的音频缓存）
+              </p>
+            </div>
+          </div>
+
+          <div class="field-stack">
+            <label class="check-row">
+              <input
+                type="checkbox"
+                checked={backupIncludeKeys}
+                onChange={(event) => setBackupIncludeKeys(event.currentTarget.checked)}
+              />
+              <span>包含 API Key（必须设置口令并使用 AES-GCM 加密，绝不以明文导出）</span>
+            </label>
+
+            {backupIncludeKeys ? (
+              <label class="field">
+                <span class="field__label">备份加密口令（至少 {MIN_PASSPHRASE_LENGTH} 位，恢复时需输入）</span>
+                <input
+                  type="password"
+                  class="text-input"
+                  autoComplete="new-password"
+                  placeholder="请输入加密口令"
+                  value={backupPassphrase}
+                  onInput={(event) => setBackupPassphrase(event.currentTarget.value)}
+                />
+              </label>
+            ) : (
+              <p class="field__hint">
+                默认不导出 API Key；恢复不含 Key 的备份时，会保留本机已填写的 Key。
+              </p>
+            )}
+
+            <div class="pill-row">
+              <button
+                type="button"
+                class="btn btn--primary btn--sm"
+                disabled={backupBusy}
+                onClick={() => void exportBackup()}
+              >
+                {backupBusy ? '处理中…' : backupIncludeKeys ? '导出加密备份' : '导出备份'}
+              </button>
+              <label class="btn btn--ghost btn--sm" style={{ cursor: 'pointer' }}>
+                从备份文件恢复
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  disabled={backupBusy}
+                  onChange={(event) => {
+                    const input = event.currentTarget;
+                    const file = input.files?.[0];
+                    input.value = '';
+                    void handleRestoreFile(file);
+                  }}
+                />
+              </label>
+            </div>
+
+            {pendingRestoreRaw ? (
+              <div class="stack" style={{ gap: '8px' }}>
+                <label class="field">
+                  <span class="field__label">该备份已加密，请输入备份口令以解密恢复</span>
+                  <input
+                    type="password"
+                    class="text-input"
+                    autoComplete="off"
+                    placeholder="输入备份加密口令"
+                    value={restorePassphrase}
+                    onInput={(event) => setRestorePassphrase(event.currentTarget.value)}
+                  />
+                </label>
+                <div class="pill-row">
+                  <button
+                    type="button"
+                    class="btn btn--primary btn--sm"
+                    disabled={backupBusy}
+                    onClick={() => void applyRestore(pendingRestoreRaw, restorePassphrase)}
+                  >
+                    确认解密并恢复
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn--ghost btn--sm"
+                    onClick={() => {
+                      setPendingRestoreRaw(null);
+                      setRestorePassphrase('');
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </section>
 
         {/* 5. 诊断与日志 */}

@@ -6,8 +6,14 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { CharacterProfile, CloneSceneMode, TtsEngine } from '../types/models';
-import { CLONE_SCENE_OPTIONS, MIMO_PRESET_VOICES, MimoRateLimitError, mimoTtsClient } from '../core/mimoTts';
+import type { AgeTag, CharacterProfile, CloneSceneMode, GenderTag, TtsEngine } from '../types/models';
+import {
+  CLONE_SCENE_OPTIONS,
+  MIMO_PRESET_VOICES,
+  MimoRateLimitError,
+  formatMimoPresetLabel,
+  mimoTtsClient,
+} from '../core/mimoTts';
 import { ttsManager } from '../core/ttsManager';
 import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { deleteCharacterProfile, saveCharacterProfile, showToast, useAppStore } from '../state/store';
@@ -37,6 +43,8 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
   const settings = useAppStore((state) => state.settings);
 
   const [name, setName] = useState('');
+  const [gender, setGender] = useState<GenderTag | ''>('');
+  const [ageGroup, setAgeGroup] = useState<AgeTag | ''>('');
   const [engine, setEngine] = useState<TtsEngine>('system_tts');
   const [clonedVoiceId, setClonedVoiceId] = useState<string>('');
   const [presetVoice, setPresetVoice] = useState<string>('mimo_default');
@@ -51,6 +59,8 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
   useEffect(() => {
     if (!open || !character) return;
     setName(character.name);
+    setGender(character.gender ?? '');
+    setAgeGroup(character.ageGroup ?? '');
     setEngine(character.engine);
     setClonedVoiceId(character.clonedVoiceId ?? '');
     setPresetVoice(character.presetVoice ?? settings.mimo.defaultPresetVoice);
@@ -75,14 +85,26 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
 
     setSaving(true);
     try {
+      const nextGender = gender || undefined;
+      const nextAgeGroup = ageGroup || undefined;
+      const profileChanged =
+        nextGender !== character.gender || nextAgeGroup !== character.ageGroup;
+      const voiceChanged =
+        engine !== character.engine ||
+        (clonedVoiceId || undefined) !== character.clonedVoiceId ||
+        (engine === 'mimo_preset' && presetVoice !== (character.presetVoice ?? ''));
       await saveCharacterProfile({
         ...character,
         name: trimmed,
+        gender: nextGender,
+        ageGroup: nextAgeGroup,
         engine,
         clonedVoiceId: clonedVoiceId || undefined,
         presetVoice,
         sceneMode: sceneMode === 'inherit' ? undefined : sceneMode,
         voiceDescription: description.trim(),
+        manualVoice: voiceChanged ? true : character.manualVoice,
+        manualProfile: profileChanged ? true : character.manualProfile,
       });
       showToast(`已更新角色「${trimmed}」`, 'success');
       onClose();
@@ -181,6 +203,40 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
             />
           </label>
 
+          {!character.isNarrator ? (
+            <div class="field-grid">
+              <label class="field">
+                <span class="field__label">角色性别</span>
+                <select
+                  class="select-input"
+                  value={gender}
+                  onChange={(event) => setGender(event.currentTarget.value as GenderTag | '')}
+                >
+                  <option value="">未指定</option>
+                  <option value="female">女</option>
+                  <option value="male">男</option>
+                  <option value="child">童声</option>
+                  <option value="neutral">中性</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field__label">年龄段</span>
+                <select
+                  class="select-input"
+                  value={ageGroup}
+                  onChange={(event) => setAgeGroup(event.currentTarget.value as AgeTag | '')}
+                >
+                  <option value="">未指定</option>
+                  <option value="child">童年</option>
+                  <option value="teen">少年</option>
+                  <option value="youth">青年</option>
+                  <option value="middle">中年</option>
+                  <option value="elder">老年</option>
+                </select>
+              </label>
+            </div>
+          ) : null}
+
           <div class="field">
             <span class="field__label">配音引擎</span>
             <div class="segmented">
@@ -217,7 +273,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
 
           {engine === 'mimo_preset' ? (
             <label class="field">
-              <span class="field__label">MiMo 预置音色</span>
+              <span class="field__label">MiMo 预置音色（mimo-v2.5-tts）</span>
               <select
                 class="select-input"
                 value={presetVoice}
@@ -225,10 +281,15 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
               >
                 {MIMO_PRESET_VOICES.map((voice) => (
                   <option key={voice.id} value={voice.id}>
-                    {voice.label}
+                    {formatMimoPresetLabel(voice)}
                   </option>
                 ))}
               </select>
+              {presetVoice === 'mimo_default' ? (
+                <span class="field__hint">
+                  mimo_default 随集群变化（中国集群为冰糖，其他集群为 Mia）；如需固定声线建议改选具名音色。
+                </span>
+              ) : null}
             </label>
           ) : null}
 

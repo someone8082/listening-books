@@ -134,7 +134,16 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     try {
       const result = await annotateChapter(settings.llm, {
         lines: chapter.lines.map((l) => l.text),
+        lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
         knownNames: characters.map((c) => c.name),
+        knownCharacters: characters
+          .filter((c) => !c.isNarrator)
+          .map((c) => ({
+            name: c.name,
+            aliases: c.aliases,
+            gender: c.gender,
+            ageGroup: c.ageGroup,
+          })),
         detailedDirecting: false,
       });
       await applyAnnotation(book.id, chapter.id, result);

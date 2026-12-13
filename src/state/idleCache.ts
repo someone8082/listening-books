@@ -1,8 +1,21 @@
-import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
-import { resolveVoiceForLine } from '../core/characterBinding';
-import { parseApiKeys } from '../core/mimoTts';
+/**
+ * 闲时缓存持久队列（第一批前台队列改造）
+ *
+ * 设计要点：
+ * - 单一持久去重队列：运行中或暂停中均可随时追加章节，绝不拒绝追加也不打断正在合成的段
+ * - 试听已缓存章节时仅「暂停」队列（保留待办章节与已写音频），不再销毁任务
+ * - 进度条严格按「可缓存的 MiMo 句数」计算，不把跳过的系统离线句算进已就绪
+ * - 启动前提供纯函数 analyzeIdleCacheChapters，明确展示旁白音色与句数
+ */
+
+import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
+import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
+import { logDiag } from '../core/diagnostics';
+import { findMimoPresetVoice, parseApiKeys } from '../core/mimoTts';
 import { cacheSegmentAudio, engineToMode, planChapterSegments, playerEngine } from './player';
 import { createStore } from './signal';
+
+const QUEUE_STORAGE_KEY = 'qinggu_idle_cache_queue_v1';
 
 export interface IdleCacheInput {
   book: Book;
@@ -12,109 +25,648 @@ export interface IdleCacheInput {
   settings: AppSettings;
 }
 
+export type IdleCachePhase =
+  | 'queued'
+  | 'synthesizing'
+  | 'cooldown'
+  | 'paused'
+  | 'done'
+  | 'stopped'
+  | 'error';
+
+export interface IdleCacheChapterItem {
+  chapterId: string;
+  chapterIndex: number;
+  title: string;
+  state: 'queued' | 'running' | 'done';
+  totalLines: number;
+  cacheableLines: number;
+  readyLines: number;
+  offlineLines: number;
+}
+
 export interface IdleCacheProgress {
-  status: 'running' | 'done' | 'stopped' | 'error';
+  status: 'running' | 'paused' | 'done' | 'stopped' | 'error';
+  phase: IdleCachePhase;
   bookId: string;
   bookTitle: string;
   chapterTitle: string;
   chapterNumber: number;
   chapterCount: number;
+  /** 所选全部非跳过句数 */
   total: number;
+  /** 其中可通过 MiMo 提前缓存的句数（不含系统离线跳过句） */
+  cacheableTotal: number;
+  /** 已缓存/已合成的 MiMo 句数 */
   ready: number;
+  /** 命中既有缓存的句数 */
   hits: number;
+  /** 系统离线语音句数（单独展示，不计入完成进度） */
   offline: number;
+  /** 当前章节内段进度 */
+  segmentNumber: number;
+  segmentCount: number;
   cooldownUntil: number;
   message: string;
+  chapters: IdleCacheChapterItem[];
+}
+
+export interface IdleCacheChapterAnalysis {
+  narrator: CharacterProfile | null;
+  narratorEngine: TtsEngine;
+  narratorVoiceLabel: string;
+  narratorLineCount: number;
+  dialogueLineCount: number;
+  totalLines: number;
+  cacheableLines: number;
+  offlineLines: number;
+  offlineNarratorLines: number;
+  offlineDialogueLines: number;
+}
+
+export interface PersistedIdleQueue {
+  bookId: string;
+  bookTitle: string;
+  chapterIds: string[];
+  updatedAt: number;
 }
 
 export const idleCacheProgress = createStore<IdleCacheProgress | null>(null);
 
-let active: { bookId: string; controller: AbortController; finished: Promise<void> } | null = null;
-
-export async function stopIdleCache(bookId?: string): Promise<void> {
-  const task = active;
-  if (!task || (bookId && task.bookId !== bookId)) return;
-  if (!task.controller.signal.aborted) task.controller.abort('已停止，已缓存的音频会保留。');
-  await task.finished;
+function hasStorage(): boolean {
+  try {
+    return typeof localStorage !== 'undefined';
+  } catch {
+    return false;
+  }
 }
 
-/** 空闲时逐段补齐本地缓存，播放开始时立刻释放批量请求及其冷却等待。 */
-export function startIdleCache(input: IdleCacheInput): void {
-  if (active) throw new Error('已有闲时缓存任务正在运行');
-  if (playerEngine.getSnapshot().status === 'playing') throw new Error('请暂停播放后再开始闲时缓存');
-  if (!parseApiKeys(input.settings.mimo.apiKey).length) throw new Error('请先在设置中填写 MiMo API Key');
-  if (!input.chapters.length) throw new Error('请选择要缓存的章节');
+export function loadPersistedIdleQueue(): PersistedIdleQueue | null {
+  if (!hasStorage()) return null;
+  try {
+    const raw = localStorage.getItem(QUEUE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedIdleQueue>;
+    if (typeof parsed.bookId !== 'string' || !Array.isArray(parsed.chapterIds)) return null;
+    const chapterIds = parsed.chapterIds.filter((id): id is string => typeof id === 'string' && Boolean(id));
+    if (chapterIds.length === 0) return null;
+    return {
+      bookId: parsed.bookId,
+      bookTitle: typeof parsed.bookTitle === 'string' ? parsed.bookTitle : '',
+      chapterIds,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
 
-  const progress: IdleCacheProgress = {
-    status: 'running',
-    bookId: input.book.id,
-    bookTitle: input.book.title,
-    chapterTitle: input.chapters[0].title,
-    chapterNumber: 1,
-    chapterCount: input.chapters.length,
-    total: input.chapters.reduce((sum, chapter) => sum + chapter.lines.filter((line) => !line.skip).length, 0),
-    ready: 0,
-    hits: 0,
-    offline: 0,
-    cooldownUntil: 0,
-    message: '',
+function savePersistedIdleQueue(queue: PersistedIdleQueue | null): void {
+  if (!hasStorage()) return;
+  try {
+    if (!queue || queue.chapterIds.length === 0) {
+      localStorage.removeItem(QUEUE_STORAGE_KEY);
+    } else {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
+    }
+  } catch {
+    // 忽略配额限制
+  }
+}
+
+function describeNarratorVoice(
+  narrator: CharacterProfile | null,
+  book: Book,
+  clonedVoices: readonly ClonedVoice[],
+  settings: AppSettings,
+): { engine: TtsEngine; label: string } {
+  const samplePlan = resolveVoiceForLine({
+    line: { id: '__probe', index: 0, text: '试听', isDialogue: false, speakerId: 'narrator' },
+    book,
+    characters: narrator ? [narrator] : [],
+    clonedVoices,
+    settings,
+  });
+  if (samplePlan.engine === 'mimo_clone') {
+    const name = samplePlan.clonedVoice?.name ?? '克隆音色';
+    return { engine: 'mimo_clone', label: `克隆 · ${name}` };
+  }
+  if (samplePlan.engine === 'mimo_preset') {
+    const presetId = samplePlan.presetVoice ?? settings.mimo.defaultPresetVoice;
+    const meta = findMimoPresetVoice(presetId);
+    const label = meta
+      ? meta.id === 'mimo_default'
+        ? 'MiMo 预置 · MiMo-默认（随集群）'
+        : `MiMo 预置 · ${meta.label}`
+      : `MiMo 预置 · ${presetId}`;
+    return { engine: 'mimo_preset', label };
+  }
+  if (samplePlan.engine === 'mimo_design') {
+    return { engine: 'mimo_design', label: 'MiMo 文字捏声' };
+  }
+  return { engine: 'system_tts', label: '系统离线语音（无法缓存为音频文件）' };
+}
+
+/** 启动缓存前分析所选章节：明确算出旁白音色、旁白句数、可缓存句数与离线句数 */
+export function analyzeIdleCacheChapters(input: IdleCacheInput): IdleCacheChapterAnalysis {
+  const narrator = input.characters.find((c) => c.isNarrator) ?? null;
+  const narratorInfo = describeNarratorVoice(narrator, input.book, input.clonedVoices, input.settings);
+  let narratorLineCount = 0;
+  let dialogueLineCount = 0;
+  let totalLines = 0;
+  let cacheableLines = 0;
+  let offlineLines = 0;
+  let offlineNarratorLines = 0;
+  let offlineDialogueLines = 0;
+
+  for (const chapter of input.chapters) {
+    for (const line of chapter.lines) {
+      if (line.skip) continue;
+      totalLines += 1;
+      const speaker = findSpeakerCharacter(input.characters, line.speakerId);
+      const isNarratorLine = !speaker || speaker.isNarrator;
+      if (isNarratorLine) narratorLineCount += 1;
+      else dialogueLineCount += 1;
+
+      const plan = resolveVoiceForLine({ ...input, line });
+      if (engineToMode(plan.engine)) {
+        cacheableLines += 1;
+      } else {
+        offlineLines += 1;
+        if (isNarratorLine) offlineNarratorLines += 1;
+        else offlineDialogueLines += 1;
+      }
+    }
+  }
+
+  return {
+    narrator,
+    narratorEngine: narratorInfo.engine,
+    narratorVoiceLabel: narratorInfo.label,
+    narratorLineCount,
+    dialogueLineCount,
+    totalLines,
+    cacheableLines,
+    offlineLines,
+    offlineNarratorLines,
+    offlineDialogueLines,
   };
+}
+
+interface InternalChapterEntry {
+  chapter: Chapter;
+  item: IdleCacheChapterItem;
+}
+
+interface ActiveSession {
+  book: Book;
+  characters: readonly CharacterProfile[];
+  clonedVoices: readonly ClonedVoice[];
+  settings: AppSettings;
+  entries: InternalChapterEntry[];
+  controller: AbortController | null;
+  finished: Promise<void> | null;
+  paused: boolean;
+  pauseReason: string;
+  manualStop: boolean;
+  hits: number;
+  segmentNumber: number;
+  segmentCount: number;
+  cooldownUntil: number;
+  currentChapterIndexInQueue: number;
+  unsubscribePlayer: (() => void) | null;
+}
+
+let session: ActiveSession | null = null;
+
+function buildChapterEntry(
+  chapter: Chapter,
+  ctx: Pick<IdleCacheInput, 'book' | 'characters' | 'clonedVoices' | 'settings'>,
+): InternalChapterEntry {
+  let totalLines = 0;
+  let cacheableLines = 0;
+  let offlineLines = 0;
+  for (const line of chapter.lines) {
+    if (line.skip) continue;
+    totalLines += 1;
+    const plan = resolveVoiceForLine({ ...ctx, line });
+    if (engineToMode(plan.engine)) cacheableLines += 1;
+    else offlineLines += 1;
+  }
+  return {
+    chapter,
+    item: {
+      chapterId: chapter.id,
+      chapterIndex: chapter.index,
+      title: chapter.title,
+      state: 'queued',
+      totalLines,
+      cacheableLines,
+      readyLines: 0,
+      offlineLines,
+    },
+  };
+}
+
+function persistPendingQueue(current: ActiveSession | null): void {
+  if (!current) {
+    savePersistedIdleQueue(null);
+    return;
+  }
+  const pendingIds = current.entries
+    .filter((entry) => entry.item.state !== 'done')
+    .map((entry) => entry.chapter.id);
+  if (pendingIds.length === 0) {
+    savePersistedIdleQueue(null);
+    return;
+  }
+  savePersistedIdleQueue({
+    bookId: current.book.id,
+    bookTitle: current.book.title,
+    chapterIds: pendingIds,
+    updatedAt: Date.now(),
+  });
+}
+
+function buildSnapshot(
+  current: ActiveSession,
+  status: IdleCacheProgress['status'],
+  phase: IdleCachePhase,
+  message: string,
+): IdleCacheProgress {
+  const total = current.entries.reduce((sum, e) => sum + e.item.totalLines, 0);
+  const cacheableTotal = current.entries.reduce((sum, e) => sum + e.item.cacheableLines, 0);
+  const ready = current.entries.reduce((sum, e) => sum + e.item.readyLines, 0);
+  const offline = current.entries.reduce((sum, e) => sum + e.item.offlineLines, 0);
+  const activeIdx = Math.min(
+    Math.max(0, current.currentChapterIndexInQueue),
+    Math.max(0, current.entries.length - 1),
+  );
+  const activeEntry = current.entries[activeIdx];
+  return {
+    status,
+    phase,
+    bookId: current.book.id,
+    bookTitle: current.book.title,
+    chapterTitle: activeEntry?.item.title ?? '',
+    chapterNumber: activeIdx + 1,
+    chapterCount: current.entries.length,
+    total,
+    cacheableTotal,
+    ready,
+    hits: current.hits,
+    offline,
+    segmentNumber: current.segmentNumber,
+    segmentCount: current.segmentCount,
+    cooldownUntil: current.cooldownUntil,
+    message,
+    chapters: current.entries.map((e) => ({ ...e.item })),
+  };
+}
+
+function publishSession(
+  current: ActiveSession,
+  status: IdleCacheProgress['status'],
+  phase: IdleCachePhase,
+  message = '',
+): void {
+  idleCacheProgress.set(buildSnapshot(current, status, phase, message));
+}
+
+function detachPlayerWatcher(current: ActiveSession): void {
+  current.unsubscribePlayer?.();
+  current.unsubscribePlayer = null;
+}
+
+/** 暂停闲时缓存：中断当前在途等待，但保留剩余待办章节队列（供试听已缓存段或稍后继续） */
+export async function pauseIdleCache(reason = '已暂停缓存，待办章节与已缓存音频均已保留。'): Promise<void> {
+  const current = session;
+  if (!current || !current.controller) return;
+  current.paused = true;
+  current.pauseReason = reason;
+  if (!current.controller.signal.aborted) {
+    current.controller.abort(reason);
+  }
+  await current.finished;
+}
+
+/** 彻底停止闲时缓存并清空待办队列（已写入的音频缓存保留） */
+export async function stopIdleCache(bookId?: string): Promise<void> {
+  const current = session;
+  if (!current || (bookId && current.book.id !== bookId)) {
+    const persisted = loadPersistedIdleQueue();
+    if (persisted && (!bookId || persisted.bookId === bookId)) {
+      savePersistedIdleQueue(null);
+    }
+    return;
+  }
+  current.manualStop = true;
+  current.paused = false;
+  detachPlayerWatcher(current);
+  if (current.controller && !current.controller.signal.aborted) {
+    current.controller.abort('已停止，已缓存的音频会保留。');
+  }
+  if (current.finished) {
+    await current.finished;
+  } else {
+    // 原本处于 paused 状态，直接结束并清空队列
+    publishSession(current, 'stopped', 'stopped', '已停止，已缓存的音频会保留。');
+    savePersistedIdleQueue(null);
+    session = null;
+  }
+}
+
+function launchRunner(current: ActiveSession): void {
+  if (current.controller) return;
   const controller = new AbortController();
-  const publish = (): void => idleCacheProgress.set({ ...progress });
-  const unsubscribe = playerEngine.subscribe((snapshot) => {
-    if (snapshot.status === 'playing' && !controller.signal.aborted) {
-      controller.abort('已开始播放，闲时缓存已停止。已缓存的音频会保留。');
+  current.controller = controller;
+  current.paused = false;
+  current.manualStop = false;
+  current.pauseReason = '';
+  current.cooldownUntil = 0;
+
+  detachPlayerWatcher(current);
+  current.unsubscribePlayer = playerEngine.subscribe((snapshot) => {
+    if (snapshot.status === 'playing' && !controller.signal.aborted && !current.paused && !current.manualStop) {
+      current.paused = true;
+      current.pauseReason = '正在播放，已自动暂停缓存并保留剩余队列（已缓存音频可直接试听）。';
+      logDiag('info', 'idle_cache.pause_for_playback', {
+        bookId: current.book.id,
+        pendingChapters: current.entries.filter((e) => e.item.state !== 'done').length,
+      });
+      controller.abort(current.pauseReason);
     }
   });
 
   const finished = Promise.resolve().then(async () => {
     const { signal } = controller;
+    let terminalStatus: IdleCacheProgress['status'] = 'done';
+    let terminalPhase: IdleCachePhase = 'done';
+    let terminalMessage = '';
+
     try {
-      for (const [index, chapter] of input.chapters.entries()) {
+      while (true) {
         signal.throwIfAborted();
-        progress.chapterNumber = index + 1;
-        progress.chapterTitle = chapter.title;
-        publish();
-        const { segments, plans } = planChapterSegments(chapter.lines, (line) =>
-          resolveVoiceForLine({ ...input, line }),
+        const nextIndex = current.entries.findIndex((entry) => entry.item.state !== 'done');
+        if (nextIndex < 0) break;
+
+        current.currentChapterIndexInQueue = nextIndex;
+        const entry = current.entries[nextIndex];
+        entry.item.state = 'running';
+        entry.item.readyLines = 0;
+        current.segmentNumber = 0;
+
+        const { segments, plans } = planChapterSegments(entry.chapter.lines, (line) =>
+          resolveVoiceForLine({
+            book: current.book,
+            characters: current.characters,
+            clonedVoices: current.clonedVoices,
+            settings: current.settings,
+            line,
+          }),
         );
+        const cacheableSegments = segments.filter(
+          (segment) => !segment.lines[0]?.skip && Boolean(engineToMode(plans[segment.startIndex].engine)),
+        );
+        current.segmentCount = cacheableSegments.length;
+        publishSession(current, 'running', cacheableSegments.length > 0 ? 'synthesizing' : 'queued');
+
+        let segNo = 0;
         for (const segment of segments) {
           signal.throwIfAborted();
-          if (segment.lines[0].skip) continue;
+          if (segment.lines[0]?.skip) continue;
           const plan = plans[segment.startIndex];
           if (!engineToMode(plan.engine)) {
-            progress.offline += segment.lines.length;
+            // 离线句不计入 ready，但实时 publish 让用户看到章节仍在推进
+            publishSession(current, 'running', 'synthesizing');
             continue;
           }
+          segNo += 1;
+          current.segmentNumber = segNo;
+          current.cooldownUntil = 0;
+          publishSession(current, 'running', 'synthesizing');
+
           const result = await cacheSegmentAudio(plan, segment, signal, {
-            settings: input.settings.mimo,
+            settings: current.settings.mimo,
             onRateLimitCooldown(waitSec) {
               if (signal.aborted) return;
-              progress.cooldownUntil = Date.now() + waitSec * 1000;
-              publish();
+              current.cooldownUntil = Date.now() + waitSec * 1000;
+              logDiag('warn', 'idle_cache.cooldown', {
+                bookId: current.book.id,
+                chapterIndex: entry.chapter.index,
+                waitSec,
+              });
+              publishSession(current, 'running', 'cooldown');
             },
           });
-          progress.ready += segment.lines.length;
-          if (result.cached) progress.hits += segment.lines.length;
-          progress.cooldownUntil = 0;
-          publish();
+
+          entry.item.readyLines += segment.lines.length;
+          if (result.cached) current.hits += segment.lines.length;
+          current.cooldownUntil = 0;
+          publishSession(current, 'running', 'synthesizing');
         }
+
+        entry.item.state = 'done';
+        persistPendingQueue(current);
+        publishSession(current, 'running', 'queued');
       }
+
       signal.throwIfAborted();
-      if (!progress.ready) throw new Error('所选章节没有可缓存的 MiMo 配音，请在「角色与音色」中绑定音色。');
-      progress.status = 'done';
+      const totalReady = current.entries.reduce((sum, e) => sum + e.item.readyLines, 0);
+      if (totalReady === 0) {
+        throw new Error('所选章节没有可缓存的 MiMo 配音，请先为旁白或角色绑定 MiMo 音色。');
+      }
+      terminalStatus = 'done';
+      terminalPhase = 'done';
+      terminalMessage = '';
+      logDiag('info', 'idle_cache.done', {
+        bookId: current.book.id,
+        chapters: current.entries.length,
+        ready: totalReady,
+        hits: current.hits,
+      });
     } catch (error) {
-      progress.status = signal.aborted ? 'stopped' : 'error';
-      progress.message = signal.aborted && typeof signal.reason === 'string'
-        ? signal.reason
-        : error instanceof Error ? error.message : '音频缓存失败';
+      if (signal.aborted && current.paused && !current.manualStop) {
+        // 暂停：把正在跑的那一章回退为 queued，下次恢复会复用已落盘的段并只补缺段
+        for (const entry of current.entries) {
+          if (entry.item.state === 'running') entry.item.state = 'queued';
+        }
+        terminalStatus = 'paused';
+        terminalPhase = 'paused';
+        terminalMessage = current.pauseReason || '已暂停缓存，待办章节已保留。';
+      } else if (signal.aborted) {
+        terminalStatus = 'stopped';
+        terminalPhase = 'stopped';
+        terminalMessage =
+          typeof signal.reason === 'string' ? signal.reason : '已停止，已缓存的音频会保留。';
+        logDiag('info', 'idle_cache.stopped', { bookId: current.book.id });
+      } else {
+        terminalStatus = 'error';
+        terminalPhase = 'error';
+        terminalMessage = error instanceof Error ? error.message : '音频缓存失败';
+        logDiag('error', 'idle_cache.error', {
+          bookId: current.book.id,
+          name: error instanceof Error ? error.name : typeof error,
+        });
+      }
     } finally {
-      unsubscribe();
-      active = null;
-      progress.cooldownUntil = 0;
-      publish();
+      detachPlayerWatcher(current);
+      current.controller = null;
+      current.finished = null;
+      current.cooldownUntil = 0;
+
+      if (terminalStatus === 'paused') {
+        persistPendingQueue(current);
+        publishSession(current, 'paused', 'paused', terminalMessage);
+      } else {
+        savePersistedIdleQueue(null);
+        publishSession(current, terminalStatus, terminalPhase, terminalMessage);
+        if (session === current) session = null;
+      }
     }
   });
-  active = { bookId: input.book.id, controller, finished };
-  publish();
+
+  current.finished = finished;
+  publishSession(current, 'running', 'queued');
+}
+
+export interface AppendResult {
+  addedCount: number;
+  skippedDuplicates: number;
+}
+
+/**
+ * 启动或向同一条持久队列追加章节：
+ * - 若本书已有运行中或暂停中的队列，直接去重追加到末尾（不中断当前正在合成的段）
+ * - 若没有活动队列，新建队列并开始串行合成
+ */
+export function startIdleCache(input: IdleCacheInput): AppendResult {
+  if (!parseApiKeys(input.settings.mimo.apiKey).length) {
+    throw new Error('请先在设置中填写 MiMo API Key');
+  }
+  if (!input.chapters.length) {
+    throw new Error('请选择要缓存的章节');
+  }
+
+  // 同书已有运行中或暂停中的队列：直接去重追加，绝不拒绝
+  if (session) {
+    if (session.book.id !== input.book.id) {
+      throw new Error(`已有《${session.book.title}》的闲时缓存队列，请先停止后再缓存另一本书`);
+    }
+    session.book = input.book;
+    session.characters = input.characters;
+    session.clonedVoices = input.clonedVoices;
+    session.settings = input.settings;
+
+    let addedCount = 0;
+    let skippedDuplicates = 0;
+    for (const chapter of input.chapters) {
+      const existing = session.entries.find((e) => e.chapter.id === chapter.id);
+      if (existing) {
+        if (existing.item.state === 'done') {
+          // 已完成章节再次被主动勾选：重新入队校验/补齐（已缓存段自动秒过）
+          const rebuilt = buildChapterEntry(chapter, input);
+          existing.chapter = rebuilt.chapter;
+          existing.item = rebuilt.item;
+          addedCount += 1;
+        } else {
+          skippedDuplicates += 1;
+        }
+        continue;
+      }
+      session.entries.push(buildChapterEntry(chapter, input));
+      addedCount += 1;
+    }
+
+    persistPendingQueue(session);
+    logDiag('info', 'idle_cache.append', {
+      bookId: input.book.id,
+      addedCount,
+      skippedDuplicates,
+      totalQueued: session.entries.length,
+    });
+
+    if (session.controller) {
+      const snap = idleCacheProgress.get();
+      publishSession(
+        session,
+        'running',
+        snap?.phase === 'cooldown' ? 'cooldown' : 'synthesizing',
+        addedCount > 0 ? `已追加 ${addedCount} 章到缓存队列` : '所选章节已在队列中',
+      );
+    } else if (session.paused) {
+      if (playerEngine.getSnapshot().status === 'playing') {
+        publishSession(
+          session,
+          'paused',
+          'paused',
+          addedCount > 0
+            ? `已追加 ${addedCount} 章到队列，暂停播放后可继续缓存`
+            : '所选章节已在待办队列中',
+        );
+      } else {
+        launchRunner(session);
+      }
+    }
+    return { addedCount, skippedDuplicates };
+  }
+
+  if (playerEngine.getSnapshot().status === 'playing') {
+    throw new Error('请暂停播放后再开始闲时缓存');
+  }
+
+  const entries = input.chapters.map((chapter) => buildChapterEntry(chapter, input));
+  const nextSession: ActiveSession = {
+    book: input.book,
+    characters: input.characters,
+    clonedVoices: input.clonedVoices,
+    settings: input.settings,
+    entries,
+    controller: null,
+    finished: null,
+    paused: false,
+    pauseReason: '',
+    manualStop: false,
+    hits: 0,
+    segmentNumber: 0,
+    segmentCount: 0,
+    cooldownUntil: 0,
+    currentChapterIndexInQueue: 0,
+    unsubscribePlayer: null,
+  };
+  session = nextSession;
+  persistPendingQueue(nextSession);
+  logDiag('info', 'idle_cache.start', {
+    bookId: input.book.id,
+    chapters: entries.length,
+  });
+  launchRunner(nextSession);
+  return { addedCount: entries.length, skippedDuplicates: 0 };
+}
+
+/** 恢复已暂停的闲时缓存队列（刷新最新角色与设置） */
+export function resumeIdleCache(
+  refresh?: Pick<IdleCacheInput, 'book' | 'characters' | 'clonedVoices' | 'settings'>,
+): void {
+  const current = session;
+  if (!current) throw new Error('当前没有可恢复的缓存队列');
+  if (current.controller) return;
+  if (playerEngine.getSnapshot().status === 'playing') {
+    throw new Error('请先暂停播放再继续缓存');
+  }
+  if (refresh && refresh.book.id === current.book.id) {
+    current.book = refresh.book;
+    current.characters = refresh.characters;
+    current.clonedVoices = refresh.clonedVoices;
+    current.settings = refresh.settings;
+  }
+  launchRunner(current);
+}
+
+/** 测试用：彻底清空会话与持久化队列 */
+export function resetIdleCacheForTest(): void {
+  if (session) detachPlayerWatcher(session);
+  session = null;
+  savePersistedIdleQueue(null);
+  idleCacheProgress.set(null);
 }

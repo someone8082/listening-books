@@ -24,6 +24,7 @@ import {
   joinEndpoint,
   type HttpTransport,
 } from './httpClient';
+import { logDiag } from './diagnostics';
 import { supportsTemperature } from './llmProviders';
 
 // ---------------------------------------------------------------------------
@@ -138,9 +139,20 @@ export interface AnnotatedCharacter {
   voiceDescription?: string;
 }
 
+export interface KnownCharacterHint {
+  name: string;
+  aliases?: readonly string[];
+  gender?: GenderTag;
+  ageGroup?: AgeTag;
+}
+
 export interface AnnotationResult {
   characters: AnnotatedCharacter[];
   lines: AnnotatedLine[];
+  /** 本次解析是否允许模型省略普通无情绪旁白（决定未返回非对白行的回填语义） */
+  omitPlainNarrator?: boolean;
+  /** 模型意外漏返回的对白行号（仅诊断/提示用，不盲目覆盖既有归属） */
+  omittedDialogueIndices?: number[];
 }
 
 export interface LlmDeps {
@@ -159,29 +171,219 @@ export class LlmApiError extends Error {
 const VALID_GENDER: readonly GenderTag[] = ['male', 'female', 'child', 'neutral'];
 const VALID_AGE: readonly AgeTag[] = ['child', 'teen', 'youth', 'middle', 'elder'];
 
+const GENDER_ALIASES: Readonly<Record<string, GenderTag>> = {
+  male: 'male',
+  man: 'male',
+  boy: 'male',
+  m: 'male',
+  男: 'male',
+  男性: 'male',
+  男声: 'male',
+  男孩: 'male',
+  男生: 'male',
+  男人: 'male',
+  男子: 'male',
+  少年男: 'male',
+  female: 'female',
+  woman: 'female',
+  girl: 'female',
+  f: 'female',
+  女: 'female',
+  女性: 'female',
+  女声: 'female',
+  女孩: 'female',
+  女生: 'female',
+  女人: 'female',
+  女子: 'female',
+  少女: 'female',
+  child: 'child',
+  kid: 'child',
+  童: 'child',
+  童声: 'child',
+  儿童: 'child',
+  小孩: 'child',
+  neutral: 'neutral',
+  unknown: 'neutral',
+  中性: 'neutral',
+  未知: 'neutral',
+};
+
+const AGE_ALIASES: Readonly<Record<string, AgeTag>> = {
+  child: 'child',
+  kid: 'child',
+  童年: 'child',
+  儿童: 'child',
+  幼年: 'child',
+  小孩: 'child',
+  童声: 'child',
+  teen: 'teen',
+  teenager: 'teen',
+  adolescent: 'teen',
+  少年: 'teen',
+  少女: 'teen',
+  青少年: 'teen',
+  高中生: 'teen',
+  初中生: 'teen',
+  学生: 'teen',
+  youth: 'youth',
+  young: 'youth',
+  young_adult: 'youth',
+  adult: 'youth',
+  青年: 'youth',
+  年轻: 'youth',
+  成年: 'youth',
+  middle: 'middle',
+  middle_aged: 'middle',
+  middleaged: 'middle',
+  中年: 'middle',
+  大叔: 'middle',
+  阿姨: 'middle',
+  elder: 'elder',
+  elderly: 'elder',
+  old: 'elder',
+  senior: 'elder',
+  老年: 'elder',
+  老人: 'elder',
+  老者: 'elder',
+};
+
+/** 归一化模型返回的性别字段，兼容大小写与常见中英文别名；非法值返回 undefined */
+export function normalizeGender(raw: unknown): GenderTag | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!key) return undefined;
+  if (VALID_GENDER.includes(key as GenderTag)) return key as GenderTag;
+  return GENDER_ALIASES[key];
+}
+
+/** 归一化模型返回的年龄段字段，兼容大小写与常见中英文别名；非法值返回 undefined */
+export function normalizeAgeGroup(raw: unknown): AgeTag | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!key) return undefined;
+  if (VALID_AGE.includes(key as AgeTag)) return key as AgeTag;
+  return AGE_ALIASES[key];
+}
+
 // ---------------------------------------------------------------------------
 // 纯函数：JSON 容错提取
 // ---------------------------------------------------------------------------
 
-/** 从 LLM 文本中容错提取 JSON 对象：剥 ```json 围栏、截取首尾花括号、修复尾逗号 */
+/** 剥离推理模型的 <think>/<reasoning> 思考块（含未闭合思考块），避免思考文本中的花括号干扰 JSON 解析 */
+export function stripThinkingBlocks(text: string): { cleaned: string; hadThink: boolean } {
+  let hadThink = false;
+  let cleaned = text.replace(/<(?:think|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|reasoning)>/gi, () => {
+    hadThink = true;
+    return '';
+  });
+  // 未闭合的思考块（例如被截断在思考阶段）：去掉从开标签到结尾的部分
+  cleaned = cleaned.replace(/<(?:think|reasoning)\b[^>]*>[\s\S]*$/gi, () => {
+    hadThink = true;
+    return '';
+  });
+  return { cleaned: cleaned.trim(), hadThink };
+}
+
+function tryParseJsonCandidate(raw: string): Record<string, unknown> | null {
+  const repaired = raw.trim().replace(/,\s*([}\]])/g, '$1');
+  if (!repaired.startsWith('{') || !repaired.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(repaired);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // 解析失败继续尝试其他候选块
+  }
+  return null;
+}
+
+/** 按 JSON 字符串语义扫描顶层花括号配对对象，避免正文/说明中的孤立花括号破坏截取 */
+function scanBalancedJsonObjects(text: string): string[] {
+  const results: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          results.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function scoreAnnotationCandidate(obj: Record<string, unknown>): number {
+  let score = 0;
+  if (Array.isArray(obj.lines)) score += 2;
+  if (Array.isArray(obj.characters)) score += 2;
+  return score;
+}
+
+/**
+ * 从 LLM 文本中容错提取 JSON 对象：
+ * 1. 先剥离 <think>/<reasoning> 思考块
+ * 2. 尝试所有 ```json 代码围栏
+ * 3. 再做字符串感知的花括号配对扫描，优先返回含 characters/lines 的合法对象
+ */
 export function extractJsonObject(text: string): unknown | null {
   if (typeof text !== 'string' || !text.trim()) return null;
-  let body = text.trim();
-  // 去掉 markdown 代码围栏
-  const fence = body.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) body = fence[1].trim();
-  // 截取第一个 { 到最后一个 }
-  const start = body.indexOf('{');
-  const end = body.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  let json = body.slice(start, end + 1);
-  // 修复对象/数组尾逗号
-  json = json.replace(/,\s*([}\]])/g, '$1');
-  try {
-    return JSON.parse(json);
-  } catch {
-    return null;
+  const { cleaned } = stripThinkingBlocks(text);
+  if (!cleaned) return null;
+
+  const candidates: Record<string, unknown>[] = [];
+  const pushCandidate = (raw: string): void => {
+    const parsed = tryParseJsonCandidate(raw);
+    if (parsed) candidates.push(parsed);
+  };
+
+  for (const match of cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const block = match[1]?.trim() ?? '';
+    if (!block) continue;
+    pushCandidate(block);
+    if (candidates.length === 0) {
+      for (const slice of scanBalancedJsonObjects(block)) pushCandidate(slice);
+    }
   }
+
+  if (candidates.length === 0) {
+    for (const slice of scanBalancedJsonObjects(cleaned)) pushCandidate(slice);
+  }
+
+  if (candidates.length === 0) {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) pushCandidate(cleaned.slice(start, end + 1));
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => scoreAnnotationCandidate(b) - scoreAnnotationCandidate(a));
+  return candidates[0] ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -208,12 +410,10 @@ export function normalizeAnnotation(
       if (Array.isArray(c.aliases)) {
         character.aliases = c.aliases.filter((a): a is string => typeof a === 'string').map((a) => a.trim());
       }
-      if (typeof c.gender === 'string' && VALID_GENDER.includes(c.gender as GenderTag)) {
-        character.gender = c.gender as GenderTag;
-      }
-      if (typeof c.ageGroup === 'string' && VALID_AGE.includes(c.ageGroup as AgeTag)) {
-        character.ageGroup = c.ageGroup as AgeTag;
-      }
+      const gender = normalizeGender(c.gender);
+      if (gender) character.gender = gender;
+      const ageGroup = normalizeAgeGroup(c.ageGroup);
+      if (ageGroup) character.ageGroup = ageGroup;
       if (typeof c.voiceDescription === 'string') character.voiceDescription = c.voiceDescription.trim();
       characters.push(character);
     }
@@ -255,37 +455,157 @@ export function normalizeAnnotation(
 // 纯函数：Prompt 构建
 // ---------------------------------------------------------------------------
 
+const GENDER_CN: Record<GenderTag, string> = {
+  male: '男',
+  female: '女',
+  child: '童声',
+  neutral: '中性',
+};
+
+const AGE_CN: Record<AgeTag, string> = {
+  child: '童年',
+  teen: '少年',
+  youth: '青年',
+  middle: '中年',
+  elder: '老年',
+};
+
+function formatKnownCharacters(
+  knownNames: readonly string[],
+  knownCharacters?: readonly KnownCharacterHint[],
+): string {
+  if (knownCharacters && knownCharacters.length > 0) {
+    return knownCharacters
+      .map((c) => {
+        const meta: string[] = [];
+        if (c.gender) meta.push(GENDER_CN[c.gender]);
+        if (c.ageGroup) meta.push(AGE_CN[c.ageGroup]);
+        if (c.aliases && c.aliases.length > 0) meta.push(`别名:${c.aliases.slice(0, 3).join('/')}`);
+        return meta.length > 0 ? `${c.name}(${meta.join(',')})` : c.name;
+      })
+      .join('、');
+  }
+  return knownNames.length ? knownNames.join('、') : '（无）';
+}
+
 export function buildAnnotationMessages(input: {
   lines: readonly string[];
   knownNames: readonly string[];
+  knownCharacters?: readonly KnownCharacterHint[];
   detailedDirecting: boolean;
   startIndex?: number;
+  /** 本批各行是否为对白（提供时在非精标模式启用「普通旁白可省略，对白必回」瘦身规则） */
+  lineIsDialogue?: readonly boolean[];
+  /** 前文只读参考句（仅用于代词指代消歧，绝不编行号） */
+  contextLines?: readonly string[];
+  /** 仅在格式错误重试时追加严格 JSON 提醒 */
+  strictJsonReminder?: boolean;
 }): ChatMessage[] {
   const base = input.startIndex ?? 0;
   const numbered = input.lines
     .map((text, i) => `${String(base + i).padStart(3, '0')}: ${text}`)
     .join('\n');
-  const known = input.knownNames.length ? input.knownNames.join('、') : '（无）';
+  const known = formatKnownCharacters(input.knownNames, input.knownCharacters);
+  const omitPlainNarrator = !input.detailedDirecting && Array.isArray(input.lineIsDialogue);
+  const dialogueIndices: string[] = [];
+  if (input.lineIsDialogue) {
+    for (let i = 0; i < input.lines.length; i += 1) {
+      if (input.lineIsDialogue[i]) dialogueIndices.push(String(base + i).padStart(3, '0'));
+    }
+  }
+  const contextBlock =
+    input.contextLines && input.contextLines.length > 0
+      ? `前文只读参考（仅供判断代词指代，切勿输出这些内容的行号）：\n${input.contextLines
+          .map((line) => `> ${line}`)
+          .join('\n')}\n\n`
+      : '';
   const system: ChatMessage = {
     role: 'system',
     content:
-      '你是有声书剧本标注助手。只能返回 JSON，绝不改写、合并或回吐原文。' +
+      '你是有声书剧本标注助手。只能返回单个合法 JSON 对象，绝不输出思考过程、Markdown 解释或回吐原文。' +
       '未知归属对白一律标为「旁白」，宁可归旁白也不要乱猜。' +
-      '纯标点/纯拟声句（如「……」「？」）标 skip=true。',
+      '纯标点/纯拟声句（如「……」「？」）标 skip=true。' +
+      (input.strictJsonReminder
+        ? '重要：上次输出未能解析为 JSON，请务必直接以 `{` 开头、`}` 结尾，严格符合标准 JSON 语法。'
+        : ''),
   };
   const directingRule = input.detailedDirecting
     ? '可为关键情绪句补充 tag（如 "(哽咽)"）与 hint（如 "压低声音"）。'
     : '默认模式：普通旁白不要填 tag/hint，仅对情绪强烈或关键对白填写，以免打断旁白批量合成长句。';
+  const omitRule = omitPlainNarrator
+    ? `为节省输出：普通无情绪且无需 skip 的非对白旁白行可省略（省略的非对白行会自动归为旁白）；${
+        dialogueIndices.length > 0
+          ? `以下对白行号必须全部输出归属：${dialogueIndices.join('、')}。`
+          : '本批无引号对白，仅需输出出现角色、需归属的破折号对白或 skip=true 行。'
+      }`
+    : '';
+  const enumRule =
+    'characters 中 gender 必须从 "male"（男）/"female"（女）/"neutral"（未知或中性）中选取（男孩填 "male"、女孩填 "female"）；' +
+    'ageGroup 必须从 "child"（童年）/"teen"（少年）/"youth"（青年）/"middle"（中年）/"elder"（老年）中选取。' +
+    'characters.gender 记录角色全书常态性别；若遇灵魂互换/伪装等临时声线变化，不要改写角色全书性别，仅在该行 hint 中注明临时声线。';
   const user: ChatMessage = {
     role: 'user',
     content:
-      `已有角色：${known}\n\n请按行号对以下台词做归属标注：\n${numbered}\n\n` +
+      `已有角色：${known}\n\n${contextBlock}请按行号对以下台词做归属标注：\n${numbered}\n\n` +
       `只返回形如 {"characters":[{"name":"顾念","aliases":["小念"],"gender":"female","ageGroup":"youth","voiceDescription":"清冷慵懒的年轻女声"}],` +
       `"lines":[{"i":7,"speaker":"顾念","tag":"(哽咽)","inlinetag":"[轻叹]","hint":"接电话，声音发颤","skip":false}]} 的 JSON；` +
+      `${enumRule}` +
       `tag 放段首情绪用括号 (风格) 如 (慵懒)/(哽咽)；inlinetag 放句中音频标签用方括号如 [叹气]/[轻笑]；hint 只放动作/语气（不要含标签）；` +
-      `行号 i 必须来自上面列表；${directingRule}`,
+      `行号 i 必须来自上面列表；${directingRule}${omitRule}`,
   };
   return [system, user];
+}
+
+export interface ApplyLinesResult {
+  lines: ScriptLine[];
+  omittedDialogueCount: number;
+}
+
+/**
+ * 将 AI 标注结果回填到章节台词（纯函数，可独立单测）。
+ *
+ * 严格区分四类情况：
+ * 1. 用户手动改派过说话人（`manualSpeaker === true`）：始终保留人工说话人，仅按需合并标签。
+ * 2. 模型显式返回了该行：按返回结果覆盖归属与标签。
+ * 3. 启用了「省略普通旁白」且该行是非对白行：显式重置回 `narratorId` 并清掉旧脏 `inlineTag`，
+ *    避免之前曾被错分给角色的旁白在重跑时永久留错。
+ * 4. 模型漏返回了对白行：记入 `omittedDialogueCount`，不盲目抹掉既有说话人。
+ */
+export function applyAnnotationToLines(
+  lines: readonly ScriptLine[],
+  result: AnnotationResult,
+  nameToId: ReadonlyMap<string, string>,
+  narratorId: string,
+): ApplyLinesResult {
+  const byIndex = new Map(result.lines.map((l) => [l.i, l]));
+  let omittedDialogueCount = 0;
+
+  const updated = lines.map((line, pos) => {
+    const ann = byIndex.get(pos);
+    if (line.manualSpeaker) {
+      if (!ann) return line;
+      return mergeAnnotationLine(line, ann, line.speakerId);
+    }
+    if (ann) {
+      const speakerName = ann.speaker?.trim();
+      const speakerId =
+        speakerName === '旁白'
+          ? narratorId
+          : speakerName
+            ? (nameToId.get(speakerName) ?? line.speakerId)
+            : line.speakerId;
+      return mergeAnnotationLine(line, ann, speakerId);
+    }
+    if (!line.isDialogue && result.omitPlainNarrator) {
+      const next: ScriptLine = { ...line, speakerId: narratorId };
+      delete next.inlineTag;
+      return next;
+    }
+    if (line.isDialogue) omittedDialogueCount += 1;
+    return line;
+  });
+
+  return { lines: updated, omittedDialogueCount };
 }
 
 export function buildReaderMessages(
@@ -321,27 +641,86 @@ export interface CharacterVoiceMatch {
   reason: string;
 }
 
-function presetFor(gender: GenderTag | undefined, age: AgeTag | undefined): string {
-  if (gender === 'female' || gender === 'child') {
+export interface MatchVoiceOptions {
+  /** 无克隆音色匹配且角色无明确性别时使用的预置音色（缺省 mimo_default） */
+  defaultPresetVoice?: string;
+  /** 全局默认克隆音色 ID（仅在 includeUnboundNarrator 时用于旁白） */
+  defaultClonedVoiceId?: string;
+  /** 是否一并为仍处于 system_tts 且未手改的旁白匹配在线 MiMo 音色 */
+  includeUnboundNarrator?: boolean;
+}
+
+function presetFor(
+  gender: GenderTag | undefined,
+  age: AgeTag | undefined,
+  fallbackPreset = 'mimo_default',
+): string {
+  if (gender === 'female') {
     return age === 'middle' || age === 'elder' ? '茉莉' : '冰糖';
   }
   if (gender === 'male') {
     return age === 'elder' ? '白桦' : '苏打';
   }
-  return 'mimo_default';
+  if (gender === 'child') {
+    return '冰糖';
+  }
+  return fallbackPreset || 'mimo_default';
+}
+
+function isGenderConflict(
+  characterGender: GenderTag | undefined,
+  voiceGender: GenderTag,
+): boolean {
+  if (!characterGender || characterGender === 'neutral' || voiceGender === 'neutral') return false;
+  if (characterGender === 'male' && voiceGender === 'female') return true;
+  if (characterGender === 'female' && voiceGender === 'male') return true;
+  return false;
 }
 
 /**
- * 为角色匹配音色：精确同名/别名 → 克隆音色（最高分）；否则按性别+年龄+标签打分克隆音色；
- * 仍无匹配时按性别/年龄给 MiMo 预置音色。旁白沿用其所绑克隆音色（若有）否则离线。
+ * 为角色匹配音色：
+ * - 手动指定过音色的角色（`manualVoice === true`）优先保留，不被覆写
+ * - 精确同名/别名 → 克隆音色（最高分）
+ * - 属性打分前先排除明确性别冲突（男角不配女声，女角不配男声）
+ * - 仍无匹配时按性别/年龄给同性别 MiMo 预置音色
  */
 export function matchVoicesToCharacters(
   characters: readonly CharacterProfile[],
   clonedVoices: readonly ClonedVoice[],
+  options: MatchVoiceOptions = {},
 ): CharacterVoiceMatch[] {
   const out: CharacterVoiceMatch[] = [];
+  const fallbackPreset = options.defaultPresetVoice?.trim() || 'mimo_default';
+
   for (const character of characters) {
-    if (character.isNarrator) continue;
+    if (character.manualVoice) continue;
+
+    if (character.isNarrator) {
+      if (!options.includeUnboundNarrator || character.engine !== 'system_tts') continue;
+      const preferredClone = options.defaultClonedVoiceId
+        ? clonedVoices.find((v) => v.id === options.defaultClonedVoiceId)
+        : undefined;
+      if (preferredClone) {
+        out.push({
+          characterId: character.id,
+          characterName: character.name,
+          engine: 'mimo_clone',
+          clonedVoiceId: preferredClone.id,
+          score: 100,
+          reason: '旁白绑定全局默认克隆音色',
+        });
+      } else {
+        out.push({
+          characterId: character.id,
+          characterName: character.name,
+          engine: 'mimo_preset',
+          presetVoice: fallbackPreset,
+          score: 50,
+          reason: '旁白绑定 MiMo 预置音色',
+        });
+      }
+      continue;
+    }
 
     // 1) 精确同名 / 别名
     const exact = clonedVoices.find(
@@ -359,10 +738,11 @@ export function matchVoicesToCharacters(
       continue;
     }
 
-    // 2) 属性打分
+    // 2) 属性打分（排除明确性别冲突，防止男角因年龄/标签重合被分到女声）
     let best: ClonedVoice | null = null;
     let bestScore = 0;
     for (const voice of clonedVoices) {
+      if (isGenderConflict(character.gender, voice.gender)) continue;
       let score = 0;
       if (character.gender && voice.gender === character.gender) score += 40;
       if (character.ageGroup && voice.ageGroup === character.ageGroup) score += 30;
@@ -387,8 +767,8 @@ export function matchVoicesToCharacters(
       continue;
     }
 
-    // 3) 预置音色兜底
-    const presetVoice = presetFor(character.gender, character.ageGroup);
+    // 3) 同性别预置音色兜底
+    const presetVoice = presetFor(character.gender, character.ageGroup, fallbackPreset);
     out.push({
       characterId: character.id,
       characterName: character.name,
@@ -624,13 +1004,45 @@ function rejectsParam(info: LlmErrorInfo, param: UnsupportedParam): boolean {
   return pattern.test(info.parsed ? info.reason : info.message);
 }
 
-/** 调用 OpenAI 兼容 /chat/completions，返回 assistant.content */
-export async function llmChat(
+interface LlmChatDetailedResult {
+  content: string;
+  finishReason: string;
+  contentType: 'string' | 'array' | 'empty';
+  hasReasoning: boolean;
+}
+
+function extractMessageContent(raw: unknown): {
+  content: string;
+  contentType: 'string' | 'array' | 'empty';
+} {
+  if (typeof raw === 'string') {
+    return { content: raw, contentType: raw.trim() ? 'string' : 'empty' };
+  }
+  if (Array.isArray(raw)) {
+    const parts: string[] = [];
+    for (const part of raw) {
+      if (typeof part === 'string') {
+        parts.push(part);
+      } else if (part && typeof part === 'object') {
+        const record = part as { type?: unknown; text?: unknown };
+        if (typeof record.text === 'string' && record.type !== 'reasoning' && record.type !== 'thinking') {
+          parts.push(record.text);
+        }
+      }
+    }
+    const joined = parts.join('');
+    return { content: joined, contentType: joined.trim() ? 'array' : 'empty' };
+  }
+  return { content: '', contentType: 'empty' };
+}
+
+/** 内部调用：保留 finish_reason 与内容形态供批处理诊断与截断折半 */
+async function llmChatDetailed(
   settings: LlmSettings,
   messages: readonly ChatMessage[],
   deps: LlmDeps = {},
   options: LlmCallOptions = {},
-): Promise<string> {
+): Promise<LlmChatDetailedResult> {
   if (!settings.apiKey.trim()) throw new LlmApiError('请先在设置中填写 LLM API Key', 401);
   if (!settings.baseUrl.trim()) throw new LlmApiError('请先填写 LLM Base URL', 400);
   if (!settings.model.trim()) throw new LlmApiError('请先填写 LLM 模型名', 400);
@@ -672,17 +1084,27 @@ export async function llmChat(
       // 降级只有「重试成功」才写入能力缓存：
       // 上下文超长等普通 400 重试同样会失败，不能因此永久关掉 JSON 模式。
       if (!skipTemperature && rejectsParam(info, 'temperature')) {
-        const content = await llmChat(settings, messages, deps, { ...options, omitTemperature: true });
+        const result = await llmChatDetailed(settings, messages, deps, {
+          ...options,
+          omitTemperature: true,
+        });
         markUnsupported(capKey, 'temperature');
-        return content;
+        return result;
       }
       // 仅当错误明确指向 response_format / json_object 时才降级，避免无关 400 误判
       if (wantJson && rejectsParam(info, 'json')) {
-        const content = await llmChat(settings, messages, deps, { ...options, json: false });
+        const result = await llmChatDetailed(settings, messages, deps, { ...options, json: false });
         markUnsupported(capKey, 'json');
-        return content;
+        return result;
       }
     }
+    logDiag('error', 'llm.http_error', {
+      model: settings.model,
+      status: response.status,
+      param: info.param || undefined,
+      code: info.code || undefined,
+      parsed: info.parsed,
+    });
     throw new LlmApiError(
       `LLM 请求失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
       response.status,
@@ -692,14 +1114,45 @@ export async function llmChat(
   try {
     parsed = JSON.parse(response.text);
   } catch {
+    logDiag('error', 'llm.non_json_body', {
+      model: settings.model,
+      status: response.status,
+      length: response.text.length,
+    });
     throw new LlmApiError('LLM 返回非 JSON 响应体', 200);
   }
-  const content = (parsed as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]
-    ?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) {
+  const choice = (
+    parsed as {
+      choices?: Array<{
+        finish_reason?: unknown;
+        message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown };
+      }>;
+    }
+  )?.choices?.[0];
+  const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : '';
+  const hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
+  const { content, contentType } = extractMessageContent(choice?.message?.content);
+  if (!content.trim()) {
+    logDiag('error', 'llm.empty_content', {
+      model: settings.model,
+      finishReason: finishReason || 'unknown',
+      contentType,
+      hasReasoning,
+    });
     throw new LlmApiError('LLM 返回内容为空', 200);
   }
-  return content;
+  return { content, finishReason, contentType, hasReasoning };
+}
+
+/** 调用 OpenAI 兼容 /chat/completions，返回 assistant.content */
+export async function llmChat(
+  settings: LlmSettings,
+  messages: readonly ChatMessage[],
+  deps: LlmDeps = {},
+  options: LlmCallOptions = {},
+): Promise<string> {
+  const result = await llmChatDetailed(settings, messages, deps, options);
+  return result.content;
 }
 
 export async function testLlmConnection(
@@ -719,15 +1172,27 @@ export async function testLlmConnection(
 export interface AnnotateChapterInput {
   lines: readonly string[];
   knownNames: readonly string[];
+  knownCharacters?: readonly KnownCharacterHint[];
+  /** 与 lines 等长，标记每行是否为对白（用于开启非精标模式旁白瘦身与漏行检测） */
+  lineIsDialogue?: readonly boolean[];
   detailedDirecting: boolean;
   signal?: AbortSignal;
-  /** 每批句数，默认 80，防长章输出超限被截断 */
+  /** 每批句数，默认 80；遇截断自动折半重试 */
   batchSize?: number;
 }
 
+const MIN_SPLIT_BATCH_SIZE = 10;
+const MAX_SPLIT_DEPTH = 3;
+const CONTEXT_WINDOW_LINES = 3;
+
 /**
  * 解析一章（按 ~80 句分批，保留全局行号；前批新角色名透传后批，避免角色名分裂）。
- * 每批失败会如实抛出（含无 JSON），由调用方提示重试/降级。
+ *
+ * 容错与诊断原则：
+ * - 失败时仅记录可诊断元信息（finish_reason/内容类型/长度/批次/错误类别），绝不记书稿、思考内容或 Key。
+ * - 明确截断（finish_reason === 'length'）时限次折半重试（最多 3 层，最小 10 句）。
+ * - 非截断 JSON 格式错误限次重试（同批严格提示 1 次；仍失败且批次 > 20 时折半 1 次），
+ *   绝不因单次格式失败就永久关闭 response_format。
  */
 export async function annotateChapter(
   settings: LlmSettings,
@@ -735,39 +1200,143 @@ export async function annotateChapter(
   deps: LlmDeps = {},
 ): Promise<AnnotationResult> {
   const batchSize = Math.max(1, input.batchSize ?? 80);
+  const omitPlainNarrator = !input.detailedDirecting && Array.isArray(input.lineIsDialogue);
   const known = [...input.knownNames];
-  const merged: AnnotationResult = { characters: [], lines: [] };
+  const knownChars: KnownCharacterHint[] = (input.knownCharacters ?? []).map((c) => ({ ...c }));
+  const merged: AnnotationResult = {
+    characters: [],
+    lines: [],
+    omitPlainNarrator,
+    omittedDialogueIndices: [],
+  };
   const seenChar = new Set<string>();
+  const returnedIndices = new Set<number>();
 
-  for (let start = 0; start < input.lines.length; start += batchSize) {
-    const slice = input.lines.slice(start, start + batchSize);
+  const registerKnown = (c: AnnotatedCharacter): void => {
+    if (!seenChar.has(c.name)) {
+      seenChar.add(c.name);
+      merged.characters.push(c);
+    }
+    if (!known.includes(c.name)) known.push(c.name);
+    if (!knownChars.some((k) => k.name === c.name)) {
+      knownChars.push({
+        name: c.name,
+        aliases: c.aliases,
+        gender: c.gender,
+        ageGroup: c.ageGroup,
+      });
+    }
+  };
+
+  const processBatch = async (
+    start: number,
+    end: number,
+    depth: number,
+    formatRetried: boolean,
+  ): Promise<void> => {
+    const slice = input.lines.slice(start, end);
+    const sliceIsDialogue = input.lineIsDialogue?.slice(start, end);
+    const contextLines =
+      start > 0 ? input.lines.slice(Math.max(0, start - CONTEXT_WINDOW_LINES), start) : undefined;
+
     const messages = buildAnnotationMessages({
       lines: slice,
       knownNames: known,
+      knownCharacters: knownChars.length > 0 ? knownChars : undefined,
+      lineIsDialogue: sliceIsDialogue,
+      contextLines,
       detailedDirecting: input.detailedDirecting,
       startIndex: start,
+      strictJsonReminder: formatRetried,
     });
-    const content = await llmChat(settings, messages, deps, {
+
+    const response = await llmChatDetailed(settings, messages, deps, {
       json: true,
       temperature: 0.1,
       signal: input.signal,
     });
-    const obj = extractJsonObject(content);
-    if (!obj) throw new LlmApiError('AI 返回无法解析为 JSON，请重试或切换模型', 200);
-    const res = normalizeAnnotation(obj, input.lines.length, known);
-    for (const c of res.characters) {
-      if (!seenChar.has(c.name)) {
-        seenChar.add(c.name);
-        merged.characters.push(c);
+    const { hadThink } = stripThinkingBlocks(response.content);
+    const truncated = response.finishReason === 'length';
+    const obj = truncated ? null : extractJsonObject(response.content);
+
+    if (!obj) {
+      const errorKind = truncated ? 'truncated' : 'invalid_json';
+      logDiag('warn', 'ai.annotate.parse_failed', {
+        model: settings.model,
+        finishReason: response.finishReason || 'unknown',
+        contentType: response.contentType,
+        contentLength: response.content.length,
+        hasThinkTag: hadThink,
+        hasReasoning: response.hasReasoning,
+        batchStart: start,
+        batchSize: slice.length,
+        depth,
+        formatRetried,
+        errorKind,
+      });
+
+      // 明确截断：限次折半拆批重试
+      if (truncated && slice.length > MIN_SPLIT_BATCH_SIZE && depth < MAX_SPLIT_DEPTH) {
+        const mid = start + Math.ceil(slice.length / 2);
+        await processBatch(start, mid, depth + 1, false);
+        await processBatch(mid, end, depth + 1, false);
+        return;
       }
-      if (!known.includes(c.name)) known.push(c.name);
+
+      // 格式错误（非截断）：先同批严格提醒重试 1 次（保持 response_format 不变）
+      if (!truncated && !formatRetried) {
+        await processBatch(start, end, depth, true);
+        return;
+      }
+
+      // 格式重试仍失败且批次较大：限次折半一次
+      if (!truncated && slice.length > MIN_SPLIT_BATCH_SIZE * 2 && depth < 1) {
+        const mid = start + Math.ceil(slice.length / 2);
+        await processBatch(start, mid, depth + 1, false);
+        await processBatch(mid, end, depth + 1, false);
+        return;
+      }
+
+      throw new LlmApiError(
+        truncated
+          ? 'AI 输出因长度被截断，拆批重试后仍不完整，请更换支持更长输出的模型'
+          : 'AI 返回无法解析为 JSON，请重试、切换模型或在设置页导出诊断日志',
+        200,
+      );
     }
+
+    const res = normalizeAnnotation(obj, input.lines.length, known);
+    for (const c of res.characters) registerKnown(c);
     for (const l of res.lines) {
       // 只接纳本批行号范围，防止模型回吐越批旧行覆盖已解析结果
-      if (l.i >= start && l.i < start + slice.length) {
+      if (l.i >= start && l.i < end) {
         merged.lines.push(l);
-        if (l.speaker !== '旁白' && !known.includes(l.speaker)) known.push(l.speaker);
+        returnedIndices.add(l.i);
+        if (l.speaker !== '旁白' && !known.includes(l.speaker)) {
+          known.push(l.speaker);
+          if (!knownChars.some((k) => k.name === l.speaker)) knownChars.push({ name: l.speaker });
+        }
       }
+    }
+  };
+
+  for (let start = 0; start < input.lines.length; start += batchSize) {
+    const end = Math.min(input.lines.length, start + batchSize);
+    await processBatch(start, end, 0, false);
+  }
+
+  if (input.lineIsDialogue) {
+    for (let i = 0; i < input.lines.length; i += 1) {
+      if (input.lineIsDialogue[i] && !returnedIndices.has(i)) {
+        merged.omittedDialogueIndices?.push(i);
+      }
+    }
+    if ((merged.omittedDialogueIndices?.length ?? 0) > 0) {
+      logDiag('info', 'ai.annotate.omitted_dialogue', {
+        model: settings.model,
+        count: merged.omittedDialogueIndices?.length ?? 0,
+        totalLines: input.lines.length,
+      });
     }
   }
 

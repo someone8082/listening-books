@@ -120,21 +120,49 @@ export interface MimoPresetVoiceOption {
   id: string;
   label: string;
   desc: string;
-  lang: 'zh' | 'en';
+  lang: 'auto' | 'zh' | 'en';
+  gender: 'female' | 'male' | 'neutral';
 }
 
-/** 实测对齐的小米 MiMo 预置音色（中文 4 音色 + 默认 + 英文 4 音色） */
+/** 实测对齐的小米 MiMo v2.5 预置音色（1 个集群默认 + 4 个中文 + 4 个英文） */
 export const MIMO_PRESET_VOICES: readonly MimoPresetVoiceOption[] = [
-  { id: 'mimo_default', label: '默认音色 (mimo_default)', desc: '通用默认', lang: 'zh' },
-  { id: '冰糖', label: '冰糖', desc: '少女女声', lang: 'zh' },
-  { id: '茉莉', label: '茉莉', desc: '成熟女声', lang: 'zh' },
-  { id: '苏打', label: '苏打', desc: '青年男声', lang: 'zh' },
-  { id: '白桦', label: '白桦', desc: '沉稳老年男声', lang: 'zh' },
-  { id: 'Mia', label: 'Mia', desc: 'English Female', lang: 'en' },
-  { id: 'Chloe', label: 'Chloe', desc: 'English Female', lang: 'en' },
-  { id: 'Milo', label: 'Milo', desc: 'English Male', lang: 'en' },
-  { id: 'Dean', label: 'Dean', desc: 'English Male', lang: 'en' },
+  {
+    id: 'mimo_default',
+    label: 'MiMo-默认',
+    desc: '随部署集群变化：中国集群默认冰糖，其他集群默认 Mia',
+    lang: 'auto',
+    gender: 'neutral',
+  },
+  { id: '冰糖', label: '冰糖', desc: '中文女声 · 少女清甜', lang: 'zh', gender: 'female' },
+  { id: '茉莉', label: '茉莉', desc: '中文女声 · 成熟温润', lang: 'zh', gender: 'female' },
+  { id: '苏打', label: '苏打', desc: '中文男声 · 青年爽朗', lang: 'zh', gender: 'male' },
+  { id: '白桦', label: '白桦', desc: '中文男声 · 沉稳磁性', lang: 'zh', gender: 'male' },
+  { id: 'Mia', label: 'Mia', desc: '英文女声 · English Female', lang: 'en', gender: 'female' },
+  { id: 'Chloe', label: 'Chloe', desc: '英文女声 · English Female', lang: 'en', gender: 'female' },
+  { id: 'Milo', label: 'Milo', desc: '英文男声 · English Male', lang: 'en', gender: 'male' },
+  { id: 'Dean', label: 'Dean', desc: '英文男声 · English Male', lang: 'en', gender: 'male' },
 ];
+
+export function findMimoPresetVoice(id: string | undefined): MimoPresetVoiceOption | undefined {
+  if (!id) return undefined;
+  return MIMO_PRESET_VOICES.find((voice) => voice.id === id.trim());
+}
+
+export function formatMimoPresetLabel(voice: MimoPresetVoiceOption): string {
+  if (voice.id === 'mimo_default') {
+    return `${voice.label} (mimo_default · 中国区冰糖/其他 Mia)`;
+  }
+  const lang = voice.lang === 'zh' ? '中文' : '英文';
+  const gender = voice.gender === 'female' ? '女' : '男';
+  return `${voice.label}（${lang} · ${gender}）`;
+}
+
+/** 预置音色自然语言风格指令（通过 user message 控制，不含克隆原声措辞） */
+export const PRESET_SCENE_PROMPTS: Record<'narration' | 'dialogue' | 'tension', string> = {
+  narration: '像深夜电台讲故事一样从容平和，语速适中，句间带有自然的轻微呼吸感与留白',
+  dialogue: '像和身边人面对面自然聊天，口语化有轻重起伏，不要播音腔念稿',
+  tension: '情绪起伏更鲜明，停顿和重音紧贴台词情境',
+};
 
 export type MimoMode = 'mimo_clone' | 'mimo_design' | 'mimo_preset';
 
@@ -387,12 +415,23 @@ export function buildMimoPayload(
     };
   }
 
-  // mimo_preset：预置音色不依赖克隆样本，指令为空时仍给最小兜底，避免个别服务端拒绝无 user 请求
-  const userContent = composeUserContent({
-    roleStyle: request.roleStyle,
-    directingHint: request.directingHint,
-    globalStyle: settings.globalStyle,
-  });
+  // mimo_preset：预置音色支持通过 user message 传入自然语言风格指令与音频标签；
+  // 指令全空时给最小兜底，避免个别服务端拒绝无 user 请求
+  const presetScenePrompt =
+    request.sceneMode &&
+    request.sceneMode !== 'pure' &&
+    request.sceneMode !== 'custom'
+      ? PRESET_SCENE_PROMPTS[request.sceneMode]
+      : undefined;
+  const userContent =
+    request.sceneMode === 'pure'
+      ? ''
+      : composeUserContent({
+          designPrompt: presetScenePrompt,
+          roleStyle: request.roleStyle,
+          directingHint: request.directingHint,
+          globalStyle: settings.globalStyle,
+        });
   return {
     model: settings.presetModel.trim() || 'mimo-v2.5-tts',
     messages: buildMessages(userContent || FALLBACK_USER_CONTENT, assistantContent),

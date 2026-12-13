@@ -1,16 +1,23 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   annotateChapter,
+  applyAnnotationToLines,
   buildAnnotationMessages,
   buildBm25Index,
   extractJsonObject,
   matchVoicesToCharacters,
   normalizeAnnotation,
+  resetLlmCapabilitiesForTest,
   searchBm25,
 } from '../src/core/aiService';
-import type { CharacterProfile, ClonedVoice } from '../src/types/models';
-import type { LlmSettings } from '../src/types/models';
+import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
+import type { CharacterProfile, ClonedVoice, LlmSettings, ScriptLine } from '../src/types/models';
 import type { HttpRequest, HttpResponse } from '../src/core/httpClient';
+
+beforeEach(() => {
+  resetLlmCapabilitiesForTest();
+  clearDiagnostics();
+});
 
 function char(partial: Partial<CharacterProfile> & { id: string; name: string }): CharacterProfile {
   return {
@@ -49,6 +56,32 @@ describe('extractJsonObject JSON 容错', () => {
   });
   it('非 JSON 返回 null', () => {
     expect(extractJsonObject('抱歉我无法完成')).toBeNull();
+  });
+  it('剥离 <think> 思考块内花括号后正确提取后续 JSON', () => {
+    const text =
+      '<think>思考过程：这里有 {角色} 和 {"draft": 1}</think>\n' +
+      '{"characters":[{"name":"沐想想","gender":"女","ageGroup":"高中生"}],"lines":[{"i":2,"speaker":"沐想想"}]}';
+    const obj = extractJsonObject(text) as { characters: Array<{ name: string }>; lines: unknown[] };
+    expect(obj.characters[0]?.name).toBe('沐想想');
+    expect(obj.lines).toHaveLength(1);
+  });
+  it('未闭合 <think> 块被截断时返回 null，不误取思考片段', () => {
+    const text = '<think>我先草拟 {"characters":[{"name":"草稿"}]} 但还没写完';
+    expect(extractJsonObject(text)).toBeNull();
+  });
+  it('中英文性别与年龄别名自动归一化', () => {
+    const raw = {
+      characters: [
+        { name: '老陶', gender: '男性', ageGroup: '中年' },
+        { name: '小满', gender: '男孩', ageGroup: '童年' },
+        { name: '阿棠', gender: 'Female', ageGroup: '青年' },
+      ],
+      lines: [],
+    };
+    const res = normalizeAnnotation(raw, 5, []);
+    expect(res.characters[0]).toMatchObject({ gender: 'male', ageGroup: 'middle' });
+    expect(res.characters[1]).toMatchObject({ gender: 'male', ageGroup: 'child' });
+    expect(res.characters[2]).toMatchObject({ gender: 'female', ageGroup: 'youth' });
   });
 });
 
@@ -112,6 +145,114 @@ describe('matchVoicesToCharacters 音色匹配', () => {
     const m2 = matchVoicesToCharacters([char({ id: 'c3', name: '路人' })], voices);
     expect(m2[0].engine).toBe('mimo_preset');
   });
+
+  it('排除性别冲突：男性角色绝不因年龄重合被分配女性克隆音色', () => {
+    const femaleOnly = [voice({ id: 'vf', name: '女青年', gender: 'female', ageGroup: 'youth', tags: ['温柔'] })];
+    const matches = matchVoicesToCharacters(
+      [char({ id: 'cm', name: '乔南', gender: 'male', ageGroup: 'youth', voiceDescription: '温柔少年' })],
+      femaleOnly,
+    );
+    expect(matches[0].engine).toBe('mimo_preset');
+    expect(matches[0].presetVoice).toBe('苏打');
+  });
+
+  it('手动指定过音色的角色在智能匹配中优先保留', () => {
+    const matches = matchVoicesToCharacters(
+      [
+        char({
+          id: 'c1',
+          name: '清冷女主',
+          engine: 'mimo_preset',
+          presetVoice: '茉莉',
+          manualVoice: true,
+        }),
+      ],
+      voices,
+    );
+    expect(matches).toHaveLength(0);
+  });
+
+  it('开启 includeUnboundNarrator 时为系统离线旁白匹配 MiMo 音色', () => {
+    const narrator = char({ id: 'b:narrator', name: '旁白', isNarrator: true, engine: 'system_tts' });
+    const matches = matchVoicesToCharacters([narrator], [], {
+      includeUnboundNarrator: true,
+      defaultPresetVoice: '白桦',
+    });
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toMatchObject({ engine: 'mimo_preset', presetVoice: '白桦' });
+  });
+});
+
+describe('applyAnnotationToLines 回填规则（省略旁白 / 漏行 / 人工改派）', () => {
+  const nameToId = new Map<string, string>([
+    ['旁白', 'b:narrator'],
+    ['阿棠', 'c:atang'],
+    ['老陶', 'c:laotao'],
+  ]);
+
+  function line(partial: Partial<ScriptLine> & { id: string; index: number }): ScriptLine {
+    return {
+      text: '内容',
+      isDialogue: false,
+      speakerId: 'narrator',
+      ...partial,
+    };
+  }
+
+  it('重跑解析时，曾被错分给角色的非对白旁白在省略模式下会纠正回旁白', () => {
+    const existing: ScriptLine[] = [
+      line({ id: 'l0', index: 0, isDialogue: false, speakerId: 'c:atang', inlineTag: '[轻叹]' }),
+      line({ id: 'l1', index: 1, isDialogue: true, speakerId: 'unknown' }),
+    ];
+    const { lines, omittedDialogueCount } = applyAnnotationToLines(
+      existing,
+      {
+        characters: [],
+        lines: [{ i: 1, speaker: '老陶' }],
+        omitPlainNarrator: true,
+      },
+      nameToId,
+      'b:narrator',
+    );
+    expect(lines[0].speakerId).toBe('b:narrator');
+    expect(lines[0].inlineTag).toBeUndefined();
+    expect(lines[1].speakerId).toBe('c:laotao');
+    expect(omittedDialogueCount).toBe(0);
+  });
+
+  it('用户手动改派（manualSpeaker）的行在重跑解析时不被覆盖', () => {
+    const existing: ScriptLine[] = [
+      line({ id: 'l0', index: 0, isDialogue: false, speakerId: 'c:laotao', manualSpeaker: true }),
+      line({ id: 'l1', index: 1, isDialogue: true, speakerId: 'c:atang', manualSpeaker: true }),
+    ];
+    const { lines } = applyAnnotationToLines(
+      existing,
+      {
+        characters: [],
+        lines: [{ i: 1, speaker: '老陶', tag: '(笑)' }],
+        omitPlainNarrator: true,
+      },
+      nameToId,
+      'b:narrator',
+    );
+    expect(lines[0].speakerId).toBe('c:laotao');
+    expect(lines[1].speakerId).toBe('c:atang');
+    expect(lines[1].styleTag).toBe('(笑)');
+  });
+
+  it('模型漏返回对白行时记入 omittedDialogueCount，不盲目抹掉既有说话人', () => {
+    const existing: ScriptLine[] = [
+      line({ id: 'l0', index: 0, isDialogue: true, speakerId: 'c:atang' }),
+    ];
+    const { lines, omittedDialogueCount } = applyAnnotationToLines(
+      existing,
+      { characters: [], lines: [], omitPlainNarrator: true },
+      nameToId,
+      'b:narrator',
+    );
+    expect(lines[0].speakerId).toBe('c:atang');
+    expect(omittedDialogueCount).toBe(1);
+  });
 });
 
 describe('BM25 检索排序', () => {
@@ -172,5 +313,121 @@ describe('annotateChapter 长章分批', () => {
     expect(res.lines[0].i).toBe(0);
     expect(res.lines[199].i).toBe(199);
     expect(res.characters.map((c) => c.name).sort()).toEqual(['角色A', '角色B'].sort());
+  });
+
+  it('输出被长度截断（finish_reason=length）时记录诊断并自动折半拆批，不关闭 response_format', async () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `第${i}句内容`);
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as {
+        messages: Array<{ role: string; content: string }>;
+        response_format?: unknown;
+      };
+      bodies.push(body as unknown as Record<string, unknown>);
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      if (nums.length > 20) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: { content: '{"characters":[],"lines":[{"i":0,"speaker":"甲"' },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '甲', gender: 'male' }],
+                  lines: nums.map((i) => ({ i, speaker: '甲' })),
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: false, batchSize: 40 },
+      { transport },
+    );
+
+    // 首次 40 句截断 → 折半 20 + 20 = 3 次请求，全程保留 response_format
+    expect(bodies).toHaveLength(3);
+    expect(bodies.every((b) => 'response_format' in b)).toBe(true);
+    expect(res.lines).toHaveLength(40);
+    const diag = getDiagnostics().find((entry) => entry.event === 'ai.annotate.parse_failed');
+    expect(diag?.detail).toMatchObject({
+      finishReason: 'length',
+      batchSize: 40,
+      errorKind: 'truncated',
+    });
+  });
+
+  it('单次非截断 JSON 格式错会限次重试且绝不关闭 response_format，并兼容数组 content', async () => {
+    const lines = ['台词一', '台词二'];
+    const bodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      attempt += 1;
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      if (attempt === 1) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: '抱歉，我没按 JSON 输出' } }],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: [
+                  { type: 'thinking', text: 'internal {thought}' },
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      characters: [{ name: '阿棠', gender: '女' }],
+                      lines: [{ i: 0, speaker: '阿棠' }, { i: 1, speaker: '旁白' }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: false },
+      { transport },
+    );
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies.every((b) => 'response_format' in b)).toBe(true);
+    expect(res.characters[0]).toMatchObject({ name: '阿棠', gender: 'female' });
+    expect(res.lines).toHaveLength(2);
   });
 });

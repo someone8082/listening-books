@@ -4,6 +4,7 @@
 
 import { useState } from 'preact/hooks';
 import type { Book } from '../types/models';
+import { findMimoPresetVoice } from '../core/mimoTts';
 import {
   importBookFile,
   importSampleBook,
@@ -55,9 +56,11 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
   const booksLoading = useAppStore((state) => state.booksLoading);
   const clonedVoices = useAppStore((state) => state.clonedVoices);
   const defaultVoiceId = useAppStore((state) => state.settings.globalDefaultClonedVoiceId);
+  const defaultPresetId = useAppStore((state) => state.settings.globalDefaultPresetVoice);
   const forceSingleVoice = useAppStore((state) => state.settings.playback.forceSingleVoice);
 
   const defaultVoice = clonedVoices.find((v) => v.id === defaultVoiceId) ?? null;
+  const defaultPreset = !defaultVoice ? findMimoPresetVoice(defaultPresetId) ?? null : null;
 
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -120,18 +123,22 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
             <SoundWaveIcon size={20} />
           </span>
           <span class="voice-strip__body">
-            <span class="voice-strip__label">默认克隆音色</span>
+            <span class="voice-strip__label">全局默认音色</span>
             <span class="voice-strip__value">
               {defaultVoice
-                ? defaultVoice.name
-                : clonedVoices.length > 0
-                  ? `已有 ${clonedVoices.length} 个音色 · 未设默认`
-                  : '尚未创建'}
+                ? `克隆 · ${defaultVoice.name}`
+                : defaultPreset
+                  ? `MiMo 预置 · ${defaultPreset.label}`
+                  : clonedVoices.length > 0
+                    ? `已有 ${clonedVoices.length} 个克隆音色 · 未设默认`
+                    : '未设默认（可用 9 个 MiMo 预置或新建克隆）'}
             </span>
             <span class="voice-strip__hint">
               {defaultVoice
                 ? `${defaultVoice.tags.slice(0, 3).join(' · ') || '点击管理音色库与 MiMo 试听'}`
-                : '点击前往设置上传或录制专属人声'}
+                : defaultPreset
+                  ? defaultPreset.desc
+                  : '点击前往设置试听 MiMo 预置音色或录制专属人声'}
             </span>
           </span>
           <ChevronRightIcon size={17} />

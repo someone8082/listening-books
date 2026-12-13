@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontScale: 'comfortable',
   // 显式声明可选键，否则 mergeDeep 的「只合并已知键」规则会把该设置静默丢弃
   globalDefaultClonedVoiceId: undefined,
+  globalDefaultPresetVoice: undefined,
   playback: {
     rate: 1,
     seekStepSec: 5,
