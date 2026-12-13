@@ -33,19 +33,21 @@ export class HttpTimeoutError extends Error {
   }
 }
 
-/** 识别结构化超时错误及其 cause 链（兼容 Android SocketTimeoutException / Read timed out） */
+/** 识别结构化超时错误及其 cause 链（兼容 Android Capacitor 桥接 error.code / SocketTimeoutException / Read timed out） */
 export function isTimeoutError(error: unknown): boolean {
   if (error instanceof HttpTimeoutError) return true;
   let current: unknown = error;
   const seen = new Set<unknown>();
   while (current && typeof current === 'object' && !seen.has(current)) {
     seen.add(current);
-    const rec = current as { name?: unknown; message?: unknown; cause?: unknown };
+    const rec = current as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
     const name = typeof rec.name === 'string' ? rec.name : '';
+    const code = typeof rec.code === 'string' ? rec.code : '';
     const message = typeof rec.message === 'string' ? rec.message : '';
     if (
       name === 'TimeoutError' ||
       /SocketTimeoutException|TimeoutException/i.test(name) ||
+      /SocketTimeoutException|TimeoutException|ETIMEDOUT|TIMEOUT/i.test(code) ||
       /超时|timeout|timed[\s_-]?out|etimedout/i.test(message)
     ) {
       return true;
@@ -53,9 +55,24 @@ export function isTimeoutError(error: unknown): boolean {
     current = rec.cause;
   }
   if (typeof error === 'string') {
-    return /超时|timeout|timed[\s_-]?out|etimedout/i.test(error);
+    return /SocketTimeoutException|TimeoutException|超时|timeout|timed[\s_-]?out|etimedout/i.test(error);
   }
   return false;
+}
+
+/** 保留原生桥接拒绝对象的 code/name/message/cause，避免包装成普通 Error 时丢掉结构化超时码 */
+function normalizeRejectionError(error: unknown): Error {
+  if (error instanceof Error) return error;
+  if (error && typeof error === 'object') {
+    const rec = error as { name?: unknown; code?: unknown; message?: unknown };
+    const message = typeof rec.message === 'string' && rec.message.trim() ? rec.message : '请求失败';
+    const wrapped = new Error(message) as Error & { code?: string; cause?: unknown };
+    if (typeof rec.name === 'string' && rec.name.trim()) wrapped.name = rec.name;
+    if (typeof rec.code === 'string' && rec.code.trim()) wrapped.code = rec.code;
+    wrapped.cause = error;
+    return wrapped;
+  }
+  return new Error(typeof error === 'string' && error.trim() ? error : '请求失败');
 }
 
 export interface HttpResponse {
@@ -212,7 +229,7 @@ function withAbortAndTimeout<T>(
     promise.then(
       (value) => finish(() => resolve(value)),
       (error: unknown) => {
-        finish(() => reject(error instanceof Error ? error : new Error('请求失败')));
+        finish(() => reject(normalizeRejectionError(error)));
       },
     );
   });
@@ -345,7 +362,7 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
     });
   } catch (error) {
     releaseSlot();
-    throw error instanceof Error ? error : new Error('请求失败');
+    throw normalizeRejectionError(error);
   }
   // 槽位只看原生是否真的结束，与调用方是否已取消无关
   void nativePromise.then(releaseSlot, releaseSlot);

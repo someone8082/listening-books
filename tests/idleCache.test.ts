@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
 import { getBookCacheStat, clearBookAudioCache } from '../src/core/audioCache';
 import { makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
+import { defaultHttpTransport, resetNativeSlotsForTest } from '../src/core/httpClient';
 import { MimoNetworkError, MimoTtsClient, mimoTtsClient, type MimoAudioResult } from '../src/core/mimoTts';
 import {
   analyzeIdleCacheChapters,
@@ -280,5 +281,45 @@ describe('闲时缓存', () => {
     await vi.waitFor(() => expect(idleCacheProgress.get()?.phase).toBe('retry_wait'));
     const diag = getDiagnostics().find((entry) => entry.event === 'idle_cache.error');
     expect(diag?.detail).toMatchObject({ reason: 'timeout', recoverable: true });
+
+    // 4) P3：经过原生 CapacitorHttp 传输适配层，error.code 为 SocketTimeoutException、消息为中文「读取失败」仍判为 timeout
+    const errWithCode = Object.assign(new Error('读取失败'), { code: 'SocketTimeoutException' });
+    expect(classifyIdleCacheError(errWithCode, 5)).toEqual({ reason: 'timeout' });
+
+    const prevCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
+    resetNativeSlotsForTest();
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        CapacitorHttp: {
+          request: () => Promise.reject({ code: 'SocketTimeoutException', message: '读取失败' }),
+        },
+      },
+    };
+    try {
+      const nativeClient = new MimoTtsClient({
+        transport: defaultHttpTransport,
+        sleep: async () => {},
+      });
+      let nativeErr: unknown;
+      try {
+        await nativeClient.synthesize(
+          { mode: 'mimo_preset', text: '原生超时码测试', presetVoice: '白桦', priority: 'batch' },
+          input.settings.mimo,
+        );
+      } catch (error) {
+        nativeErr = error;
+      }
+      expect(nativeErr).toBeInstanceOf(MimoNetworkError);
+      expect((nativeErr as MimoNetworkError).kind).toBe('timeout');
+      expect(classifyIdleCacheError(nativeErr, 5)).toEqual({ reason: 'timeout' });
+    } finally {
+      resetNativeSlotsForTest();
+      if (prevCapacitor === undefined) {
+        Reflect.deleteProperty(globalThis, 'Capacitor');
+      } else {
+        (globalThis as { Capacitor?: unknown }).Capacitor = prevCapacitor;
+      }
+    }
   });
 });

@@ -1301,6 +1301,10 @@ export async function annotateChapter(
 ): Promise<AnnotationResult> {
   const url = llmEndpoint(settings.baseUrl);
   const capKey = capabilityKey(settings.model, url);
+  // 精标模式会逐句输出旁白 tag/hint，响应体积约为普通模式的 2 倍：
+  // 单独记录精标/普通两种模式的安全批上限，且精标默认 40 句起跑，避免每次多撞两次截断墙。
+  const batchCapKey = `${capKey}|${input.detailedDirecting ? 'detail' : 'lite'}`;
+  const defaultBatchSize = input.detailedDirecting ? 40 : 80;
   const explicitBatch = input.batchSize != null ? Math.max(1, input.batchSize) : null;
   const omitPlainNarrator = !input.detailedDirecting && Array.isArray(input.lineIsDialogue);
   const known = [...input.knownNames];
@@ -1346,9 +1350,9 @@ export async function annotateChapter(
 
   const recordSafeBatchCap = (failedSize: number): void => {
     const nextCap = Math.max(MIN_SPLIT_BATCH_SIZE, Math.floor(failedSize / 2));
-    const prevCap = adaptiveBatchCaps.get(capKey);
+    const prevCap = adaptiveBatchCaps.get(batchCapKey);
     if (prevCap === undefined || nextCap < prevCap) {
-      adaptiveBatchCaps.set(capKey, nextCap);
+      adaptiveBatchCaps.set(batchCapKey, nextCap);
     }
   };
 
@@ -1389,47 +1393,15 @@ export async function annotateChapter(
     const truncated = response.finishReason === 'length';
     const rawObj = truncated ? null : extractJsonObject(response.content);
     const validSchema = rawObj !== null && isValidAnnotationSchema(rawObj);
-    let normalized = validSchema ? normalizeAnnotation(rawObj, input.lines.length, known) : null;
+    const normalized = validSchema ? normalizeAnnotation(rawObj, input.lines.length, known) : null;
 
-    // 兼容非首批次（start > 0）中模型误将行号从 0 重新编号（0..slice.length-1）的情况：
-    // 仅当本批范围内命中 0 条、全部返回行号都落在 [0, slice.length) 且与本批对白位置明确对齐时才平移 +start，
-    // 绝不对 1-based 或歧义偏移做盲目猜测。
-    if (normalized && start > 0 && normalized.lines.length > 0) {
-      const inRangeBefore = normalized.lines.filter((l) => l.i >= start && l.i < end).length;
-      const allWithinLocal = normalized.lines.every((l) => l.i >= 0 && l.i < slice.length);
-      if (inRangeBefore === 0 && allWithinLocal) {
-        const hasZero = normalized.lines.some((l) => l.i === 0);
-        let canRemapZeroBased = false;
-        let zeroHits = 0;
-        if (sliceIsDialogue && batchDialogueCount > 0) {
-          zeroHits = normalized.lines.filter(
-            (l) => Boolean(sliceIsDialogue[l.i]) && !Boolean(sliceManual?.[l.i]),
-          ).length;
-          const oneHits = normalized.lines.filter(
-            (l) => l.i >= 1 && Boolean(sliceIsDialogue[l.i - 1]) && !Boolean(sliceManual?.[l.i - 1]),
-          ).length;
-          canRemapZeroBased =
-            zeroHits > 0 &&
-            zeroHits > oneHits &&
-            (hasZero || zeroHits >= Math.ceil(batchDialogueCount * 0.5));
-        } else {
-          canRemapZeroBased = hasZero && normalized.lines.length >= Math.min(2, slice.length);
-        }
-        if (canRemapZeroBased) {
-          normalized = {
-            ...normalized,
-            lines: normalized.lines.map((l) => ({ ...l, i: l.i + start })),
-          };
-          logDiag('info', 'ai.annotate.remapped_relative_indices', {
-            model: settings.model,
-            batchStart: start,
-            batchSize: slice.length,
-            count: normalized.lines.length,
-            zeroHits,
-          });
-        }
-      }
-    }
+    const inRangeLinesCount = normalized
+      ? normalized.lines.filter((l) => l.i >= start && l.i < end).length
+      : 0;
+    // 若模型回传了非本批范围的行号（例如误从 0 重编号或回吐上一批旧行号），
+    // 绝不盲目平移以免把上一批角色张冠李戴贴到本批；走严格重试 + 定向对白补试，仍无归属则保留原说话人并标部分解析。
+    const allOutOfRange =
+      normalized !== null && normalized.lines.length > 0 && inRangeLinesCount === 0;
 
     // 校验有待归属对白的批次不能返回 0 条对白（防止 `{"lines":[]}` 把有对白的批次静默当成功）
     const returnedBatchDialogues =
@@ -1445,7 +1417,7 @@ export async function annotateChapter(
     const droppedAllDialogues =
       normalized !== null && batchDialogueCount > 0 && returnedBatchDialogues === 0;
 
-    if (!normalized || droppedAllDialogues) {
+    if (!normalized || droppedAllDialogues || allOutOfRange) {
       const errorKind = truncated
         ? response.content.trim()
           ? 'truncated'
@@ -1454,16 +1426,15 @@ export async function annotateChapter(
           ? 'invalid_json'
           : !validSchema
             ? 'invalid_schema'
-            : 'missing_dialogues';
+            : allOutOfRange
+              ? 'out_of_range_indices'
+              : 'missing_dialogues';
 
       const rawLinesCount =
         rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj) && Array.isArray((rawObj as { lines?: unknown }).lines)
           ? ((rawObj as { lines: unknown[] }).lines.length)
           : 0;
       const normalizedLinesCount = normalized?.lines.length ?? 0;
-      const inRangeLinesCount = normalized
-        ? normalized.lines.filter((l) => l.i >= start && l.i < end).length
-        : 0;
       const minLineIndex =
         normalized && normalized.lines.length > 0 ? normalized.lines[0].i : undefined;
       const maxLineIndex =
@@ -1515,8 +1486,9 @@ export async function annotateChapter(
         return;
       }
 
-      // 仅对白全漏（但返回了合法结构）：允许以「部分解析」落盘，不丢弃角色与其他批次结果
-      if (droppedAllDialogues && normalized) {
+      // 仅对白全漏或行号越批（但返回了合法结构）：允许以「部分解析」继续走后续定向补试，
+      // acceptBatchResult 会严格过滤非 [start, end) 行，绝不把错位行号贴到本批。
+      if ((droppedAllDialogues || allOutOfRange) && normalized) {
         acceptBatchResult(normalized, start, end);
         return;
       }
@@ -1534,7 +1506,7 @@ export async function annotateChapter(
 
   let cursor = 0;
   while (cursor < input.lines.length) {
-    const step = explicitBatch ?? (adaptiveBatchCaps.get(capKey) ?? 80);
+    const step = explicitBatch ?? (adaptiveBatchCaps.get(batchCapKey) ?? defaultBatchSize);
     const end = Math.min(input.lines.length, cursor + Math.max(1, step));
     await processBatch(cursor, end, 0, false);
     cursor = end;

@@ -742,7 +742,7 @@ describe('annotateChapter 长章分批', () => {
     expect(omittedDialogueCount).toBe(0);
   });
 
-  it('非首批次（batchStart > 0）Prompt 动态标明行号范围；模型误回 0-based 相对行号时安全自动恢复', async () => {
+  it('非首批次（batchStart > 0）动态标明行号范围；若模型回传上一批旧行号绝不盲目平移，改走补试或标部分解析', async () => {
     const msgs = buildAnnotationMessages({
       lines: ['旁白行', '对白行'],
       knownNames: ['乔南'],
@@ -755,21 +755,42 @@ describe('annotateChapter 长章分批', () => {
     expect(userMsg).toContain('范围 40–41');
     expect(userMsg).toContain('切勿从 0 重新编号');
 
-    // 80 句按 40+40 分批：第 2 批（40..79）模拟模型返回相对行号 0..39
-    const lines = Array.from({ length: 80 }, (_, i) => (i % 3 === 1 ? `「第${i}句对白」` : `第${i}句旁白`));
-    const lineIsDialogue = lines.map((_, i) => i % 3 === 1);
-    let calls = 0;
+    // 模拟两批对白位置完全相同（0,2 与 4,6）：
+    // 第 2 批（4..7）模型错误回传了第 1 批的旧行号 0、2（角色为「上批角色」），补试也未返回 4、6。
+    // 系统绝不能把 0、2 盲目平移为 4、6 把「上批角色」张冠李戴贴到第 2 批，必须标为 partial 并列出漏标 [4, 6]。
+    const lines = [
+      '「上批对白0」', '旁白1', '「上批对白2」', '旁白3',
+      '「本批对白4」', '旁白5', '「本批对白6」', '旁白7',
+    ];
+    const lineIsDialogue = [true, false, true, false, true, false, true, false];
     const transport = async (req: HttpRequest): Promise<HttpResponse> => {
-      calls += 1;
       const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
       const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
       const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
       const batchStart = nums[0] ?? 0;
-      const out = nums.map((globalIdx, localIdx) => ({
-        // 故意在第 2 批返回 0-based 相对行号（0..39），复现 Agnes 非首批次行为
-        i: batchStart > 0 ? localIdx : globalIdx,
-        speaker: lineIsDialogue[globalIdx] ? '沐想想' : '旁白',
-      }));
+      if (batchStart === 0) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    characters: [{ name: '上批角色', gender: 'male' }],
+                    lines: [
+                      { i: 0, speaker: '上批角色' },
+                      { i: 2, speaker: '上批角色' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      // 第 2 批及补试均错误回传 0、2（不属于 4..7）
       return {
         status: 200,
         headers: {},
@@ -779,8 +800,11 @@ describe('annotateChapter 长章分批', () => {
               finish_reason: 'stop',
               message: {
                 content: JSON.stringify({
-                  characters: [{ name: '沐想想', gender: 'female' }],
-                  lines: out,
+                  characters: [],
+                  lines: [
+                    { i: 0, speaker: '上批角色' },
+                    { i: 2, speaker: '上批角色' },
+                  ],
                 }),
               },
             },
@@ -791,18 +815,75 @@ describe('annotateChapter 长章分批', () => {
 
     const res = await annotateChapter(
       llm,
-      { lines, lineIsDialogue, knownNames: [], detailedDirecting: false, batchSize: 40 },
+      { lines, lineIsDialogue, knownNames: [], detailedDirecting: false, batchSize: 4 },
       { transport },
     );
 
-    expect(calls).toBe(2);
-    expect(res.partial).toBe(false);
-    expect(res.omittedDialogueIndices).toEqual([]);
-    expect(res.lines.find((l) => l.i === 40)).toMatchObject({ speaker: '沐想想' });
-    expect(res.lines.find((l) => l.i === 41)).toMatchObject({ speaker: '旁白' });
-    expect(res.lines.find((l) => l.i === 43)).toMatchObject({ speaker: '沐想想' });
-    const remapDiag = getDiagnostics().find((d) => d.event === 'ai.annotate.remapped_relative_indices');
-    expect(remapDiag?.detail).toMatchObject({ batchStart: 40, batchSize: 40, count: 40 });
+    expect(res.lines.find((l) => l.i === 4)).toBeUndefined();
+    expect(res.lines.find((l) => l.i === 6)).toBeUndefined();
+    expect(res.partial).toBe(true);
+    expect(res.omittedDialogueIndices).toEqual([4, 6]);
+    const diag = getDiagnostics().find((d) => d.event === 'ai.annotate.parse_failed');
+    expect(diag?.detail).toMatchObject({
+      errorKind: 'out_of_range_indices',
+      batchStart: 4,
+      rawLinesCount: 2,
+      inRangeLinesCount: 0,
+      minLineIndex: 0,
+      maxLineIndex: 2,
+    });
+  });
+
+  it('精标模式默认以 40 句起跑，且与普通模式的自适应批大小上限互相独立', async () => {
+    const lines = Array.from({ length: 80 }, (_, i) => `第${i}句内容`);
+    const detailBatches: number[] = [];
+    const liteBatches: number[] = [];
+    const makeTransport = (bucket: number[]) => async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      bucket.push(nums.length);
+      if (bucket === detailBatches && nums.length > 20) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '{"lines":[{' } }] }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: nums.map((i) => ({ i, speaker: '旁白' })),
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: true },
+      { transport: makeTransport(detailBatches) },
+    );
+    // 精标从 40 起跑（不先撞 80 墙），截断折半到 20 后稳定走 20
+    expect(detailBatches).toEqual([40, 20, 20, 20, 20]);
+
+    // 切回普通模式不受精标 20 上限拖累，仍以 80 起跑
+    await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: false },
+      { transport: makeTransport(liteBatches) },
+    );
+    expect(liteBatches).toEqual([80]);
   });
 
   it('行号不匹配时 parse_failed 记录纯数字与字段名诊断（不含正文），且不误把空串 i 当作行 0', async () => {
@@ -868,7 +949,7 @@ describe('annotateChapter 长章分批', () => {
     expect(res.partial).toBe(true);
     const diag = getDiagnostics().find((d) => d.event === 'ai.annotate.parse_failed');
     expect(diag?.detail).toMatchObject({
-      errorKind: 'missing_dialogues',
+      errorKind: 'out_of_range_indices',
       batchStart: 40,
       rawLinesCount: 3,
       normalizedLinesCount: 3,
