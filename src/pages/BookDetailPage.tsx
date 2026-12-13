@@ -392,7 +392,8 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                       disabled={aiBusy}
                       onClick={runResumeReparse}
                     >
-                      继续本轮{bookPendingReparse.detailedDirecting ? '精标' : '普通'}重跑（剩{' '}
+                      继续本轮{bookPendingReparse.detailedDirecting ? '精标' : '普通'}
+                      {bookPendingReparse.kind === 'parse' ? '解析' : '重跑'}（剩{' '}
                       {bookPendingReparse.remainingChapterIds.length} 章）
                     </button>
                     {!aiRunning ? (
@@ -401,28 +402,41 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                         class="btn btn--ghost btn--sm"
                         disabled={aiBusy}
                         onClick={() => {
+                          const label = bookPendingReparse.kind === 'parse' ? '本轮解析' : '本轮重跑';
                           void discardPendingBookReparse(book.id).then(() =>
-                            showToast('已放弃本轮重跑断点', 'info'),
+                            showToast(`已放弃${label}断点`, 'info'),
                           );
                         }}
                       >
-                        放弃本轮重跑
+                        放弃{bookPendingReparse.kind === 'parse' ? '本轮解析' : '本轮重跑'}
                       </button>
                     ) : null}
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    class="btn btn--ghost btn--sm"
-                    disabled={aiBusy || chapters.length === 0}
-                    onClick={() => runAnnotateAll(unparsedCount === 0)}
-                  >
-                    {unparsedCount === 0 && chapters.length > 0
-                      ? '重跑全书解析'
-                      : book.aiParsedChapters > 0 && unparsedCount < chapters.length
-                        ? `继续解析剩余 ${unparsedCount} 章`
-                        : 'AI 解析全书'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      class="btn btn--ghost btn--sm"
+                      disabled={aiBusy || chapters.length === 0}
+                      onClick={() => runAnnotateAll(unparsedCount === 0)}
+                    >
+                      {unparsedCount === 0 && chapters.length > 0
+                        ? '重跑全书解析'
+                        : book.aiParsedChapters > 0 && unparsedCount < chapters.length
+                          ? `继续解析剩余 ${unparsedCount} 章`
+                          : 'AI 解析全书'}
+                    </button>
+                    {book.aiParsedChapters > 0 && unparsedCount > 0 && unparsedCount < chapters.length ? (
+                      <button
+                        type="button"
+                        class="btn btn--ghost btn--sm"
+                        disabled={aiBusy}
+                        onClick={() => runAnnotateAll(true)}
+                      >
+                        重跑全书解析
+                      </button>
+                    ) : null}
+                  </>
                 )}
                 <button
                   type="button"
@@ -458,7 +472,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 <span>
                   精标导演模式（逐句填语气/动作，会打散旁白合并省流
                   {bookPendingReparse
-                    ? `；本轮重跑已锁定为${bookPendingReparse.detailedDirecting ? '精标' : '普通'}模式，放弃重跑后可切换`
+                    ? `；本轮${bookPendingReparse.kind === 'parse' ? '解析' : '重跑'}已锁定为${bookPendingReparse.detailedDirecting ? '精标' : '普通'}模式，放弃本轮后可切换`
                     : ''}
                   ）
                 </span>

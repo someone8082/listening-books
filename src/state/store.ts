@@ -334,8 +334,15 @@ export async function selectChapter(index: number): Promise<void> {
   try {
     await enqueueProgressWrite(async () => {
       await updateReadingProgress(activeBookId, index, 0);
-      const book = await getBook(activeBookId);
-      if (book) appStore.set((prev) => ({ ...prev, activeBook: book }));
+      appStore.set((prev) => {
+        const book = prev.activeBook;
+        if (!book || book.id !== activeBookId) return prev;
+        if (book.lastChapterIndex === index && book.lastLineIndex === 0) return prev;
+        return {
+          ...prev,
+          activeBook: { ...book, lastChapterIndex: index, lastLineIndex: 0 },
+        };
+      });
     });
     await refreshBooks();
   } catch {

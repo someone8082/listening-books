@@ -254,10 +254,12 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
       });
 
       const savedPending = await getBookPendingReparse(options.bookId);
+      const satisfiesPendingMode =
+        savedPending !== null &&
+        (savedPending.detailedDirecting === detailedDirecting ||
+          (savedPending.kind === 'parse' && !savedPending.detailedDirecting && detailedDirecting));
       const chapterReparseCommit: ReparseChapterCommit | undefined =
-        savedPending &&
-        savedPending.detailedDirecting === detailedDirecting &&
-        savedPending.remainingChapterIds.includes(chapter.id)
+        savedPending && satisfiesPendingMode && savedPending.remainingChapterIds.includes(chapter.id)
           ? { currentPending: savedPending, chapterId: chapter.id }
           : undefined;
 
@@ -393,14 +395,15 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
   const boundLlm = captureBoundLlm();
   if (!boundLlm) return Promise.resolve();
 
-  const isReparse = Boolean(options.forceReparseAll || options.resumeReparse);
   const controller = new AbortController();
   const promise = (async () => {
     let detailedDirecting = options.detailedDirecting ?? aiDetailedDirectingStore.get();
+    let roundKind: 'parse' | 'reparse' = options.forceReparseAll ? 'reparse' : 'parse';
+    let isReparse = roundKind === 'reparse';
     let completed = 0;
     let attempted = 0;
     let baseCompleted = 0;
-    let totalInReparseRound = 0;
+    let totalInRound = 0;
     let partialChapters = 0;
     let skippedChapters = 0;
     let totalTargets = 0;
@@ -423,22 +426,28 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
       if (options.resumeReparse) {
         const saved = await getBookPendingReparse(options.bookId);
         if (!saved) {
-          showToast('本书没有可继续的重跑断点', 'info');
+          showToast('本书没有可继续的解析断点', 'info');
           return;
         }
-        // P2：续跑严格沿用本轮断点保存的 detailedDirecting，并同步回显界面勾选框，避免重启后退化为普通模式
+        // P2：续跑严格沿用本轮断点保存的 kind 与 detailedDirecting，并同步回显界面勾选框，避免重启后退化为普通模式
+        roundKind = saved.kind ?? 'reparse';
+        isReparse = roundKind === 'reparse';
         detailedDirecting = saved.detailedDirecting;
         setAiDetailedDirecting(detailedDirecting);
         targetChapterIds = saved.remainingChapterIds.filter((id) => chapterIdSet.has(id));
         baseCompleted = saved.completedChapters;
-        totalInReparseRound = Math.max(saved.totalChapters, baseCompleted + targetChapterIds.length);
+        totalInRound = Math.max(saved.totalChapters, baseCompleted + targetChapterIds.length);
         skippedChapters = Math.max(0, bookChapterCount - targetChapterIds.length);
       } else if (options.forceReparseAll) {
+        roundKind = 'reparse';
+        isReparse = true;
         targetChapterIds = initialChapters.map((c) => c.id);
         baseCompleted = 0;
-        totalInReparseRound = targetChapterIds.length;
+        totalInRound = targetChapterIds.length;
         skippedChapters = 0;
       } else {
+        roundKind = 'parse';
+        isReparse = false;
         for (const ch of initialChapters) {
           const isComplete = Boolean(ch.aiAnnotated) && ch.aiAnnotationStatus !== 'partial';
           if (isComplete) {
@@ -447,13 +456,15 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
             targetChapterIds.push(ch.id);
           }
         }
+        baseCompleted = 0;
+        totalInRound = targetChapterIds.length;
       }
 
       totalTargets = targetChapterIds.length;
       remainingIds = [...targetChapterIds];
 
       if (totalTargets === 0) {
-        if (isReparse) await setBookPendingReparse(options.bookId, null);
+        await setBookPendingReparse(options.bookId, null);
         const msg = `全书 ${bookChapterCount} 章均已解析完成`;
         aiAnnotationProgress.set({
           status: 'done',
@@ -476,19 +487,19 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         return;
       }
 
-      // 启动新重跑前把完整断点落入该书的 IndexedDB Book 记录（每章完成时再与章节数据同事务推进）
-      if (isReparse) {
-        const persisted = await setBookPendingReparse(options.bookId, {
-          remainingChapterIds: [...remainingIds],
-          totalChapters: totalInReparseRound,
-          completedChapters: baseCompleted,
-          detailedDirecting,
-          updatedAt: Date.now(),
-        });
-        if (!persisted) {
-          controller.abort('书籍已删除');
-          return;
-        }
+      // 无论是「增量解析全书」还是「全量重跑全书」，启动前都先把本轮断点与精标模式落入该书的 IndexedDB Book 记录：
+      // 即使第 1 章尚未完成就被切后台/强退重启，重进后依然保留本轮模式与剩余章节队列。
+      const persisted = await setBookPendingReparse(options.bookId, {
+        kind: roundKind,
+        remainingChapterIds: [...remainingIds],
+        totalChapters: totalInRound,
+        completedChapters: baseCompleted,
+        detailedDirecting,
+        updatedAt: Date.now(),
+      });
+      if (!persisted) {
+        controller.abort('书籍已删除');
+        return;
       }
 
       logDiag('info', 'ai.annotate.book_start', {
@@ -496,9 +507,14 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         targets: totalTargets,
         skipped: skippedChapters,
         total: bookChapterCount,
+        kind: roundKind,
         reparse: isReparse,
+        resumed: Boolean(options.resumeReparse),
         detailed: detailedDirecting,
       });
+
+      const roundLabel = isReparse ? '本轮重跑' : '本轮解析';
+      const resumeBtnLabel = `继续本轮${detailedDirecting ? '精标' : '普通'}${isReparse ? '重跑' : '解析'}`;
 
       for (const chapterId of targetChapterIds) {
         if (controller.signal.aborted) break;
@@ -506,9 +522,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         // P1：启动时已绑定 LLM 端点/模型/Key，若期间用户改了设置则暂停并等待确认，绝不自动把书稿发往新端点
         if (hasLlmConfigChanged(boundLlm, appStore.get().settings.llm)) {
           const remainingCount = remainingIds.length;
-          const modeLabel = detailedDirecting ? '精标' : '普通';
-          const resumeHint = isReparse ? `继续本轮${modeLabel}重跑` : '继续解析';
-          const msg = `检测到 AI 模型/端点设置已变更，已暂停${isReparse ? '本轮重跑' : '全书解析'}（本轮已保存 ${completed} 章，剩余 ${remainingCount} 章）；如需改用新配置继续，请点击「${resumeHint}」。`;
+          const msg = `检测到 AI 模型/端点设置已变更，已暂停${roundLabel}（本轮已保存 ${completed} 章，剩余 ${remainingCount} 章）；如需改用新配置继续，请点击「${resumeBtnLabel}」。`;
           aiAnnotationProgress.set({
             status: 'paused',
             mode: 'book',
@@ -540,27 +554,26 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         const chapter = chIdx >= 0 ? liveChapters[chIdx] : undefined;
         if (!chapter) {
           remainingIds = remainingIds.filter((id) => id !== chapterId);
-          if (isReparse) {
-            await setBookPendingReparse(
-              options.bookId,
-              remainingIds.length > 0
-                ? {
-                    remainingChapterIds: [...remainingIds],
-                    totalChapters: totalInReparseRound,
-                    completedChapters: baseCompleted + completed,
-                    detailedDirecting,
-                    updatedAt: Date.now(),
-                  }
-                : null,
-            );
-          }
+          await setBookPendingReparse(
+            options.bookId,
+            remainingIds.length > 0
+              ? {
+                  kind: roundKind,
+                  remainingChapterIds: [...remainingIds],
+                  totalChapters: totalInRound,
+                  completedChapters: baseCompleted + completed,
+                  detailedDirecting,
+                  updatedAt: Date.now(),
+                }
+              : null,
+          );
           continue;
         }
 
         currentChapterNumber = chIdx + 1;
         currentChapterTitle = chapter.title;
         // 非重跑全书续跑时，对上次精标漏行的章节自动复用精标模式，
-        // 避免重启后精标框默认关闭导致普通模式空回包把漏标章误记为 complete。
+        // 避免普通模式下空回包把此前精标漏标章误记为 complete。
         const chapterDetailed = isReparse
           ? detailedDirecting
           : detailedDirecting || shouldRetryChapterDetailed(chapter);
@@ -588,20 +601,19 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           message: `AI ${isReparse ? '重跑' : '解析'}第 ${currentChapterNumber}/${bookChapterCount} 章（本轮 ${attempted + 1}/${totalTargets}）${skipNote}…`,
         });
 
-        // 仅当本章完整解析（!partial）时才在同事务内从重跑待办移除；
+        // 仅当本章完整解析（!partial）时才在同事务内从断点待办移除；
         // 部分解析结果照常落盘供播放，但保留在 remainingIds 中供下次续跑沿用本轮模式重试。
-        const reparseCommit: ReparseChapterCommit | undefined = isReparse
-          ? {
-              currentPending: {
-                remainingChapterIds: [...remainingIds],
-                totalChapters: totalInReparseRound,
-                completedChapters: baseCompleted + completed,
-                detailedDirecting,
-                updatedAt: Date.now(),
-              },
-              chapterId,
-            }
-          : undefined;
+        const reparseCommit: ReparseChapterCommit = {
+          currentPending: {
+            kind: roundKind,
+            remainingChapterIds: [...remainingIds],
+            totalChapters: totalInRound,
+            completedChapters: baseCompleted + completed,
+            detailedDirecting,
+            updatedAt: Date.now(),
+          },
+          chapterId,
+        };
 
         const outcome = await runSingleChapter(
           options.bookId,
@@ -631,8 +643,8 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         const msg = deleted
           ? '书籍已删除，已终止全书解析'
           : completed > 0
-            ? `已停止${isReparse ? '本轮重跑' : '全书解析'}（本轮已保存 ${completed} 章，剩余 ${remainingCount} 章下次可续跑）`
-            : `已取消${isReparse ? '本轮重跑' : '全书解析'}`;
+            ? `已停止${roundLabel}（本轮已保存 ${completed} 章，剩余 ${remainingCount} 章下次可续跑）`
+            : `已取消${roundLabel}`;
         aiAnnotationProgress.set({
           status: 'cancelled',
           mode: 'book',
@@ -656,12 +668,10 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
 
       const msg =
         partialChapters > 0
-          ? isReparse
-            ? `本轮重跑结束（完整 ${completed} 章，${partialChapters} 章未完整已保留在重跑待办中，可点击「继续本轮${detailedDirecting ? '精标' : '普通'}重跑」重试）`
-            : `本轮 ${attempted} 章处理结束，其中 ${partialChapters} 章未完整解析（已保留原数据，可续跑或单章重试）`
+          ? `${roundLabel}结束（完整 ${completed} 章，${partialChapters} 章未完整已保留在待办中，可点击「${resumeBtnLabel}」重试）`
           : isReparse && baseCompleted > 0
             ? `已续跑完成本轮剩余 ${completed} 章重跑（全书共 ${bookChapterCount} 章）`
-            : skippedChapters > 0 && !isReparse
+            : !isReparse && (skippedChapters > 0 || baseCompleted > 0)
               ? `已续跑完成剩余 ${completed} 章（全书共 ${bookChapterCount} 章）`
               : `已解析全书 ${completed} 章`;
       aiAnnotationProgress.set({
@@ -678,7 +688,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         currentChapterNumber,
         currentChapterTitle,
         bookChapterCount,
-        remainingChapterIds: isReparse ? [...remainingIds] : [],
+        remainingChapterIds: [...remainingIds],
         message: msg,
       });
       showToast(msg, partialChapters > 0 ? 'info' : 'success');

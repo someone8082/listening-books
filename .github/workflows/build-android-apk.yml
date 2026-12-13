@@ -72,6 +72,10 @@ jobs:
         run: npm test
 
       - name: Build web assets
+        env:
+          QINGGU_VERSION_CODE: ${{ github.run_number }}
+          QINGGU_VERSION_NAME: 1.0.${{ github.run_number }}
+          QINGGU_GIT_SHA: ${{ github.sha }}
         run: npm run build
 
       - name: Sync Capacitor Android project

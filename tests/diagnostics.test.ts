@@ -72,6 +72,7 @@ describe('诊断日志脱敏', () => {
     const text = formatDiagnostics();
 
     expect(text).toContain('player.speak.failed');
+    expect(text).toContain('版本：');
     expect(text).toContain('平台：');
     expect(text).not.toContain('sk-should-never-appear');
     expect(text).not.toContain('abcdefghijkl');

@@ -1,8 +1,41 @@
 /// <reference types="vitest" />
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { defineConfig, type Plugin } from 'vite';
 import preact from '@preact/preset-vite';
+
+function resolveBuildMetadata(): { version: string; build: string; commit: string } {
+  let pkgVersion = '0.1.0';
+  try {
+    const raw = readFileSync(new URL('./package.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      pkgVersion = parsed.version.trim();
+    }
+  } catch {
+    // 忽略读取异常，回退默认版本号
+  }
+
+  const version = process.env.QINGGU_VERSION_NAME?.trim() || pkgVersion;
+  const build = process.env.QINGGU_VERSION_CODE?.trim() || 'dev';
+
+  let commit = process.env.QINGGU_GIT_SHA?.trim().slice(0, 7) || '';
+  if (!commit) {
+    try {
+      commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      commit = 'local';
+    }
+  }
+  return { version, build, commit: commit || 'local' };
+}
+
+const buildMeta = resolveBuildMetadata();
 
 // vitest / vite-node 会往 os.tmpdir() 写 SSR 缓存，统一重定向到项目内 tmp/
 const tmpDir = fileURLToPath(new URL('./tmp', import.meta.url));
@@ -88,6 +121,11 @@ function localCorsProxyPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [preact(), localCorsProxyPlugin()],
+  define: {
+    __APP_VERSION__: JSON.stringify(buildMeta.version),
+    __APP_BUILD__: JSON.stringify(buildMeta.build),
+    __APP_COMMIT__: JSON.stringify(buildMeta.commit),
+  },
   // Capacitor 默认以 https://localhost 提供页面，相对路径同时兼容本地预览与打包产物
   base: './',
   // 缓存统一写入项目内 tmp/，不外溢到系统临时目录（AGENTS.md §1.3）

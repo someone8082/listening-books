@@ -4,6 +4,7 @@ import {
   aiAnnotationProgress,
   aiDetailedDirectingStore,
   cancelAiAnnotation,
+  discardPendingBookReparse,
   getBookPendingReparse,
   resetAiAnnotationForTest,
   resumeBookReparse,
@@ -17,6 +18,7 @@ import {
   applyAnnotation,
   openBook,
   removeBook,
+  selectChapter,
   setBookPendingReparse,
   setCastMode,
 } from '../src/state/store';
@@ -1011,7 +1013,7 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
     await putCharacter(makeNarratorCharacter('book-first-detailed'));
     await openBook('book-first-detailed');
 
-    // 1) 首次全书精标（无重跑断点）：只返回第 0 句，漏第 1 句 → 标 partial 且 aiOmittedDetailed: 1
+    // 1) 首次全书精标产生部分解析：同时落盘 kind: 'parse' 精标断点
     await startAnnotateBook({
       bookId: 'book-first-detailed',
       bookTitle: '首次精标续跑测试',
@@ -1036,13 +1038,19 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
         }),
       },
     });
-    expect(await getBookPendingReparse('book-first-detailed')).toBeNull();
+    expect(await getBookPendingReparse('book-first-detailed')).toMatchObject({
+      kind: 'parse',
+      remainingChapterIds: ['book-first-detailed:0'],
+      detailedDirecting: true,
+    });
     const afterFirst = (await listChapters('book-first-detailed'))[0];
     expect(afterFirst.aiAnnotated).toBe(false);
     expect(afterFirst.aiAnnotationStatus).toBe('partial');
     expect(afterFirst.aiOmittedDetailed).toBe(1);
 
-    // 2) 模拟重启（精标开关归默认关闭 false），走无断点的「继续解析」全书入口，收到 {"lines":[]}
+    // 2) 即使断点被放弃（或旧版数据没有断点），重启后精标开关归默认 false，走无断点的全书续跑入口收到 {"lines":[]}
+    await discardPendingBookReparse('book-first-detailed');
+    expect(await getBookPendingReparse('book-first-detailed')).toBeNull();
     resetAiAnnotationForTest();
     expect(aiDetailedDirectingStore.get()).toBe(false);
     await openBook('book-first-detailed');
@@ -1077,5 +1085,184 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
     expect(afterResume.aiAnnotated).toBe(false);
     expect(afterResume.aiAnnotationStatus).toBe('partial');
     expect(afterResume.aiOmittedDetailed).toBe(2);
+  });
+
+  it('部分已解析书籍开启精标增量解析，边切章播放边解析后中断重启：仍保留精标断点且续跑只跑剩余章', async () => {
+    const book = { ...makeBook('book-partial-inc', '反转人生回归测试', 3), aiParsedChapters: 1 };
+    const chapters = [
+      makeChapter('book-partial-inc', 0, {
+        aiAnnotated: true,
+        aiAnnotationStatus: 'complete',
+        lines: [
+          { id: 'book-partial-inc:0:0', index: 0, text: '第1章旁白。', isDialogue: false, speakerId: 'narrator' },
+          { id: 'book-partial-inc:0:1', index: 1, text: '「第1章对白！」', isDialogue: true, speakerId: 'narrator' },
+        ],
+      }),
+      makeChapter('book-partial-inc', 1, {
+        lines: [
+          { id: 'book-partial-inc:1:0', index: 0, text: '第2章旁白。', isDialogue: false, speakerId: 'narrator' },
+          { id: 'book-partial-inc:1:1', index: 1, text: '「第2章对白！」', isDialogue: true, speakerId: 'narrator' },
+        ],
+      }),
+      makeChapter('book-partial-inc', 2, {
+        lines: [
+          { id: 'book-partial-inc:2:0', index: 0, text: '第3章旁白。', isDialogue: false, speakerId: 'narrator' },
+          { id: 'book-partial-inc:2:1', index: 1, text: '「第3章对白！」', isDialogue: true, speakerId: 'narrator' },
+        ],
+      }),
+    ];
+    await saveBookWithChapters(book, chapters);
+    await putCharacter(makeNarratorCharacter('book-partial-inc'));
+    await openBook('book-partial-inc');
+
+    const sentChapters: Array<{ snippet: string; isDetailed: boolean }> = [];
+    let callCount = 0;
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      callCount += 1;
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const match = user.match(/第\d章对白/);
+      const isDetailed =
+        user.includes('可为关键情绪句补充 tag') && !user.includes('普通旁白不要填 tag/hint');
+      sentChapters.push({ snippet: match?.[0] ?? '', isDetailed });
+
+      // 第 2 章请求期间模拟用户切章播放（selectChapter + updateReadingProgress），随后第 3 章开始前取消（模拟强退中断）
+      if (callCount === 1) {
+        await selectChapter(0);
+        await updateReadingProgress('book-partial-inc', 0, 1);
+      } else if (callCount === 2) {
+        cancelAiAnnotation('book-partial-inc');
+        throw new DOMException('aborted', 'AbortError');
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '沐想想', gender: 'female' }],
+                  lines: [
+                    { i: 0, speaker: '旁白', tag: '(轻缓)' },
+                    { i: 1, speaker: '沐想想' },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    // 1) 在未全解析书籍上勾「精标模式」点「继续解析剩余 2 章」（forceReparseAll: false）
+    setAiDetailedDirecting(true);
+    await startAnnotateBook({
+      bookId: 'book-partial-inc',
+      bookTitle: '反转人生回归测试',
+      detailedDirecting: true,
+      forceReparseAll: false,
+      deps: { transport },
+    });
+
+    // 验证：第 2 章落盘且 selectChapter 未覆写 pendingReparse；中断后断点完整留存第 3 章且锁定精标模式
+    expect(appStore.get().activeBook?.pendingReparse).toMatchObject({
+      kind: 'parse',
+      remainingChapterIds: ['book-partial-inc:2'],
+      detailedDirecting: true,
+    });
+    expect(await getBookPendingReparse('book-partial-inc')).toMatchObject({
+      kind: 'parse',
+      remainingChapterIds: ['book-partial-inc:2'],
+      detailedDirecting: true,
+    });
+
+    // 2) 模拟退出重进（内存精标开关归 false）：重开本书后断点仍在，点继续只按精标模式跑第 3 章
+    resetAiAnnotationForTest();
+    expect(aiDetailedDirectingStore.get()).toBe(false);
+    await openBook('book-partial-inc');
+    expect(appStore.get().activeBook?.pendingReparse).toMatchObject({
+      kind: 'parse',
+      remainingChapterIds: ['book-partial-inc:2'],
+      detailedDirecting: true,
+    });
+
+    const resumeSent: Array<{ snippet: string; isDetailed: boolean }> = [];
+    await resumeBookReparse({
+      bookId: 'book-partial-inc',
+      bookTitle: '反转人生回归测试',
+      deps: {
+        transport: async (req: HttpRequest): Promise<HttpResponse> => {
+          const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+          const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+          const match = user.match(/第\d章对白/);
+          const isDetailed =
+            user.includes('可为关键情绪句补充 tag') && !user.includes('普通旁白不要填 tag/hint');
+          resumeSent.push({ snippet: match?.[0] ?? '', isDetailed });
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: JSON.stringify({
+                      characters: [{ name: '乔南', gender: 'male' }],
+                      lines: [
+                        { i: 0, speaker: '旁白', tag: '(平稳)' },
+                        { i: 1, speaker: '乔南' },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        },
+      },
+    });
+
+    expect(aiDetailedDirectingStore.get()).toBe(true);
+    expect(sentChapters.map((s) => s.snippet)).toEqual(['第2章对白', '第3章对白']);
+    expect(resumeSent).toEqual([{ snippet: '第3章对白', isDetailed: true }]);
+    expect(await getBookPendingReparse('book-partial-inc')).toBeNull();
+    expect(appStore.get().activeBook?.pendingReparse).toBeUndefined();
+    expect((await getBook('book-partial-inc'))?.aiParsedChapters).toBe(3);
+  });
+
+  it('增量全书精标在第 1 章尚未完成就被强退重启，断点与精标模式依然落盘保留', async () => {
+    await saveBookWithChapters(makeBook('book-zero-kill', '首章中断测试', 2), [
+      makeChapter('book-zero-kill', 0),
+      makeChapter('book-zero-kill', 1),
+    ]);
+    await putCharacter(makeNarratorCharacter('book-zero-kill'));
+    await openBook('book-zero-kill');
+
+    const abortTransport = (req: HttpRequest): Promise<HttpResponse> =>
+      new Promise((_, reject) => {
+        req.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
+          once: true,
+        });
+      });
+
+    const task = startAnnotateBook({
+      bookId: 'book-zero-kill',
+      bookTitle: '首章中断测试',
+      detailedDirecting: true,
+      deps: { transport: abortTransport },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    cancelAiAnnotation('book-zero-kill');
+    await task;
+
+    resetAiAnnotationForTest();
+    await openBook('book-zero-kill');
+    expect(appStore.get().activeBook?.pendingReparse).toMatchObject({
+      kind: 'parse',
+      remainingChapterIds: ['book-zero-kill:0', 'book-zero-kill:1'],
+      detailedDirecting: true,
+    });
   });
 });

@@ -7,6 +7,8 @@
  * - 只保留本机内存中的最近 N 条，不上传、不落盘
  */
 
+import { formatAppBuildLabel } from './buildInfo';
+
 export type DiagLevel = 'info' | 'warn' | 'error';
 
 export interface DiagEntry {
@@ -125,6 +127,7 @@ function stamp(at: number): string {
 export function formatDiagnostics(): string {
   const lines = [
     '# 轻咕听书 · 诊断日志（已脱敏，可安全分享）',
+    `版本：${formatAppBuildLabel()}`,
     `生成时间：${stamp(Date.now())}`,
     `平台：${typeof navigator === 'undefined' ? 'unknown' : maskPatterns(navigator.userAgent)}`,
     `条目数：${entries.length}`,

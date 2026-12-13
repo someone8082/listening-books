@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
+import { formatAppBuildLabel } from '../core/buildInfo';
 import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics';
 import { shareTextFile } from '../core/nativeExport';
 import { joinEndpoint } from '../core/httpClient';
@@ -1463,7 +1464,9 @@ export function SettingsPage() {
             </div>
           </div>
           <div class="input-with-btn">
-            <span class="field__hint">当前缓存 {getDiagnostics().length} 条运行记录</span>
+            <span class="field__hint">
+              版本 {formatAppBuildLabel()} · 当前缓存 {getDiagnostics().length} 条运行记录
+            </span>
             <button type="button" class="btn btn--ghost btn--sm" onClick={() => void exportDiagnostics()}>
               导出诊断日志
             </button>
