@@ -72,6 +72,33 @@ export interface RestoreBackupSummary {
   characters: number;
   clonedVoices: number;
   restoredApiKeys: boolean;
+  /** 不含 Key 备份跨端点恢复时被清空（未沿用旧设备 Key）的服务清单 */
+  clearedCrossOriginKeys: Array<'mimo' | 'llm' | 'customTts'>;
+}
+
+export interface RestoreBackupDeps {
+  importDb?: (snapshot: BackupDbSnapshot) => Promise<void>;
+  loadCurrentSettings?: () => AppSettings;
+  saveNextSettings?: (settings: AppSettings) => void;
+}
+
+/** 提取端点源（协议 + 小写主机 + 端口）；非法或空 URL 返回 null */
+function endpointOrigin(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}`;
+  } catch {
+    return null;
+  }
+}
+
+function isSameServiceOrigin(currentUrl: string, incomingUrl: string): boolean {
+  const a = endpointOrigin(currentUrl);
+  const b = endpointOrigin(incomingUrl);
+  return a !== null && b !== null && a === b;
 }
 
 function stripApiKeys(settings: AppSettings): AppSettings {
@@ -274,38 +301,71 @@ export async function createLocalBackup(options: ExportBackupOptions): Promise<s
   );
 }
 
-/** 恢复备份到本机；若备份不含 API Key，则保留本机当前已填的 Key 不被覆盖 */
+/**
+ * 恢复备份到本机：
+ * 1. 先写 IndexedDB，数据库写入成功后再落盘 settings，避免 DB 失败导致设置半边被污染。
+ * 2. 若备份不含 API Key，逐项比对服务端点：仅同源（协议+主机+端口一致）保留本机 Key；
+ *    跨端点一律清空，严禁把 A 厂商的 Key 配给 B 厂商端点。
+ */
 export async function restoreLocalBackup(
   rawText: string,
   passphrase = '',
+  deps: RestoreBackupDeps = {},
 ): Promise<RestoreBackupSummary> {
   const payload = await parseBackupFile(rawText, passphrase);
-  const current = loadSettings();
-  const nextSettings: AppSettings = payload.includesApiKeys
-    ? payload.settings
-    : {
-        ...payload.settings,
-        mimo: {
-          ...payload.settings.mimo,
-          apiKey: current.mimo.apiKey,
-        },
-        llm: {
-          ...payload.settings.llm,
-          apiKey: current.llm.apiKey,
-        },
-        customTts: {
-          ...payload.settings.customTts,
-          apiKey: current.customTts.apiKey,
-        },
-      };
+  const readSettings = deps.loadCurrentSettings ?? loadSettings;
+  const writeSettings = deps.saveNextSettings ?? saveSettings;
+  const writeDb = deps.importDb ?? importBackupDbSnapshot;
 
-  saveSettings(nextSettings);
-  await importBackupDbSnapshot(payload.db);
+  const current = readSettings();
+  const clearedCrossOriginKeys: RestoreBackupSummary['clearedCrossOriginKeys'] = [];
+
+  let nextSettings: AppSettings;
+  if (payload.includesApiKeys) {
+    nextSettings = payload.settings;
+  } else {
+    const keepMimoKey =
+      Boolean(current.mimo.apiKey.trim()) &&
+      isSameServiceOrigin(current.mimo.baseUrl, payload.settings.mimo.baseUrl);
+    if (current.mimo.apiKey.trim() && !keepMimoKey) clearedCrossOriginKeys.push('mimo');
+
+    const keepLlmKey =
+      Boolean(current.llm.apiKey.trim()) &&
+      isSameServiceOrigin(current.llm.baseUrl, payload.settings.llm.baseUrl);
+    if (current.llm.apiKey.trim() && !keepLlmKey) clearedCrossOriginKeys.push('llm');
+
+    const keepCustomKey =
+      Boolean(current.customTts.apiKey.trim()) &&
+      isSameServiceOrigin(current.customTts.baseUrl, payload.settings.customTts.baseUrl);
+    if (current.customTts.apiKey.trim() && !keepCustomKey) clearedCrossOriginKeys.push('customTts');
+
+    nextSettings = {
+      ...payload.settings,
+      mimo: {
+        ...payload.settings.mimo,
+        apiKey: keepMimoKey ? current.mimo.apiKey : '',
+      },
+      llm: {
+        ...payload.settings.llm,
+        apiKey: keepLlmKey ? current.llm.apiKey : '',
+      },
+      customTts: {
+        ...payload.settings.customTts,
+        apiKey: keepCustomKey ? current.customTts.apiKey : '',
+      },
+    };
+  }
+
+  // 先写数据库，成功后再覆盖本地设置，保证失败时原设置仍完整可用
+  await writeDb(payload.db);
+  writeSettings(nextSettings);
+
   return {
     books: payload.db.books.length,
     chapters: payload.db.chapters.length,
     characters: payload.db.characters.length,
     clonedVoices: payload.db.clonedVoices.length,
     restoredApiKeys: payload.includesApiKeys,
+    clearedCrossOriginKeys,
   };
 }

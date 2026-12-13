@@ -237,9 +237,14 @@ export function SettingsPage() {
       await loadStats();
       setPendingRestoreRaw(null);
       setRestorePassphrase('');
+      const crossTip =
+        summary.clearedCrossOriginKeys.length > 0
+          ? `；检测到端点变化（${summary.clearedCrossOriginKeys.join('/')}），对应 API Key 已清空请重填`
+          : '';
       showToast(
         `已恢复 ${summary.books} 本书、${summary.clonedVoices} 个音色` +
-          (summary.restoredApiKeys ? '（含加密 API Key）' : '（保留当前设备 Key）'),
+          (summary.restoredApiKeys ? '（含加密 API Key）' : '（同源 Key 已保留）') +
+          crossTip,
         'success',
       );
     } catch (error) {

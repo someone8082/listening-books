@@ -116,11 +116,69 @@ describe('本机备份与加密恢复', () => {
     });
 
     const summary = await restoreLocalBackup(raw);
-    expect(summary).toMatchObject({ books: 1, clonedVoices: 1, restoredApiKeys: false });
+    expect(summary).toMatchObject({
+      books: 1,
+      clonedVoices: 1,
+      restoredApiKeys: false,
+      clearedCrossOriginKeys: [],
+    });
     expect(loadSettings().mimo.apiKey).toBe('sk-existing-device-key');
     expect(loadSettings().globalDefaultPresetVoice).toBe('白桦');
     expect((await listBooks()).map((b) => b.title)).toEqual(['灯下长街']);
     expect((await listClonedVoices()).map((v) => v.name)).toEqual(['温柔女声']);
+  });
+
+  it('跨端点恢复不含 Key 的备份时清空对应本机 Key，避免将 Agnes Key 错发给其他厂商', async () => {
+    // 备份里记录的是 DeepSeek + 官方 MiMo + 自定义 TTS A
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      mimo: { ...DEFAULT_SETTINGS.mimo, baseUrl: 'https://api.xiaomimimo.com/v1', apiKey: 'sk-old-mimo' },
+      llm: { ...DEFAULT_SETTINGS.llm, provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-old-ds' },
+      customTts: { ...DEFAULT_SETTINGS.customTts, enabled: true, baseUrl: 'https://tts-a.example/v1', apiKey: 'sk-old-tts' },
+    });
+    const raw = await createLocalBackup({ includeApiKeys: false });
+
+    // 当前手机填的是 Agnes LLM + 同源官方 MiMo + 另一台自定义 TTS B
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      mimo: { ...DEFAULT_SETTINGS.mimo, baseUrl: 'https://api.xiaomimimo.com/v1/', apiKey: 'sk-phone-mimo' },
+      llm: { ...DEFAULT_SETTINGS.llm, provider: 'custom', baseUrl: 'https://api.agnes-ai.cn/v1', apiKey: 'sk-phone-agnes' },
+      customTts: { ...DEFAULT_SETTINGS.customTts, enabled: true, baseUrl: 'https://tts-b.example/v1', apiKey: 'sk-phone-tts-b' },
+    });
+
+    const summary = await restoreLocalBackup(raw);
+    const restored = loadSettings();
+    // MiMo 同源 → 保留；LLM（Agnes → DeepSeek）与 customTts（B → A）跨源 → 清空
+    expect(restored.mimo.apiKey).toBe('sk-phone-mimo');
+    expect(restored.llm.baseUrl).toBe('https://api.deepseek.com/v1');
+    expect(restored.llm.apiKey).toBe('');
+    expect(restored.customTts.baseUrl).toBe('https://tts-a.example/v1');
+    expect(restored.customTts.apiKey).toBe('');
+    expect(summary.clearedCrossOriginKeys).toEqual(['llm', 'customTts']);
+  });
+
+  it('数据库写入失败时原设置保持完整不变，不留半边脏状态', async () => {
+    await seedData();
+    const raw = await createLocalBackup({ includeApiKeys: true, passphrase: 'my-strong-passphrase' });
+
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      theme: 'light',
+      globalDefaultPresetVoice: '冰糖',
+      mimo: { ...DEFAULT_SETTINGS.mimo, apiKey: 'sk-current-intact' },
+    });
+
+    await expect(
+      restoreLocalBackup(raw, 'my-strong-passphrase', {
+        importDb: async () => {
+          throw new Error('IndexedDB QuotaExceededError');
+        },
+      }),
+    ).rejects.toThrow(/QuotaExceededError/);
+
+    expect(loadSettings().theme).toBe('light');
+    expect(loadSettings().globalDefaultPresetVoice).toBe('冰糖');
+    expect(loadSettings().mimo.apiKey).toBe('sk-current-intact');
   });
 
   it('包含 API Key 时强制要求至少 6 位加密口令，密文不含明文 Key，口令错误拒绝恢复', async () => {
