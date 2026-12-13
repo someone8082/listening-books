@@ -3,7 +3,14 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
+import type {
+  AppSettings,
+  Book,
+  BookPendingReparse,
+  Chapter,
+  CharacterProfile,
+  ClonedVoice,
+} from '../types/models';
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
 import type { RestoreBackupSummary } from '../core/backup';
@@ -32,6 +39,7 @@ import {
   putCharacter,
   putClonedVoice,
   saveBookWithChapters,
+  updateBookPendingReparse,
   updateReadingProgress,
 } from '../storage/db';
 import {
@@ -449,29 +457,54 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   return moved;
 }
 
+/** 原子写入或清理单本书的「重跑全书」断点，并同步到当前视图与书架列表 */
+export async function setBookPendingReparse(
+  bookId: string,
+  pendingReparse: BookPendingReparse | null,
+): Promise<Book | null> {
+  const updated = await updateBookPendingReparse(bookId, pendingReparse);
+  if (!updated) return null;
+  if (appStore.get().activeBookId === bookId) {
+    appStore.set((prev) => ({ ...prev, activeBook: updated }));
+  }
+  await refreshBooks();
+  return updated;
+}
+
 /**
  * 应用一章的 AI 标注：在内存中完成角色补建/合并与行号回填，
- * 随后在同一 IndexedDB 事务内原子校验书籍仍存在并一次性提交章节、角色与已解析章数。
+ * 随后在同一 IndexedDB 事务内原子校验书籍仍存在并一次性提交章节、角色、已解析章数与可选的重跑断点。
  * 若解析期间书籍已被删除，放弃全部写入并返回 bookDeleted: true，杜绝残留孤儿记录。
  */
 export async function applyAnnotation(
   bookId: string,
   chapterId: string,
   result: AnnotationResult,
+  pendingReparseUpdate?: BookPendingReparse | null,
 ): Promise<{
   partial: boolean;
   omittedDialogueCount: number;
+  omittedDetailedCount: number;
   incompleteDetailed?: boolean;
   bookDeleted?: boolean;
 }> {
   const existingBook = await getBook(bookId);
-  if (!existingBook) return { partial: false, omittedDialogueCount: 0, bookDeleted: true };
+  if (!existingBook) {
+    return { partial: false, omittedDialogueCount: 0, omittedDetailedCount: 0, bookDeleted: true };
+  }
 
   const state = appStore.get();
   const isSameActive = state.activeBookId === bookId;
   const bookChapters = isSameActive ? state.activeChapters : await listChapters(bookId);
   const chapter = bookChapters.find((c) => c.id === chapterId);
-  if (!chapter) return { partial: false, omittedDialogueCount: 0, bookDeleted: !(await getBook(bookId)) };
+  if (!chapter) {
+    return {
+      partial: false,
+      omittedDialogueCount: 0,
+      omittedDetailedCount: 0,
+      bookDeleted: !(await getBook(bookId)),
+    };
+  }
 
   const characters = isSameActive ? [...state.characters] : await listCharacters(bookId);
   const nameToId = new Map<string, string>();
@@ -548,15 +581,24 @@ export async function applyAnnotation(
     if (name && name !== '旁白' && !nameToId.has(name)) ensureCharacter(name);
   }
 
-  // 3) 按行号回填（区分手动指定、有意省略普通旁白、精标空回包与模型漏行）；
-  // 精标模式整批返回空结果时保留原台词数据并显式标为未完成（aiAnnotated: false），防止续跑误跳过。
+  // 3) 按行号回填（区分手动指定、有意省略普通旁白、精标逐行漏标与模型漏对白）；
+  // 精标模式漏标任意非手改行时保留漏标行的原有数据并标为未完成（aiAnnotated: false），防止续跑误跳过。
   const { lines, omittedDialogueCount } = applyAnnotationToLines(
     chapter.lines,
     result,
     nameToId,
     narratorId,
   );
-  const incompleteDetailed = Boolean(result.incompleteDetailed);
+  const returnedIndices = new Set(result.lines.map((l) => l.i));
+  let omittedDetailedCount = 0;
+  if (result.incompleteDetailed) {
+    for (let pos = 0; pos < chapter.lines.length; pos += 1) {
+      if (!chapter.lines[pos].manualSpeaker && !returnedIndices.has(pos)) {
+        omittedDetailedCount += 1;
+      }
+    }
+  }
+  const incompleteDetailed = omittedDetailedCount > 0;
   const partial = omittedDialogueCount > 0 || incompleteDetailed;
   const preserveOriginalLines = incompleteDetailed && result.lines.length === 0;
 
@@ -566,6 +608,7 @@ export async function applyAnnotation(
     aiAnnotated: !partial,
     aiAnnotationStatus: partial ? 'partial' : 'complete',
     aiOmittedDialogues: omittedDialogueCount,
+    aiOmittedDetailed: omittedDetailedCount,
   };
   const updatedChapters = bookChapters.map((c) => (c.id === chapterId ? nextChapter : c));
   const counts = computeSentenceCounts(updatedChapters, characters);
@@ -575,15 +618,17 @@ export async function applyAnnotation(
   }));
   const parsedCount = updatedChapters.filter((c) => c.aiAnnotated).length;
 
-  // 单事务原子校验书仍存在并提交章节/角色/书架计数：若并发删书已执行则零写入退出
+  // 单事务原子校验书仍存在并同步提交章节/角色/书架计数/本轮重跑断点：
+  // 绝不出现「章节已落盘但断点未推进」或「并发删书后残留孤儿记录」
   const committedBook = await commitChapterAnnotationIfBookExists(
     bookId,
     nextChapter,
     recountedCharacters,
     parsedCount,
+    pendingReparseUpdate,
   );
   if (!committedBook) {
-    return { partial: false, omittedDialogueCount: 0, bookDeleted: true };
+    return { partial: false, omittedDialogueCount: 0, omittedDetailedCount: 0, bookDeleted: true };
   }
 
   if (appStore.get().activeBookId === bookId) {
@@ -604,7 +649,13 @@ export async function applyAnnotation(
     loadChapter(nextChapter, lineIdx, { skipFlush: true });
     if (wasPlaying) play();
   }
-  return { partial, omittedDialogueCount, incompleteDetailed, bookDeleted: false };
+  return {
+    partial,
+    omittedDialogueCount,
+    omittedDetailedCount,
+    incompleteDetailed,
+    bookDeleted: false,
+  };
 }
 
 /** 应用「一键智能匹配音色」结果，返回改动角色数 */

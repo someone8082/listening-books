@@ -886,11 +886,11 @@ describe('annotateChapter 长章分批', () => {
     expect(liteBatches).toEqual([80]);
   });
 
-  it('P2：精标模式纯旁白章收到 {"lines":[]} 时限次重试，仍为空则标 incompleteDetailed 与 partial，不虚报完成', async () => {
+  it('P2：精标模式按行检查覆盖率（空回包/只返回部分旁白均标未完成，允许返回无情绪标签的纯旁白行）', async () => {
     const narratorLines = ['夜色渐深。', '长街无声。'];
     const noDialogue = [false, false];
 
-    // 1) 始终返回空 lines：精标模式必须先严格重试 1 次（共 2 次），仍空则标 incompleteDetailed + partial
+    // 1) 始终返回空 lines：主批次严格重试 1 次 + 定向补试 1 次（共 3 次），仍空则标 incompleteDetailed + partial
     let emptyCalls = 0;
     const emptyTransport = async (): Promise<HttpResponse> => {
       emptyCalls += 1;
@@ -907,26 +907,60 @@ describe('annotateChapter 长章分批', () => {
       { lines: narratorLines, lineIsDialogue: noDialogue, knownNames: [], detailedDirecting: true },
       { transport: emptyTransport },
     );
-    expect(emptyCalls).toBe(2);
+    expect(emptyCalls).toBe(3);
     expect(emptyRes.incompleteDetailed).toBe(true);
+    expect(emptyRes.omittedDetailedIndices).toEqual([0, 1]);
     expect(emptyRes.partial).toBe(true);
     expect(emptyRes.lines).toEqual([]);
     const diag = getDiagnostics().find((d) => d.event === 'ai.annotate.parse_failed');
     expect(diag?.detail).toMatchObject({ errorKind: 'empty_detailed_batch', batchSize: 2 });
 
-    // 2) 重试第 2 次返回合法标注：应正常完成
-    let retryCalls = 0;
-    const recoverTransport = async (): Promise<HttpResponse> => {
-      retryCalls += 1;
+    // 2) 两句旁白只返回第 1 句（漏掉第 2 句，补试也未返回第 2 句）：仍标 incompleteDetailed + partial，列出漏行 [1]
+    let partialCalls = 0;
+    const partialTransport = async (): Promise<HttpResponse> => {
+      partialCalls += 1;
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: [{ i: 0, speaker: '旁白', tag: '(轻缓)' }],
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+    const partialRes = await annotateChapter(
+      llm,
+      { lines: narratorLines, lineIsDialogue: noDialogue, knownNames: [], detailedDirecting: true },
+      { transport: partialTransport },
+    );
+    expect(partialCalls).toBe(2);
+    expect(partialRes.incompleteDetailed).toBe(true);
+    expect(partialRes.omittedDetailedIndices).toEqual([1]);
+    expect(partialRes.partial).toBe(true);
+    expect(partialRes.lines).toEqual([{ i: 0, speaker: '旁白', tag: '(轻缓)' }]);
+
+    // 3) 两句旁白全部返回，且第 2 句无情绪标签（仅 speaker: '旁白'）：覆盖完整，正常标完成
+    let fullCalls = 0;
+    const fullTransport = async (): Promise<HttpResponse> => {
+      fullCalls += 1;
       const content =
-        retryCalls === 1
-          ? '{"characters":[],"lines":[]}'
+        fullCalls === 1
+          ? JSON.stringify({
+              characters: [],
+              lines: [{ i: 0, speaker: '旁白', tag: '(轻缓)' }],
+            })
           : JSON.stringify({
               characters: [],
-              lines: [
-                { i: 0, speaker: '旁白', tag: '(轻缓)' },
-                { i: 1, speaker: '旁白', tag: '(低沉)' },
-              ],
+              lines: [{ i: 1, speaker: '旁白' }],
             });
       return {
         status: 200,
@@ -937,10 +971,11 @@ describe('annotateChapter 长章分批', () => {
     const recovered = await annotateChapter(
       llm,
       { lines: narratorLines, lineIsDialogue: noDialogue, knownNames: [], detailedDirecting: true },
-      { transport: recoverTransport },
+      { transport: fullTransport },
     );
-    expect(retryCalls).toBe(2);
+    expect(fullCalls).toBe(2);
     expect(recovered.incompleteDetailed).toBe(false);
+    expect(recovered.omittedDetailedIndices).toEqual([]);
     expect(recovered.partial).toBe(false);
     expect(recovered.lines).toHaveLength(2);
   });

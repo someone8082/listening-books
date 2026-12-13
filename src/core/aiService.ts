@@ -153,9 +153,11 @@ export interface AnnotationResult {
   omitPlainNarrator?: boolean;
   /** 经主批次与定向补试后，仍未返回归属的对白行号 */
   omittedDialogueIndices?: number[];
-  /** 精标模式下是否存在整批返回空结果（重试后仍为空，章节不得标为已完成） */
+  /** 精标模式下经主批次与定向补试后，仍漏返回的非手改行号（含旁白行） */
+  omittedDetailedIndices?: number[];
+  /** 精标模式下是否存在漏返回的非手改行（true 时章节不得标为已完成） */
   incompleteDetailed?: boolean;
-  /** 是否存在漏标对白或精标空批次（true 时调用方应标为未完成/部分解析而非整章已完成） */
+  /** 是否存在漏标对白或精标漏行（true 时调用方应标为未完成/部分解析而非整章已完成） */
   partial?: boolean;
 }
 
@@ -1250,12 +1252,13 @@ function extractSampleLineKeys(rawObj: unknown): string | undefined {
   return keys.length > 0 ? keys.join(',') : undefined;
 }
 
-/** 构造针对漏标对白的定向补试 Prompt（仅送漏标行及其邻近只读上文，体积小、命中率高） */
+/** 构造针对漏标行（普通模式漏对白 / 精标模式漏任意行）的定向补试 Prompt（仅送漏标行及其邻近只读上文） */
 function buildBackfillMessages(input: {
   allLines: readonly string[];
   missingIndices: readonly number[];
   knownNames: readonly string[];
   knownCharacters?: readonly KnownCharacterHint[];
+  detailedDirecting?: boolean;
 }): ChatMessage[] {
   const known = formatKnownCharacters(input.knownNames, input.knownCharacters);
   const blocks: string[] = [];
@@ -1270,18 +1273,23 @@ function buildBackfillMessages(input: {
     blocks.push(snippet.join('\n'));
   }
   const required = input.missingIndices.map((i) => String(i).padStart(3, '0')).join('、');
+  const scopeLabel = input.detailedDirecting ? '以下精标台词/旁白行' : '以下对白行';
+  const formatHint = input.detailedDirecting
+    ? '返回格式：{"characters":[...],"lines":[{"i":行号,"speaker":"角色名或旁白","tag":"可选","hint":"可选"}]}（平淡句可省略 tag/hint，但每一行号必须返回对象）；'
+    : '返回格式：{"characters":[...],"lines":[{"i":行号,"speaker":"角色名"}]}；';
   return [
     {
       role: 'system',
       content:
-        '你是有声书剧本标注助手。以下对白行在上一轮遗漏，请严格返回单个合法 JSON 对象补齐每一行的说话人归属。' +
+        `你是有声书剧本标注助手。${scopeLabel}在上一轮遗漏，请严格返回单个合法 JSON 对象补齐每一行的归属` +
+        `${input.detailedDirecting ? '与可选情绪标签' : ''}。` +
         '未知归属填「旁白」，绝不遗漏指定行号，绝不输出解释文字。',
     },
     {
       role: 'user',
       content:
-        `已有角色：${known}\n\n以下对白行号必须全部返回（${required}）：\n${blocks.join('\n\n')}\n\n` +
-        `返回格式：{"characters":[...],"lines":[{"i":行号,"speaker":"角色名"}]}；` +
+        `已有角色：${known}\n\n${scopeLabel}号必须全部返回（${required}）：\n${blocks.join('\n\n')}\n\n` +
+        `${formatHint}` +
         `characters 中 gender 仅用 "male"/"female"/"neutral"，ageGroup 仅用 "child"/"teen"/"youth"/"middle"/"elder"。`,
     },
   ];
@@ -1318,12 +1326,12 @@ export async function annotateChapter(
     lines: [],
     omitPlainNarrator,
     omittedDialogueIndices: [],
+    omittedDetailedIndices: [],
     incompleteDetailed: false,
     partial: false,
   };
   const seenChar = new Set<string>();
   const lineByIndex = new Map<number, AnnotatedLine>();
-  let emptyDetailedBatches = 0;
 
   const registerKnown = (c: AnnotatedCharacter): void => {
     if (!seenChar.has(c.name)) {
@@ -1503,12 +1511,9 @@ export async function annotateChapter(
       }
 
       // 仅对白全漏、行号越批或精标整批空回包（但返回了合法结构）：
-      // 限次重试耗尽后允许保留原数据并标为未完成/部分解析，绝不虚标整章已完成；
+      // 限次重试耗尽后允许保留原数据并进入后续逐行覆盖率检查/定向补试；
       // acceptBatchResult 严格过滤非 [start, end) 行，绝不把错位行号贴到本批。
       if ((droppedAllDialogues || allOutOfRange || emptyDetailedBatch) && normalized) {
-        if (input.detailedDirecting && inRangeLinesCount === 0 && slice.length > 0) {
-          emptyDetailedBatches += 1;
-        }
         acceptBatchResult(normalized, start, end);
         return;
       }
@@ -1532,10 +1537,92 @@ export async function annotateChapter(
     cursor = end;
   }
 
-  // 对漏标且未经人工确认的对白行做限次定向补试（保留最多 2 轮 × 20 句上限；
-  // 即使漏标超过 40 句也先补前 40 句，再按实际剩余数量标为部分解析）
-  if (input.lineIsDialogue) {
-    const collectMissing = (): number[] => {
+  // 覆盖率检查与限次定向补试（最多 2 轮 × 20 句）：
+  // - 精标模式（detailedDirecting === true）：检查全章所有非手改行（含旁白行），允许某行无 tag/hint 但不可整行漏返回；
+  //   补试后仍有漏行则记 omittedDetailedIndices + incompleteDetailed + partial，绝不把只返部分旁白的章节标完成。
+  // - 普通模式（detailedDirecting === false）：仅检查未人工确认的对白行，纯旁白章合法返回空 lines。
+  const runBackfillFor = async (missingIndices: readonly number[]): Promise<void> => {
+    let calls = 0;
+    for (
+      let offset = 0;
+      offset < missingIndices.length && calls < MAX_BACKFILL_CALLS;
+      offset += BACKFILL_CHUNK_SIZE
+    ) {
+      calls += 1;
+      const chunk = missingIndices.slice(offset, offset + BACKFILL_CHUNK_SIZE);
+      const wanted = new Set(chunk);
+      try {
+        const messages = buildBackfillMessages({
+          allLines: input.lines,
+          missingIndices: chunk,
+          knownNames: known,
+          knownCharacters: knownChars.length > 0 ? knownChars : undefined,
+          detailedDirecting: input.detailedDirecting,
+        });
+        const response = await llmChatDetailed(settings, messages, deps, {
+          json: true,
+          temperature: 0.1,
+          signal: input.signal,
+          allowEmptyOnLength: true,
+        });
+        const obj = response.finishReason === 'length' ? null : extractJsonObject(response.content);
+        if (obj && isValidAnnotationSchema(obj)) {
+          const res = normalizeAnnotation(obj, input.lines.length, known);
+          for (const c of res.characters) registerKnown(c);
+          for (const l of res.lines) {
+            if (wanted.has(l.i)) {
+              lineByIndex.set(l.i, l);
+              if (l.speaker !== '旁白' && !known.includes(l.speaker)) {
+                known.push(l.speaker);
+                if (!knownChars.some((k) => k.name === l.speaker)) knownChars.push({ name: l.speaker });
+              }
+            }
+          }
+        }
+      } catch (error) {
+        if (input.signal?.aborted) throw error;
+        logDiag('warn', 'ai.annotate.backfill_failed', {
+          model: settings.model,
+          chunkSize: chunk.length,
+        });
+      }
+    }
+  };
+
+  if (input.detailedDirecting) {
+    const collectMissingDetailed = (): number[] => {
+      const missing: number[] = [];
+      for (let i = 0; i < input.lines.length; i += 1) {
+        if (!input.manualSpeakerFlags?.[i] && !lineByIndex.has(i)) {
+          missing.push(i);
+        }
+      }
+      return missing;
+    };
+
+    const initialMissing = collectMissingDetailed();
+    if (initialMissing.length > 0) {
+      await runBackfillFor(initialMissing);
+    }
+
+    const remainingDetailed = collectMissingDetailed();
+    const remainingDialogues = input.lineIsDialogue
+      ? remainingDetailed.filter((i) => Boolean(input.lineIsDialogue?.[i]))
+      : [];
+    merged.omittedDetailedIndices = remainingDetailed;
+    merged.omittedDialogueIndices = remainingDialogues;
+    merged.incompleteDetailed = remainingDetailed.length > 0;
+    merged.partial = remainingDetailed.length > 0;
+    if (remainingDetailed.length > 0) {
+      logDiag('info', 'ai.annotate.omitted_detailed', {
+        model: settings.model,
+        count: remainingDetailed.length,
+        dialogueCount: remainingDialogues.length,
+        totalLines: input.lines.length,
+      });
+    }
+  } else if (input.lineIsDialogue) {
+    const collectMissingDialogues = (): number[] => {
       const missing: number[] = [];
       for (let i = 0; i < input.lines.length; i += 1) {
         if (input.lineIsDialogue?.[i] && !input.manualSpeakerFlags?.[i] && !lineByIndex.has(i)) {
@@ -1545,58 +1632,14 @@ export async function annotateChapter(
       return missing;
     };
 
-    const initialMissing = collectMissing();
+    const initialMissing = collectMissingDialogues();
     if (initialMissing.length > 0) {
-      let calls = 0;
-      for (
-        let offset = 0;
-        offset < initialMissing.length && calls < MAX_BACKFILL_CALLS;
-        offset += BACKFILL_CHUNK_SIZE
-      ) {
-        calls += 1;
-        const chunk = initialMissing.slice(offset, offset + BACKFILL_CHUNK_SIZE);
-        const wanted = new Set(chunk);
-        try {
-          const messages = buildBackfillMessages({
-            allLines: input.lines,
-            missingIndices: chunk,
-            knownNames: known,
-            knownCharacters: knownChars.length > 0 ? knownChars : undefined,
-          });
-          const response = await llmChatDetailed(settings, messages, deps, {
-            json: true,
-            temperature: 0.1,
-            signal: input.signal,
-            allowEmptyOnLength: true,
-          });
-          const obj = response.finishReason === 'length' ? null : extractJsonObject(response.content);
-          if (obj && isValidAnnotationSchema(obj)) {
-            const res = normalizeAnnotation(obj, input.lines.length, known);
-            for (const c of res.characters) registerKnown(c);
-            for (const l of res.lines) {
-              if (wanted.has(l.i)) {
-                lineByIndex.set(l.i, l);
-                if (l.speaker !== '旁白' && !known.includes(l.speaker)) {
-                  known.push(l.speaker);
-                  if (!knownChars.some((k) => k.name === l.speaker)) knownChars.push({ name: l.speaker });
-                }
-              }
-            }
-          }
-        } catch (error) {
-          if (input.signal?.aborted) throw error;
-          logDiag('warn', 'ai.annotate.backfill_failed', {
-            model: settings.model,
-            chunkSize: chunk.length,
-          });
-        }
-      }
+      await runBackfillFor(initialMissing);
     }
 
-    const remainingMissing = collectMissing();
+    const remainingMissing = collectMissingDialogues();
     merged.omittedDialogueIndices = remainingMissing;
-    merged.incompleteDetailed = emptyDetailedBatches > 0;
-    merged.partial = remainingMissing.length > 0 || emptyDetailedBatches > 0;
+    merged.partial = remainingMissing.length > 0;
     if (remainingMissing.length > 0) {
       logDiag('info', 'ai.annotate.omitted_dialogue', {
         model: settings.model,
@@ -1604,9 +1647,6 @@ export async function annotateChapter(
         totalLines: input.lines.length,
       });
     }
-  } else if (emptyDetailedBatches > 0) {
-    merged.incompleteDetailed = true;
-    merged.partial = true;
   }
 
   merged.lines = [...lineByIndex.values()].sort((a, b) => a.i - b.i);

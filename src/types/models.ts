@@ -44,6 +44,15 @@ export interface ClonedVoice {
   createdAt: number;
 }
 
+/** 单本书「重跑全书」断点（与章节标注在同一 IndexedDB 事务内原子更新，按 bookId 独立隔离） */
+export interface BookPendingReparse {
+  remainingChapterIds: string[];
+  totalChapters: number;
+  completedChapters: number;
+  detailedDirecting: boolean;
+  updatedAt: number;
+}
+
 export interface Book {
   id: string;
   title: string;
@@ -60,6 +69,8 @@ export interface Book {
   defaultClonedVoiceId?: string;
   /** 已完成 AI 解析的章节数 */
   aiParsedChapters: number;
+  /** 未完成的「重跑全书」断点（仅存在进行中/已暂停重跑时写入，完成或放弃后清除） */
+  pendingReparse?: BookPendingReparse;
 }
 
 export interface ScriptLine {
@@ -95,6 +106,8 @@ export interface Chapter {
   aiAnnotationStatus?: 'complete' | 'partial';
   /** 部分解析时剩余漏标的对白句数 */
   aiOmittedDialogues?: number;
+  /** 精标模式下剩余漏标的总句数（含旁白行） */
+  aiOmittedDetailed?: number;
 }
 
 export interface CharacterProfile {

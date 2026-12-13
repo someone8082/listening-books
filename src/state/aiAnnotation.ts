@@ -5,20 +5,27 @@
  * - 驻留应用级内存而非页面组件 state：切换「本书 / 播放 / 设置 / 书架」Tab 时不中断任务、不丢失进度、取消按钮与精标勾选状态。
  * - 任务启动时绑定 LLM 端点/模型/Key 快照：运行期间若用户在设置页更改 LLM 配置，绝不自动把后续章节书稿发往新端点，
  *   而是保存已完成章并暂停任务，等用户明确确认后以新配置续跑。
- * - 全书重跑（forceReparseAll）会持久化本轮剩余章节 ID：即使原书所有章节仍保留旧标注供播放，
- *   暂停/取消/出错后仍可点击「继续本轮重跑」从剩余章节继续，不重复请求已完成章节。
- * - 删书时通过钩子立即取消并等待该书任务退出并清理重跑队列；落盘走单事务原子校验书仍存在，绝不残留孤儿章节或角色。
+ * - 全书重跑断点按 bookId 持久化在 IndexedDB `Book.pendingReparse` 内：
+ *   1. 多本书各自隔离（切去重跑 B 书绝不覆盖或清空 A 书的断点）；
+ *   2. 每章落盘与从 `remainingChapterIds` 剔除该章在同一个 IndexedDB 事务内原子完成，
+ *      不依赖 localStorage，进程任意时刻中止或重启都不会重复请求已提交章节；
+ *   3. 续跑严格沿用本轮断点记录的 `detailedDirecting` 模式，并同步回显界面勾选框，避免重启后退化为普通模式。
+ * - 删书时通过钩子立即取消并等待该书任务退出；落盘单事务校验书仍存在，绝不残留孤儿章节或角色。
  */
 
-import type { Chapter, CharacterProfile, LlmSettings } from '../types/models';
+import type { BookPendingReparse, Chapter, CharacterProfile, LlmSettings } from '../types/models';
 import { annotateChapter, type LlmDeps } from '../core/aiService';
 import { logDiag } from '../core/diagnostics';
 import { normalizeBaseUrl } from '../core/httpClient';
 import { getBook, listChapters, listCharacters } from '../storage/db';
 import { createStore } from './signal';
-import { appStore, applyAnnotation, registerBeforeRemoveBookHook, showToast } from './store';
-
-const REPARSE_QUEUE_STORAGE_KEY = 'qinggu_ai_reparse_queue_v1';
+import {
+  appStore,
+  applyAnnotation,
+  registerBeforeRemoveBookHook,
+  setBookPendingReparse,
+  showToast,
+} from './store';
 
 export interface AiAnnotationProgress {
   status: 'running' | 'paused' | 'done' | 'cancelled' | 'error';
@@ -40,91 +47,26 @@ export interface AiAnnotationProgress {
   message: string;
 }
 
-export interface PendingBookReparse {
-  bookId: string;
-  bookTitle: string;
-  remainingChapterIds: string[];
-  totalChapters: number;
-  completedChapters: number;
-  detailedDirecting: boolean;
-  updatedAt: number;
-}
-
-function hasStorage(): boolean {
-  try {
-    return typeof localStorage !== 'undefined';
-  } catch {
-    return false;
-  }
-}
-
-function loadPersistedReparse(): PendingBookReparse | null {
-  if (!hasStorage()) return null;
-  try {
-    const raw = localStorage.getItem(REPARSE_QUEUE_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PendingBookReparse>;
-    if (typeof parsed.bookId !== 'string' || !Array.isArray(parsed.remainingChapterIds)) return null;
-    const remainingChapterIds = parsed.remainingChapterIds.filter(
-      (id): id is string => typeof id === 'string' && Boolean(id),
-    );
-    if (remainingChapterIds.length === 0) return null;
-    return {
-      bookId: parsed.bookId,
-      bookTitle: typeof parsed.bookTitle === 'string' ? parsed.bookTitle : '',
-      remainingChapterIds,
-      totalChapters:
-        typeof parsed.totalChapters === 'number' && parsed.totalChapters >= remainingChapterIds.length
-          ? parsed.totalChapters
-          : remainingChapterIds.length,
-      completedChapters:
-        typeof parsed.completedChapters === 'number' && parsed.completedChapters >= 0
-          ? parsed.completedChapters
-          : 0,
-      detailedDirecting: Boolean(parsed.detailedDirecting),
-      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function savePersistedReparse(pending: PendingBookReparse | null): void {
-  if (!hasStorage()) return;
-  try {
-    if (!pending || pending.remainingChapterIds.length === 0) {
-      localStorage.removeItem(REPARSE_QUEUE_STORAGE_KEY);
-    } else {
-      localStorage.setItem(REPARSE_QUEUE_STORAGE_KEY, JSON.stringify(pending));
-    }
-  } catch {
-    // 忽略配额限制
-  }
-}
-
 export const aiAnnotationProgress = createStore<AiAnnotationProgress | null>(null);
 
 /** 应用级「精标导演模式」勾选偏好（切换 Tab 不重置） */
 export const aiDetailedDirectingStore = createStore<boolean>(false);
 
-/** 本轮全书重跑尚未完成的剩余章节（支持暂停/切换配置/切页后精准续跑剩余章，不重跑已完成章） */
-export const pendingBookReparseStore = createStore<PendingBookReparse | null>(loadPersistedReparse());
-
-function setPendingReparse(next: PendingBookReparse | null): void {
-  const normalized = next && next.remainingChapterIds.length > 0 ? next : null;
-  pendingBookReparseStore.set(normalized);
-  savePersistedReparse(normalized);
-}
-
-export function discardPendingBookReparse(bookId?: string): void {
-  const current = pendingBookReparseStore.get();
-  if (!current) return;
-  if (bookId && current.bookId !== bookId) return;
-  setPendingReparse(null);
-}
-
 export function setAiDetailedDirecting(enabled: boolean): void {
   aiDetailedDirectingStore.set(enabled);
+}
+
+/** 读取指定书籍在 IndexedDB 中持久化的重跑断点（按 bookId 严格隔离） */
+export async function getBookPendingReparse(bookId: string): Promise<BookPendingReparse | null> {
+  const book = await getBook(bookId);
+  const pending = book?.pendingReparse;
+  if (!pending || pending.remainingChapterIds.length === 0) return null;
+  return pending;
+}
+
+/** 放弃指定书籍的未完成重跑断点（不影响原书已落盘标注） */
+export async function discardPendingBookReparse(bookId: string): Promise<void> {
+  await setBookPendingReparse(bookId, null);
 }
 
 interface ActiveAnnotationTask {
@@ -179,9 +121,11 @@ async function runSingleChapter(
   detailedDirecting: boolean,
   signal: AbortSignal,
   deps?: LlmDeps,
+  pendingReparseUpdate?: BookPendingReparse | null,
 ): Promise<{
   partial: boolean;
   omittedDialogueCount: number;
+  omittedDetailedCount: number;
   incompleteDetailed?: boolean;
   bookDeleted?: boolean;
 }> {
@@ -207,7 +151,7 @@ async function runSingleChapter(
     },
     deps,
   );
-  return applyAnnotation(bookId, chapter.id, result);
+  return applyAnnotation(bookId, chapter.id, result, pendingReparseUpdate);
 }
 
 export function isAiAnnotationRunning(): boolean {
@@ -222,9 +166,8 @@ export function cancelAiAnnotation(bookId?: string): void {
   }
 }
 
-/** 取消并等待目标书籍的 AI 解析任务彻底退出，同时清理该书残留的重跑队列（供删书流程调用） */
+/** 取消并等待目标书籍的 AI 解析任务彻底退出（供删书流程调用，删书事务会自动一并删除该书断点） */
 export async function stopAiAnnotationAndWait(bookId?: string): Promise<void> {
-  discardPendingBookReparse(bookId);
   const task = activeTask;
   if (!task) return;
   if (bookId && task.bookId !== bookId) return;
@@ -236,7 +179,6 @@ export async function stopAiAnnotationAndWait(bookId?: string): Promise<void> {
   } catch {
     // 退出等待不向上抛错
   }
-  discardPendingBookReparse(bookId);
 }
 
 registerBeforeRemoveBookHook((bookId) => stopAiAnnotationAndWait(bookId));
@@ -319,7 +261,7 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
       const msg = outcome.partial
         ? outcome.omittedDialogueCount > 0
           ? `第 ${chNum} 章部分解析（仍有 ${outcome.omittedDialogueCount} 句对白未归属，已保留原说话人，可重试）`
-          : `第 ${chNum} 章精标未完成（模型返回空标注，已保留原数据，可重试）`
+          : `第 ${chNum} 章精标未完成（漏标 ${outcome.omittedDetailedCount} 句，已保留漏标行原数据，可重试）`
         : `已解析第 ${chNum} 章`;
       aiAnnotationProgress.set({
         status: 'done',
@@ -395,21 +337,21 @@ export interface AnnotateBookTaskOptions {
   bookId: string;
   bookTitle: string;
   detailedDirecting?: boolean;
-  /** true 时强制从第 1 章全量重跑，并持久化本轮剩余章节 ID 以便暂停后续跑 */
+  /** true 时强制从第 1 章全量重跑，并将本轮断点按 bookId 持久化在 IndexedDB 供暂停后续跑 */
   forceReparseAll?: boolean;
-  /** true 时从已保存的本轮重跑剩余章节继续，绝不重跑已完成章 */
+  /** true 时从该书在 IndexedDB 持久化的重跑断点继续，强制沿用本轮保存的 detailedDirecting 模式 */
   resumeReparse?: boolean;
   deps?: LlmDeps;
 }
 
-/** 从暂停/中断的全书重跑队列继续处理剩余章节 */
+/** 从暂停/中断的全书重跑断点继续处理剩余章节（自动沿用本轮保存的精标/普通模式，不读取当前复选框） */
 export function resumeBookReparse(
-  options: Omit<AnnotateBookTaskOptions, 'forceReparseAll' | 'resumeReparse'>,
+  options: Omit<AnnotateBookTaskOptions, 'forceReparseAll' | 'resumeReparse' | 'detailedDirecting'>,
 ): Promise<void> {
   return startAnnotateBook({ ...options, resumeReparse: true });
 }
 
-/** 解析全书（绑定启动时 LLM 快照、切页不断、删书不回写；重跑暂停后支持按剩余章节 ID 精准续跑） */
+/** 解析全书（绑定启动时 LLM 快照、切页不断、删书不回写；重跑断点与章节标注在同一 IndexedDB 事务内原子更新） */
 export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<void> {
   if (activeTask) {
     showToast('已有 AI 解析任务正在进行，请先等待或取消', 'info');
@@ -418,12 +360,13 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
   const boundLlm = captureBoundLlm();
   if (!boundLlm) return Promise.resolve();
 
-  const detailedDirecting = options.detailedDirecting ?? aiDetailedDirectingStore.get();
   const isReparse = Boolean(options.forceReparseAll || options.resumeReparse);
   const controller = new AbortController();
   const promise = (async () => {
+    let detailedDirecting = options.detailedDirecting ?? aiDetailedDirectingStore.get();
     let completed = 0;
     let baseCompleted = 0;
+    let totalInReparseRound = 0;
     let partialChapters = 0;
     let skippedChapters = 0;
     let totalTargets = 0;
@@ -431,23 +374,6 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
     let currentChapterNumber = 0;
     let currentChapterTitle = '';
     let remainingIds: string[] = [];
-
-    const syncPendingReparse = (): void => {
-      if (!isReparse) return;
-      if (remainingIds.length === 0) {
-        setPendingReparse(null);
-        return;
-      }
-      setPendingReparse({
-        bookId: options.bookId,
-        bookTitle: options.bookTitle,
-        remainingChapterIds: [...remainingIds],
-        totalChapters: baseCompleted + totalTargets,
-        completedChapters: baseCompleted + completed,
-        detailedDirecting,
-        updatedAt: Date.now(),
-      });
-    };
 
     try {
       const initialChapters = await loadLatestChapters(options.bookId);
@@ -461,17 +387,22 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
       let targetChapterIds: string[] = [];
 
       if (options.resumeReparse) {
-        const saved = pendingBookReparseStore.get();
-        if (!saved || saved.bookId !== options.bookId) {
-          showToast('没有可继续的重跑队列', 'info');
+        const saved = await getBookPendingReparse(options.bookId);
+        if (!saved) {
+          showToast('本书没有可继续的重跑断点', 'info');
           return;
         }
+        // P2：续跑严格沿用本轮断点保存的 detailedDirecting，并同步回显界面勾选框，避免重启后退化为普通模式
+        detailedDirecting = saved.detailedDirecting;
+        setAiDetailedDirecting(detailedDirecting);
         targetChapterIds = saved.remainingChapterIds.filter((id) => chapterIdSet.has(id));
         baseCompleted = saved.completedChapters;
+        totalInReparseRound = Math.max(saved.totalChapters, baseCompleted + targetChapterIds.length);
         skippedChapters = Math.max(0, bookChapterCount - targetChapterIds.length);
       } else if (options.forceReparseAll) {
         targetChapterIds = initialChapters.map((c) => c.id);
         baseCompleted = 0;
+        totalInReparseRound = targetChapterIds.length;
         skippedChapters = 0;
       } else {
         for (const ch of initialChapters) {
@@ -488,7 +419,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
       remainingIds = [...targetChapterIds];
 
       if (totalTargets === 0) {
-        if (isReparse) setPendingReparse(null);
+        if (isReparse) await setBookPendingReparse(options.bookId, null);
         const msg = `全书 ${bookChapterCount} 章均已解析完成`;
         aiAnnotationProgress.set({
           status: 'done',
@@ -511,7 +442,20 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         return;
       }
 
-      if (isReparse) syncPendingReparse();
+      // 启动新重跑前把完整断点落入该书的 IndexedDB Book 记录（每章完成时再与章节数据同事务推进）
+      if (isReparse) {
+        const persisted = await setBookPendingReparse(options.bookId, {
+          remainingChapterIds: [...remainingIds],
+          totalChapters: totalInReparseRound,
+          completedChapters: baseCompleted,
+          detailedDirecting,
+          updatedAt: Date.now(),
+        });
+        if (!persisted) {
+          controller.abort('书籍已删除');
+          return;
+        }
+      }
 
       logDiag('info', 'ai.annotate.book_start', {
         bookId: options.bookId,
@@ -519,6 +463,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         skipped: skippedChapters,
         total: bookChapterCount,
         reparse: isReparse,
+        detailed: detailedDirecting,
       });
 
       for (const chapterId of targetChapterIds) {
@@ -526,9 +471,9 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
 
         // P1：启动时已绑定 LLM 端点/模型/Key，若期间用户改了设置则暂停并等待确认，绝不自动把书稿发往新端点
         if (hasLlmConfigChanged(boundLlm, appStore.get().settings.llm)) {
-          if (isReparse) syncPendingReparse();
           const remainingCount = remainingIds.length;
-          const resumeHint = isReparse ? '继续本轮重跑' : '继续解析';
+          const modeLabel = detailedDirecting ? '精标' : '普通';
+          const resumeHint = isReparse ? `继续本轮${modeLabel}重跑` : '继续解析';
           const msg = `检测到 AI 模型/端点设置已变更，已暂停${isReparse ? '本轮重跑' : '全书解析'}（本轮已保存 ${completed} 章，剩余 ${remainingCount} 章）；如需改用新配置继续，请点击「${resumeHint}」。`;
           aiAnnotationProgress.set({
             status: 'paused',
@@ -561,7 +506,20 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         const chapter = chIdx >= 0 ? liveChapters[chIdx] : undefined;
         if (!chapter) {
           remainingIds = remainingIds.filter((id) => id !== chapterId);
-          if (isReparse) syncPendingReparse();
+          if (isReparse) {
+            await setBookPendingReparse(
+              options.bookId,
+              remainingIds.length > 0
+                ? {
+                    remainingChapterIds: [...remainingIds],
+                    totalChapters: totalInReparseRound,
+                    completedChapters: baseCompleted + completed,
+                    detailedDirecting,
+                    updatedAt: Date.now(),
+                  }
+                : null,
+            );
+          }
           continue;
         }
 
@@ -571,7 +529,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           !isReparse && skippedChapters > 0
             ? `（已跳过 ${skippedChapters} 章已完成）`
             : isReparse && baseCompleted > 0
-              ? `（续跑本轮剩余）`
+              ? `（续跑本轮${detailedDirecting ? '精标' : ''}剩余）`
               : '';
         aiAnnotationProgress.set({
           status: 'running',
@@ -591,6 +549,20 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           message: `AI ${isReparse ? '重跑' : '解析'}第 ${currentChapterNumber}/${bookChapterCount} 章（本轮 ${completed + 1}/${totalTargets}）${skipNote}…`,
         });
 
+        // 计算本章提交后应同事务写入的新断点：章节落盘与剔除已跑章节严格原子生效
+        const nextRemainingIds = remainingIds.filter((id) => id !== chapterId);
+        const nextPendingUpdate: BookPendingReparse | null | undefined = isReparse
+          ? nextRemainingIds.length > 0
+            ? {
+                remainingChapterIds: nextRemainingIds,
+                totalChapters: totalInReparseRound,
+                completedChapters: baseCompleted + completed + 1,
+                detailedDirecting,
+                updatedAt: Date.now(),
+              }
+            : null
+          : undefined;
+
         const outcome = await runSingleChapter(
           options.bookId,
           chapter,
@@ -598,6 +570,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           detailedDirecting,
           controller.signal,
           options.deps,
+          nextPendingUpdate,
         );
         if (outcome.bookDeleted) {
           controller.abort('书籍已删除');
@@ -605,14 +578,11 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         }
         completed += 1;
         if (outcome.partial) partialChapters += 1;
-        remainingIds = remainingIds.filter((id) => id !== chapterId);
-        if (isReparse) syncPendingReparse();
+        remainingIds = nextRemainingIds;
       }
 
       if (controller.signal.aborted) {
         const deleted = controller.signal.reason === '书籍已删除';
-        if (deleted && isReparse) setPendingReparse(null);
-        else if (isReparse) syncPendingReparse();
         const remainingCount = remainingIds.length;
         const msg = deleted
           ? '书籍已删除，已终止全书解析'
@@ -640,7 +610,6 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         return;
       }
 
-      if (isReparse) setPendingReparse(null);
       const msg =
         partialChapters > 0
           ? `本轮 ${completed} 章处理结束，其中 ${partialChapters} 章未完整解析（已保留原数据，可续跑或单章重试）`
@@ -670,8 +639,6 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
     } catch (error) {
       if (controller.signal.aborted) {
         const deleted = controller.signal.reason === '书籍已删除';
-        if (deleted && isReparse) setPendingReparse(null);
-        else if (isReparse) syncPendingReparse();
         const remainingCount = remainingIds.length;
         const msg = deleted
           ? '书籍已删除，已终止全书解析'
@@ -697,7 +664,6 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         });
         if (!deleted) showToast(msg, 'info');
       } else {
-        if (isReparse) syncPendingReparse();
         const errMsg = error instanceof Error ? error.message : 'AI 解析失败';
         const remainingCount = remainingIds.length;
         const msg =
@@ -738,7 +704,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
   return promise;
 }
 
-/** 测试用：清空应用级 AI 解析任务、进度与待续跑重跑队列 */
+/** 测试用：清空应用级内存态 AI 解析任务、进度与精标勾选（模拟应用重启，不影响 IndexedDB 断点） */
 export function resetAiAnnotationForTest(): void {
   if (activeTask && !activeTask.controller.signal.aborted) {
     activeTask.controller.abort('test reset');
@@ -746,5 +712,4 @@ export function resetAiAnnotationForTest(): void {
   activeTask = null;
   aiAnnotationProgress.set(null);
   aiDetailedDirectingStore.set(false);
-  setPendingReparse(null);
 }
