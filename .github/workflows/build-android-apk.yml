@@ -1,10 +1,9 @@
 name: build-android-apk
 
-# 本机不安装 Android SDK（AGENTS 决策 A），由云端构建 debug APK。
-# 触发：手动 / 推送 main、master / 影响打包的路径变更
+# 本机不安装 Android SDK（AGENTS 决策 A），由云端构建固定签名 APK（含独立包名旁装预览版）。
+# 触发：手动 / 推送 main、master、feat/** / PR 到 main、master
 on:
   workflow_dispatch:
-  # 功能分支也出包，便于合并前真机验收
   push:
     branches: [main, master, 'feat/**']
     paths:
@@ -38,18 +37,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 固定测试签名（可选）：配置 ANDROID_TEST_KEYSTORE_BASE64 后，每次出包签名一致，
-      # 同包名可直接覆盖安装，不会因卸载重装丢失本地书库。
-      # 生成方式见 docs/superpowers/specs 阶段 4 说明；未配置时回退 Gradle 默认 debug 签名。
-      # 注意：GitHub 不允许在 if 条件里引用 secrets.*（表达式校验会直接失败），
-      # 因此该步骤始终执行，由脚本判断变量是否为空后再决定是否落盘。
-      - name: Restore stable test keystore
+      # 固定签名校验：非 PR 构建（push / workflow_dispatch）必须提供固定 keystore，
+      # 缺少时直接停止出包，杜绝回退为随机 debug 签名导致无法覆盖安装。
+      # 注意：GitHub 不允许在 if 条件里引用 secrets.*，由脚本判断变量。
+      - name: Restore stable keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "ANDROID_TEST_KEYSTORE_BASE64 未配置，回退 Gradle 默认 debug 签名"
-            exit 0
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              echo "PR 构建无 Secrets，跳过固定签名（仅校验编译，不作为覆盖安装包）"
+              exit 0
+            fi
+            echo "::error::缺少 ANDROID_TEST_KEYSTORE_BASE64，已中止出包（禁止回退随机 debug 签名）"
+            exit 1
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/app/qinggu-test.keystore
           echo "keystore restored: $(stat -c%s android/app/qinggu-test.keystore) bytes"
@@ -81,8 +83,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      # v3 会执行 `sdkmanager tools`，而 Google 已下架该包（"Failed to find package
-      # 'tools'"）导致整个作业失败。v4 显式跳过它，改用自带的 cmdline-tools。
+      # v3 会执行 `sdkmanager tools`，而 Google 已下架该包导致失败；v4 跳过它。
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -96,32 +97,84 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK
+      - name: Build debug and side-by-side preview APKs
         working-directory: android
         env:
           QINGGU_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
           QINGGU_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
           QINGGU_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
+          QINGGU_VERSION_CODE: ${{ github.run_number }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            export QINGGU_REQUIRE_FIXED_SIGNING=1
+          fi
+          ./gradlew assembleDebug assemblePreview --no-daemon --stacktrace
 
-      - name: Verify merged manifest in the APK
+      - name: Verify merged manifests and signing certificates
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
         run: |
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          APK=android/app/build/outputs/apk/debug/app-debug.apk
-          "$AAPT2" dump badging "$APK" | grep -E "^package:|^uses-permission:|^application-debuggable" || true
-          MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
-          echo "--- 声明的权限 ---"
-          echo "$MANIFEST" | grep -A1 "E: uses-permission" | grep -oE '"[a-z.]+"' | sort -u
-          echo "--- 备份相关属性 ---"
-          echo "$MANIFEST" | grep -E "allowBackup|fullBackupContent|dataExtractionRules"
-          if echo "$MANIFEST" | grep -qE "allowBackup.*=true"; then
-            echo "::error::allowBackup 必须为 false（密钥与书稿仅存本机）"
-            exit 1
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+
+          EXPECTED_SHA=""
+          if [ -f android/app/qinggu-test.keystore ]; then
+            EXPECTED_SHA=$(keytool -J-Duser.language=en -list -v -keystore android/app/qinggu-test.keystore \
+              -alias "${KEY_ALIAS:-qinggu}" -storepass "$KEYSTORE_PASSWORD" \
+              | awk '/SHA256:/ {gsub(":", "", $2); print tolower($2); exit}')
+            echo "期望证书 SHA-256: $EXPECTED_SHA"
           fi
 
-      - name: Upload APK
+          verify_apk() {
+            APK="$1"
+            EXPECTED_PKG="$2"
+            echo "=== 校验 $APK (期望包名: $EXPECTED_PKG) ==="
+            BADGING=$("$AAPT2" dump badging "$APK")
+            echo "$BADGING" | grep -E "^package:|^uses-permission:|^application-debuggable" || true
+            if ! echo "$BADGING" | grep -q "package: name='$EXPECTED_PKG'"; then
+              echo "::error::$APK 包名不符（期望 $EXPECTED_PKG）"
+              exit 1
+            fi
+            MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
+            echo "--- 声明的权限 ---"
+            echo "$MANIFEST" | grep -A1 "E: uses-permission" | grep -oE '"[a-z.]+"' | sort -u
+            echo "--- 备份相关属性 ---"
+            echo "$MANIFEST" | grep -E "allowBackup|fullBackupContent|dataExtractionRules"
+            if echo "$MANIFEST" | grep -qE "allowBackup.*=true"; then
+              echo "::error::allowBackup 必须为 false（密钥与书稿仅存本机）"
+              exit 1
+            fi
+            CERTS=$("$APKSIGNER" verify --print-certs "$APK")
+            echo "$CERTS"
+            if [ -n "$EXPECTED_SHA" ]; then
+              ACTUAL_SHA=$(echo "$CERTS" | awk -F'SHA-256 digest: ' '/SHA-256 digest:/ {print tolower($2); exit}')
+              if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+                echo "::error::$APK 签名指纹 ($ACTUAL_SHA) 与固定 keystore ($EXPECTED_SHA) 不一致"
+                exit 1
+              fi
+              if echo "$CERTS" | grep -q "CN=Android Debug"; then
+                echo "::error::$APK 意外使用了随机 Android Debug 签名"
+                exit 1
+              fi
+            fi
+          }
+
+          verify_apk "android/app/build/outputs/apk/debug/app-debug.apk" "cn.qinggu.tts"
+          verify_apk "android/app/build/outputs/apk/preview/app-preview.apk" "cn.qinggu.tts.preview"
+
+      - name: Upload preview APK (side-by-side)
+        uses: actions/upload-artifact@v4
+        with:
+          name: qinggu-tts-preview-apk
+          path: android/app/build/outputs/apk/preview/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload stable-signed debug APK
         uses: actions/upload-artifact@v4
         with:
           name: qinggu-tts-debug-apk

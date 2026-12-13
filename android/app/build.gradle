@@ -5,6 +5,14 @@ apply plugin: 'com.android.application'
 // keystore 由 GitHub Secrets 注入，不入库；本地缺失时回退默认 debug 签名。
 def testKeystoreFile = file('qinggu-test.keystore')
 def hasTestKeystore = testKeystoreFile.exists()
+def requireFixedSigning = System.getenv('QINGGU_REQUIRE_FIXED_SIGNING') == '1'
+if (requireFixedSigning && !hasTestKeystore) {
+    throw new GradleException(
+        'QINGGU_REQUIRE_FIXED_SIGNING=1 但缺少 android/app/qinggu-test.keystore，已中止构建以防回退为随机 debug 签名'
+    )
+}
+def ciVersionCode = (System.getenv('QINGGU_VERSION_CODE') ?: '1').toInteger()
+def ciVersionName = System.getenv('QINGGU_VERSION_NAME') ?: "1.0.${ciVersionCode}"
 
 android {
     namespace = "cn.qinggu.tts"
@@ -13,8 +21,8 @@ android {
         applicationId "cn.qinggu.tts"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode Math.max(1, ciVersionCode)
+        versionName ciVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -37,6 +45,13 @@ android {
             if (hasTestKeystore) {
                 signingConfig signingConfigs.qingguTest
             }
+        }
+        // 独立包名旁装测试版：与手机旧版 cn.qinggu.tts 共存、数据彼此隔离，验收前不卸载旧版
+        preview {
+            initWith debug
+            applicationIdSuffix ".preview"
+            versionNameSuffix "-preview"
+            matchingFallbacks = ['debug']
         }
         release {
             minifyEnabled false
