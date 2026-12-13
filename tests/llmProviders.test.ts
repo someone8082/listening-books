@@ -426,3 +426,76 @@ describe('自定义网关的 detail 错误体', () => {
     await expect(llmChat(llm(), messages, { transport })).rejects.toThrow(/invalid api key/);
   });
 });
+
+describe('原文回退不得参与降级判定', () => {
+  it('超长请求的错误体回显 response_format 时不降级，下一条短请求仍带该字段', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as { messages?: Array<{ content: string }> };
+      bodies.push(body as unknown as Record<string, unknown>);
+      const long = (body.messages?.[0]?.content ?? '').length > 100;
+      if (long) {
+        return {
+          status: 400,
+          headers: {},
+          text: JSON.stringify({
+            error: {
+              message: 'maximum context length is 8192 tokens',
+              code: 'context_length_exceeded',
+              type: 'invalid_request_error',
+            },
+            // 网关把收到的请求字段一并回显：不能据此认定「不支持该参数」
+            request: { response_format: { type: 'json_object' }, temperature: 0.2 },
+          }),
+        };
+      }
+      return okResponse();
+    };
+
+    await expect(
+      llmChat(llm(), [{ role: 'user', content: 'x'.repeat(200) }], { transport }, { json: true }),
+    ).rejects.toThrow(/HTTP 400/);
+    // 没有降级重试
+    expect(bodies).toHaveLength(1);
+
+    await llmChat(llm(), [{ role: 'user', content: 'short' }], { transport }, { json: true });
+    expect(bodies).toHaveLength(2);
+    expect('response_format' in bodies[1]!).toBe(true);
+  });
+
+  it('纯文本错误体仍按文本判断降级', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      return 'response_format' in body
+        ? { status: 400, headers: {}, text: 'response_format is not supported' }
+        : okResponse();
+    };
+
+    await expect(llmChat(llm(), [{ role: 'user', content: 'hi' }], { transport }, { json: true })).resolves.toBe(
+      '{"ok":true}',
+    );
+    expect(bodies).toHaveLength(2);
+    expect('response_format' in bodies[1]!).toBe(false);
+  });
+
+  it('detail 为数组时既不降级也不崩，界面仍显示原文', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      bodies.push(JSON.parse(req.body ?? '{}') as Record<string, unknown>);
+      return {
+        status: 400,
+        headers: {},
+        text: JSON.stringify({
+          detail: [{ loc: ['body', 'response_format'], msg: 'extra fields not permitted' }],
+        }),
+      };
+    };
+
+    await expect(llmChat(llm(), [{ role: 'user', content: 'hi' }], { transport }, { json: true })).rejects.toThrow(
+      /response_format/,
+    );
+    expect(bodies).toHaveLength(1);
+  });
+});

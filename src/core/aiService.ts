@@ -537,11 +537,20 @@ export function resetLlmCapabilitiesForTest(): void {
 }
 
 interface LlmErrorInfo {
+  /** 界面提示：取不到结构化字段时会回退到截断的原文 */
   message: string;
+  /**
+   * 明确的错误消息字段（error.message / detail 字符串等）。
+   * JSON 体只用它做降级判断——原文回退里可能回显请求参数（如超长请求的
+   * response_format），拿它判断会把「业务错误」误记成「不支持该参数」。
+   */
+  reason: string;
   /** OpenAI 错误结构里的 error.param：被拒绝的字段名 */
   param: string;
   /** error.code / error.type：如 unsupported_parameter */
   code: string;
+  /** 响应体是否为可解析的 JSON */
+  parsed: boolean;
 }
 
 /** 错误体的对象部分：OpenAI 用 error，自建网关常用 detail */
@@ -574,7 +583,7 @@ function extractLlmErrorInfo(rawText: string): LlmErrorInfo {
     };
     const nested = typeof parsed.error === 'object' && parsed.error ? parsed.error : null;
     const detail = typeof parsed.detail === 'object' && parsed.detail ? parsed.detail : null;
-    const message =
+    const reason =
       text(nested?.message) ||
       (typeof parsed.error === 'string' ? parsed.error.trim() : '') ||
       text(parsed.message) ||
@@ -582,14 +591,17 @@ function extractLlmErrorInfo(rawText: string): LlmErrorInfo {
       text(detail?.message) ||
       text(detail?.error);
     return {
-      message: message || rawText.slice(0, 160).trim(),
+      // 原文只用于界面提示，缺结构化字段时至少让用户看到服务端说了什么
+      message: reason || rawText.slice(0, 160).trim(),
+      reason,
       param: text(nested?.param) || text(parsed.param) || text(detail?.param),
       code: text(nested?.code) || text(parsed.code) || text(nested?.type) || text(detail?.code),
+      parsed: true,
     };
   } catch {
     // 非 JSON 错误体直接截断
   }
-  return { message: rawText.slice(0, 160).trim(), param: '', code: '' };
+  return { message: rawText.slice(0, 160).trim(), reason: '', param: '', code: '', parsed: false };
 }
 
 const PARAM_PATTERNS: Record<UnsupportedParam, RegExp> = {
@@ -600,14 +612,16 @@ const PARAM_PATTERNS: Record<UnsupportedParam, RegExp> = {
 /**
  * 判断错误是否**明确指向**某个参数。
  *
- * 先看结构化的 param / code（参数名只出现在这里时也能识别），再用消息文本兜底；
+ * 先看结构化的 param / code（参数名只出现在这里时也能识别），再看明确的错误消息；
  * 泛化 code（如 unsupported_parameter）本身不算证据，必须真的出现字段名。
+ * JSON 体绝不拿回退的原文判断：网关报「请求超长」时常把收到的 response_format
+ * 一并回显，若据此降级会永久关掉后续请求的 JSON 模式。
  */
 function rejectsParam(info: LlmErrorInfo, param: UnsupportedParam): boolean {
   const pattern = PARAM_PATTERNS[param];
   if (info.param && pattern.test(info.param)) return true;
   if (info.code && pattern.test(info.code)) return true;
-  return pattern.test(info.message);
+  return pattern.test(info.parsed ? info.reason : info.message);
 }
 
 /** 调用 OpenAI 兼容 /chat/completions，返回 assistant.content */
