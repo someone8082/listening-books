@@ -135,6 +135,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
       const result = await annotateChapter(settings.llm, {
         lines: chapter.lines.map((l) => l.text),
         lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
+        manualSpeakerFlags: chapter.lines.map((l) => Boolean(l.manualSpeaker)),
         knownNames: characters.map((c) => c.name),
         knownCharacters: characters
           .filter((c) => !c.isNarrator)

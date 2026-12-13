@@ -11,7 +11,7 @@
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
 import { logDiag } from '../core/diagnostics';
-import { findMimoPresetVoice, parseApiKeys } from '../core/mimoTts';
+import { MimoApiError, MimoRateLimitError, findMimoPresetVoice, parseApiKeys } from '../core/mimoTts';
 import { cacheSegmentAudio, engineToMode, planChapterSegments, playerEngine } from './player';
 import { createStore } from './signal';
 
@@ -382,6 +382,22 @@ export async function stopIdleCache(bookId?: string): Promise<void> {
   }
 }
 
+function classifyIdleCacheError(
+  error: unknown,
+  cacheableTotal: number,
+): { reason: string; status?: number } {
+  if (cacheableTotal === 0) return { reason: 'no_cacheable_voice' };
+  if (error instanceof MimoRateLimitError) return { reason: 'rate_limit', status: 429 };
+  if (error instanceof MimoApiError) {
+    if (error.status === 401 || error.status === 403) return { reason: 'auth', status: error.status };
+    return { reason: 'http', status: error.status };
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  if (/超时|timeout/i.test(msg)) return { reason: 'timeout' };
+  if (/连接|网络|network|fetch/i.test(msg)) return { reason: 'network' };
+  return { reason: 'unknown' };
+}
+
 function launchRunner(current: ActiveSession): void {
   if (current.controller) return;
   const controller = new AbortController();
@@ -528,9 +544,12 @@ function launchRunner(current: ActiveSession): void {
           terminalPhase = 'error';
           terminalMessage = rawMsg;
         }
+        const classified = classifyIdleCacheError(error, cacheableTotal);
         logDiag('error', 'idle_cache.error', {
           bookId: current.book.id,
           name: error instanceof Error ? error.name : typeof error,
+          reason: classified.reason,
+          status: classified.status,
           recoverable: keepQueueOnError,
         });
       }

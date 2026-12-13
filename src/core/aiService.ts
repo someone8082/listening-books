@@ -498,6 +498,8 @@ export function buildAnnotationMessages(input: {
   startIndex?: number;
   /** 本批各行是否为对白（提供时在非精标模式启用「普通旁白可省略，对白必回」瘦身规则） */
   lineIsDialogue?: readonly boolean[];
+  /** 本批各行是否已有用户手动归属说话人（已人工确认的行无需反复要求模型标注） */
+  manualSpeakerFlags?: readonly boolean[];
   /** 前文只读参考句（仅用于代词指代消歧，绝不编行号） */
   contextLines?: readonly string[];
   /** 仅在格式错误重试时追加严格 JSON 提醒 */
@@ -512,7 +514,9 @@ export function buildAnnotationMessages(input: {
   const dialogueIndices: string[] = [];
   if (input.lineIsDialogue) {
     for (let i = 0; i < input.lines.length; i += 1) {
-      if (input.lineIsDialogue[i]) dialogueIndices.push(String(base + i).padStart(3, '0'));
+      if (input.lineIsDialogue[i] && !input.manualSpeakerFlags?.[i]) {
+        dialogueIndices.push(String(base + i).padStart(3, '0'));
+      }
     }
   }
   const contextBlock =
@@ -1187,6 +1191,8 @@ export interface AnnotateChapterInput {
   knownCharacters?: readonly KnownCharacterHint[];
   /** 与 lines 等长，标记每行是否为对白（用于开启非精标模式旁白瘦身与漏行检测） */
   lineIsDialogue?: readonly boolean[];
+  /** 与 lines 等长，标记每行是否已由用户手动指定说话人（人工已确认的行不计入漏标也不重复补试） */
+  manualSpeakerFlags?: readonly boolean[];
   detailedDirecting: boolean;
   signal?: AbortSignal;
   /** 每批句数，默认 80；遇截断自动折半重试 */
@@ -1320,8 +1326,9 @@ export async function annotateChapter(
   ): Promise<void> => {
     const slice = input.lines.slice(start, end);
     const sliceIsDialogue = input.lineIsDialogue?.slice(start, end);
+    const sliceManual = input.manualSpeakerFlags?.slice(start, end);
     const batchDialogueCount = sliceIsDialogue
-      ? sliceIsDialogue.filter(Boolean).length
+      ? sliceIsDialogue.filter((isDlg, idx) => isDlg && !sliceManual?.[idx]).length
       : 0;
     const contextLines =
       start > 0 ? input.lines.slice(Math.max(0, start - CONTEXT_WINDOW_LINES), start) : undefined;
@@ -1331,6 +1338,7 @@ export async function annotateChapter(
       knownNames: known,
       knownCharacters: knownChars.length > 0 ? knownChars : undefined,
       lineIsDialogue: sliceIsDialogue,
+      manualSpeakerFlags: sliceManual,
       contextLines,
       detailedDirecting: input.detailedDirecting,
       startIndex: start,
@@ -1349,11 +1357,15 @@ export async function annotateChapter(
     const validSchema = rawObj !== null && isValidAnnotationSchema(rawObj);
     const normalized = validSchema ? normalizeAnnotation(rawObj, input.lines.length, known) : null;
 
-    // 校验有对白的批次不能返回 0 条对白（防止 `{"lines":[]}` 把有对白的批次静默当成功）
+    // 校验有待归属对白的批次不能返回 0 条对白（防止 `{"lines":[]}` 把有对白的批次静默当成功）
     const returnedBatchDialogues =
       normalized && sliceIsDialogue
         ? normalized.lines.filter(
-            (l) => l.i >= start && l.i < end && Boolean(sliceIsDialogue[l.i - start]),
+            (l) =>
+              l.i >= start &&
+              l.i < end &&
+              Boolean(sliceIsDialogue[l.i - start]) &&
+              !Boolean(sliceManual?.[l.i - start]),
           ).length
         : 0;
     const droppedAllDialogues =
@@ -1433,20 +1445,27 @@ export async function annotateChapter(
     cursor = end;
   }
 
-  // 对漏标的对白行做限次定向补试（最多 2 轮，每轮最多 20 句）
+  // 对漏标且未经人工确认的对白行做限次定向补试（保留最多 2 轮 × 20 句上限；
+  // 即使漏标超过 40 句也先补前 40 句，再按实际剩余数量标为部分解析）
   if (input.lineIsDialogue) {
     const collectMissing = (): number[] => {
       const missing: number[] = [];
       for (let i = 0; i < input.lines.length; i += 1) {
-        if (input.lineIsDialogue?.[i] && !lineByIndex.has(i)) missing.push(i);
+        if (input.lineIsDialogue?.[i] && !input.manualSpeakerFlags?.[i] && !lineByIndex.has(i)) {
+          missing.push(i);
+        }
       }
       return missing;
     };
 
     const initialMissing = collectMissing();
-    if (initialMissing.length > 0 && initialMissing.length <= BACKFILL_CHUNK_SIZE * MAX_BACKFILL_CALLS) {
+    if (initialMissing.length > 0) {
       let calls = 0;
-      for (let offset = 0; offset < initialMissing.length && calls < MAX_BACKFILL_CALLS; offset += BACKFILL_CHUNK_SIZE) {
+      for (
+        let offset = 0;
+        offset < initialMissing.length && calls < MAX_BACKFILL_CALLS;
+        offset += BACKFILL_CHUNK_SIZE
+      ) {
         calls += 1;
         const chunk = initialMissing.slice(offset, offset + BACKFILL_CHUNK_SIZE);
         const wanted = new Set(chunk);

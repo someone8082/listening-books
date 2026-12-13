@@ -520,14 +520,15 @@ export async function applyAnnotation(
     if (name && name !== '旁白' && !nameToId.has(name)) await ensureCharacter(name);
   }
 
-  // 3) 按行号回填（区分手动指定、有意省略普通旁白与模型漏行）
+  // 3) 按行号回填（区分手动指定、有意省略普通旁白与模型漏行）；
+  // 章节状态统一以回填后真正仍需处理的漏标对白数判定，杜绝「部分解析 · 漏 0 句」
   const { lines, omittedDialogueCount } = applyAnnotationToLines(
     chapter.lines,
     result,
     nameToId,
     narratorId,
   );
-  const partial = omittedDialogueCount > 0 || Boolean(result.partial);
+  const partial = omittedDialogueCount > 0;
 
   const nextChapter: Chapter = {
     ...chapter,

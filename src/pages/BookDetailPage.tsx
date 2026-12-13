@@ -120,6 +120,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     const result = await annotateChapter(settings.llm, {
       lines: chapter.lines.map((l) => l.text),
       lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
+      manualSpeakerFlags: chapter.lines.map((l) => Boolean(l.manualSpeaker)),
       // 读实时角色表（含别名与性别年龄），避免「解析全书」沿用旧闭包导致角色分裂或性别漂移
       knownNames: liveCharacters.map((c) => c.name),
       knownCharacters: liveCharacters

@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
 import { getBookCacheStat, clearBookAudioCache } from '../src/core/audioCache';
 import { makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
 import { mimoTtsClient, type MimoAudioResult } from '../src/core/mimoTts';
@@ -49,6 +50,7 @@ const audio: MimoAudioResult = {
 };
 
 beforeEach(async () => {
+  clearDiagnostics();
   resetIdleCacheForTest();
   await clearBookAudioCache(bookId);
   playerEngine.loadChapter(firstChapter);
@@ -173,6 +175,8 @@ describe('闲时缓存', () => {
       }),
     );
     expect(synthesize).not.toHaveBeenCalled();
+    const diag = getDiagnostics().find((entry) => entry.event === 'idle_cache.error');
+    expect(diag?.detail).toMatchObject({ reason: 'no_cacheable_voice', recoverable: false });
   });
 
   it('旁白绑定 MiMo 预置音色后，旁白与对白均被缓存且可离线复用', async () => {

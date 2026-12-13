@@ -631,4 +631,114 @@ describe('annotateChapter 长章分批', () => {
     expect(res.partial).toBe(true);
     expect(res.omittedDialogueIndices).toEqual([4]);
   });
+
+  it('漏标超过 40 句时仍执行上限 2 次共 40 句补试，并按实际剩余漏句标记 partial', async () => {
+    const lines = Array.from({ length: 42 }, (_, i) => `对白${i}`);
+    const lineIsDialogue = lines.map(() => true);
+    let calls = 0;
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      calls += 1;
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      if (calls === 1) {
+        // 主批次仅返回第 0 句，遗漏 41 句（超过 40 句）
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    characters: [{ name: '乔南', gender: 'male' }],
+                    lines: [{ i: 0, speaker: '乔南' }],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      // 补试请求：把要求补齐的行号全部返回
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: nums.map((i) => ({ i, speaker: '乔南' })),
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, lineIsDialogue, knownNames: [], detailedDirecting: false },
+      { transport },
+    );
+
+    // 1 次主批次 + 2 次补试（20 + 20 = 40 句）= 3 次请求，仅剩最后 1 句（行 41）
+    expect(calls).toBe(3);
+    expect(res.lines).toHaveLength(41);
+    expect(res.partial).toBe(true);
+    expect(res.omittedDialogueIndices).toEqual([41]);
+  });
+
+  it('已手动指定说话人（manualSpeaker）的对白不触发补试，也不误标为部分解析', async () => {
+    const lines = ['对白一', '对白二'];
+    const lineIsDialogue = [true, true];
+    const manualSpeakerFlags = [false, true];
+    let calls = 0;
+    const transport = async (): Promise<HttpResponse> => {
+      calls += 1;
+      // 模型只返回行 0，省略已人工确认的行 1
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '阿棠', gender: 'female' }],
+                  lines: [{ i: 0, speaker: '阿棠' }],
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, lineIsDialogue, manualSpeakerFlags, knownNames: [], detailedDirecting: false },
+      { transport },
+    );
+    expect(calls).toBe(1);
+    expect(res.partial).toBe(false);
+    expect(res.omittedDialogueIndices).toEqual([]);
+
+    const { omittedDialogueCount } = applyAnnotationToLines(
+      [
+        { id: 'l0', index: 0, text: '对白一', isDialogue: true, speakerId: 'unknown' },
+        { id: 'l1', index: 1, text: '对白二', isDialogue: true, speakerId: 'c:manual', manualSpeaker: true },
+      ],
+      res,
+      new Map([['阿棠', 'c:atang']]),
+      'b:narrator',
+    );
+    expect(omittedDialogueCount).toBe(0);
+  });
 });
