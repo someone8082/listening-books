@@ -106,6 +106,21 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
 
+      - name: Verify merged manifest in the APK
+        run: |
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          "$AAPT2" dump badging "$APK" | grep -E "^package:|^uses-permission:|^application-debuggable" || true
+          MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
+          echo "--- 声明的权限 ---"
+          echo "$MANIFEST" | grep -A1 "E: uses-permission" | grep -oE '"[a-z.]+"' | sort -u
+          echo "--- 备份相关属性 ---"
+          echo "$MANIFEST" | grep -E "allowBackup|fullBackupContent|dataExtractionRules"
+          if echo "$MANIFEST" | grep -qE "allowBackup.*=true"; then
+            echo "::error::allowBackup 必须为 false（密钥与书稿仅存本机）"
+            exit 1
+          fi
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
