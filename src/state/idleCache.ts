@@ -30,6 +30,7 @@ export type IdleCachePhase =
   | 'synthesizing'
   | 'cooldown'
   | 'paused'
+  | 'retry_wait'
   | 'done'
   | 'stopped'
   | 'error';
@@ -68,6 +69,8 @@ export interface IdleCacheProgress {
   segmentCount: number;
   cooldownUntil: number;
   message: string;
+  /** 错误态是否保留了未完成队列，可供网络恢复后一键继续补齐缺段 */
+  recoverable?: boolean;
   chapters: IdleCacheChapterItem[];
 }
 
@@ -293,6 +296,7 @@ function buildSnapshot(
   status: IdleCacheProgress['status'],
   phase: IdleCachePhase,
   message: string,
+  recoverable = false,
 ): IdleCacheProgress {
   const total = current.entries.reduce((sum, e) => sum + e.item.totalLines, 0);
   const cacheableTotal = current.entries.reduce((sum, e) => sum + e.item.cacheableLines, 0);
@@ -320,6 +324,7 @@ function buildSnapshot(
     segmentCount: current.segmentCount,
     cooldownUntil: current.cooldownUntil,
     message,
+    recoverable,
     chapters: current.entries.map((e) => ({ ...e.item })),
   };
 }
@@ -329,8 +334,9 @@ function publishSession(
   status: IdleCacheProgress['status'],
   phase: IdleCachePhase,
   message = '',
+  recoverable = false,
 ): void {
-  idleCacheProgress.set(buildSnapshot(current, status, phase, message));
+  idleCacheProgress.set(buildSnapshot(current, status, phase, message, recoverable));
 }
 
 function detachPlayerWatcher(current: ActiveSession): void {
@@ -403,6 +409,7 @@ function launchRunner(current: ActiveSession): void {
     let terminalStatus: IdleCacheProgress['status'] = 'done';
     let terminalPhase: IdleCachePhase = 'done';
     let terminalMessage = '';
+    let keepQueueOnError = false;
 
     try {
       while (true) {
@@ -501,12 +508,30 @@ function launchRunner(current: ActiveSession): void {
           typeof signal.reason === 'string' ? signal.reason : '已停止，已缓存的音频会保留。';
         logDiag('info', 'idle_cache.stopped', { bookId: current.book.id });
       } else {
-        terminalStatus = 'error';
-        terminalPhase = 'error';
-        terminalMessage = error instanceof Error ? error.message : '音频缓存失败';
+        const rawMsg = error instanceof Error ? error.message : '音频缓存失败';
+        const cacheableTotal = current.entries.reduce((sum, e) => sum + e.item.cacheableLines, 0);
+        const hasPending = current.entries.some((e) => e.item.state !== 'done');
+        // 可恢复错误（网络超时 / 限流耗尽 / 瞬时错误）：保留当前章与后续排队章进入等待重试，
+        // 绝不清空持久队列；恢复时已落盘的段会命中缓存，只补缺段。
+        keepQueueOnError = cacheableTotal > 0 && hasPending;
+        if (keepQueueOnError) {
+          for (const entry of current.entries) {
+            if (entry.item.state === 'running') entry.item.state = 'queued';
+          }
+          current.paused = true;
+          const pendingChapters = current.entries.filter((e) => e.item.state !== 'done').length;
+          terminalStatus = 'error';
+          terminalPhase = 'retry_wait';
+          terminalMessage = `${rawMsg}（已保留剩余 ${pendingChapters} 章待办与已写音频，可点击「重试继续」只补缺段）`;
+        } else {
+          terminalStatus = 'error';
+          terminalPhase = 'error';
+          terminalMessage = rawMsg;
+        }
         logDiag('error', 'idle_cache.error', {
           bookId: current.book.id,
           name: error instanceof Error ? error.name : typeof error,
+          recoverable: keepQueueOnError,
         });
       }
     } finally {
@@ -515,12 +540,12 @@ function launchRunner(current: ActiveSession): void {
       current.finished = null;
       current.cooldownUntil = 0;
 
-      if (terminalStatus === 'paused') {
+      if (terminalStatus === 'paused' || keepQueueOnError) {
         persistPendingQueue(current);
-        publishSession(current, 'paused', 'paused', terminalMessage);
+        publishSession(current, terminalStatus, terminalPhase, terminalMessage, keepQueueOnError);
       } else {
         savePersistedIdleQueue(null);
-        publishSession(current, terminalStatus, terminalPhase, terminalMessage);
+        publishSession(current, terminalStatus, terminalPhase, terminalMessage, false);
         if (session === current) session = null;
       }
     }

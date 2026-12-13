@@ -196,4 +196,45 @@ describe('闲时缓存', () => {
       presetVoice: '白桦',
     });
   });
+
+  it('网络报错或超时耗尽时保留当前章与后续待办队列，重试恢复时命中已缓存段只补缺段', async () => {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+      configurable: true,
+    });
+    try {
+      const synthesize = vi
+        .spyOn(mimoTtsClient, 'synthesize')
+        .mockResolvedValueOnce(audio)
+        .mockRejectedValueOnce(new Error('连接小米 MiMo 失败：请求超时（120s）'))
+        .mockResolvedValueOnce(audio);
+
+      startIdleCache(input);
+      await vi.waitFor(() =>
+        expect(idleCacheProgress.get()).toMatchObject({
+          status: 'error',
+          phase: 'retry_wait',
+          recoverable: true,
+        }),
+      );
+
+      // 第一章已落盘且持久队列仍保留未完成的第二章
+      expect((await getBookCacheStat(bookId)).count).toBe(1);
+      expect(loadPersistedIdleQueue()?.chapterIds).toEqual([secondChapter.id]);
+
+      // 恢复后不再重复合成第一章，只补第二章
+      resumeIdleCache();
+      await vi.waitFor(() => expect(idleCacheProgress.get()?.status).toBe('done'));
+      expect(synthesize).toHaveBeenCalledTimes(3);
+      expect(idleCacheProgress.get()).toMatchObject({ ready: 3, cacheableTotal: 3 });
+      expect(loadPersistedIdleQueue()).toBeNull();
+    } finally {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  });
 });

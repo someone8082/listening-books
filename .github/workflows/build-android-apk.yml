@@ -117,16 +117,25 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
+          # 独立钉死已认可的公开证书 SHA-256 指纹（公开信息，非私钥）：
+          # 即使 Secrets 中误换整份 keystore，校验也会立即拦截，防止出包无法覆盖升级。
+          PINNED_CERT_SHA256: fb2ae5c5670ad45022d8c109da72a2e2fc7aed06ece8259bcdcc8f30971400d7
         run: |
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
 
           EXPECTED_SHA=""
-          if [ -f android/app/qinggu-test.keystore ]; then
-            EXPECTED_SHA=$(keytool -J-Duser.language=en -list -v -keystore android/app/qinggu-test.keystore \
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            EXPECTED_SHA="$PINNED_CERT_SHA256"
+            echo "钉死的公开证书 SHA-256: $EXPECTED_SHA"
+            KEYSTORE_SHA=$(keytool -J-Duser.language=en -list -v -keystore android/app/qinggu-test.keystore \
               -alias "${KEY_ALIAS:-qinggu}" -storepass "$KEYSTORE_PASSWORD" \
               | awk '/SHA256:/ {gsub(":", "", $2); print tolower($2); exit}')
-            echo "期望证书 SHA-256: $EXPECTED_SHA"
+            echo "本次注入 keystore SHA-256: $KEYSTORE_SHA"
+            if [ "$KEYSTORE_SHA" != "$EXPECTED_SHA" ]; then
+              echo "::error::注入的 keystore 指纹 ($KEYSTORE_SHA) 与已钉死指纹 ($EXPECTED_SHA) 不一致，已中止"
+              exit 1
+            fi
           fi
 
           verify_apk() {

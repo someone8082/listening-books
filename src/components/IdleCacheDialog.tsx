@@ -27,6 +27,7 @@ const PHASE_LABEL: Record<IdleCachePhase, string> = {
   synthesizing: '正在合成',
   cooldown: '限流冷却',
   paused: '已暂停（保留待办）',
+  retry_wait: '等待重试（已保留队列）',
   done: '已完成',
   stopped: '已停止',
   error: '失败',
@@ -165,7 +166,8 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
 
   const running = progress?.status === 'running';
   const paused = progress?.status === 'paused';
-  const activeQueue = running || paused;
+  const retryWait = progress?.status === 'error' && Boolean(progress.recoverable);
+  const activeQueue = running || paused || retryWait;
   const result = activeQueue || showResult ? progress : null;
   const sameBookQueue = result?.bookId === input.book.id;
   // 进度严格按可缓存 MiMo 句数计算，不把跳过的系统离线句算进已完成
@@ -399,10 +401,10 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
                 停止缓存
               </button>
             </>
-          ) : paused ? (
+          ) : paused || retryWait ? (
             <>
               <button type="button" class="btn btn--primary btn--sm" onClick={handleResume}>
-                继续缓存
+                {retryWait ? '重试继续' : '继续缓存'}
               </button>
               <button type="button" class="btn btn--danger btn--sm" onClick={() => void stopIdleCache()}>
                 清空队列
