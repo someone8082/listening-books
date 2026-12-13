@@ -504,7 +504,7 @@ type UnsupportedParam = 'temperature' | 'json';
 
 const unsupportedParams = new Map<string, Set<UnsupportedParam>>();
 
-/** 归一化端点：协议与主机小写，路径/查询保留大小写（HTTP 路径区分大小写） */
+/** 归一化请求 URL：协议与主机小写，路径/查询保留大小写（HTTP 路径区分大小写） */
 function normalizeCapabilityEndpoint(raw: string): string {
   const trimmed = raw.trim();
   try {
@@ -516,8 +516,13 @@ function normalizeCapabilityEndpoint(raw: string): string {
   }
 }
 
-function capabilityKey(settings: LlmSettings): string {
-  return `${normalizeCapabilityEndpoint(settings.baseUrl)}|${settings.model.trim()}`;
+/**
+ * 能力缓存键用**最终请求 URL**，不是用户填的 Base URL。
+ * `/v1` 与 `/v1/chat/completions` 经 normalizeBaseUrl 后发往同一地址，
+ * 若按原始 Base URL 建键会各探测一次。
+ */
+function capabilityKey(model: string, requestUrl: string): string {
+  return `${normalizeCapabilityEndpoint(requestUrl)}|${model.trim()}`;
 }
 
 function markUnsupported(key: string, param: UnsupportedParam): void {
@@ -531,17 +536,62 @@ export function resetLlmCapabilitiesForTest(): void {
   unsupportedParams.clear();
 }
 
-/** 从错误响应体里尽量提取服务端错误详情 */
-function extractLlmError(rawText: string): string {
+interface LlmErrorInfo {
+  message: string;
+  /** OpenAI 错误结构里的 error.param：被拒绝的字段名 */
+  param: string;
+  /** error.code / error.type：如 unsupported_parameter */
+  code: string;
+}
+
+/**
+ * 解析错误响应体。
+ *
+ * 兼容 OpenAI 的 `{ error: { message, param, code, type } }`、部分厂商的
+ * `{ code, message }` 平铺结构，以及非 JSON 文本。结构化字段优先，
+ * 因为不少兼容网关只回一句「当前模型不支持该参数」，参数名只在 param 里。
+ */
+function extractLlmErrorInfo(rawText: string): LlmErrorInfo {
+  const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
   try {
-    const parsed = JSON.parse(rawText) as { error?: { message?: string } | string; message?: string };
-    if (typeof parsed.error === 'string' && parsed.error) return parsed.error;
-    if (typeof parsed.error === 'object' && parsed.error?.message) return parsed.error.message;
-    if (parsed.message) return parsed.message;
+    const parsed = JSON.parse(rawText) as {
+      error?: { message?: unknown; param?: unknown; code?: unknown; type?: unknown } | string;
+      message?: unknown;
+      param?: unknown;
+      code?: unknown;
+    };
+    const nested = typeof parsed.error === 'object' && parsed.error ? parsed.error : null;
+    const message =
+      text(nested?.message) ||
+      (typeof parsed.error === 'string' ? parsed.error.trim() : '') ||
+      text(parsed.message);
+    return {
+      message,
+      param: text(nested?.param) || text(parsed.param),
+      code: text(nested?.code) || text(parsed.code) || text(nested?.type),
+    };
   } catch {
     // 非 JSON 错误体直接截断
   }
-  return rawText.slice(0, 160).trim();
+  return { message: rawText.slice(0, 160).trim(), param: '', code: '' };
+}
+
+const PARAM_PATTERNS: Record<UnsupportedParam, RegExp> = {
+  temperature: /temperature/i,
+  json: /response[_\s-]?format|json[_\s-]?object|json\s*mode/i,
+};
+
+/**
+ * 判断错误是否**明确指向**某个参数。
+ *
+ * 先看结构化的 param / code（参数名只出现在这里时也能识别），再用消息文本兜底；
+ * 泛化 code（如 unsupported_parameter）本身不算证据，必须真的出现字段名。
+ */
+function rejectsParam(info: LlmErrorInfo, param: UnsupportedParam): boolean {
+  const pattern = PARAM_PATTERNS[param];
+  if (info.param && pattern.test(info.param)) return true;
+  if (info.code && pattern.test(info.code)) return true;
+  return pattern.test(info.message);
 }
 
 /** 调用 OpenAI 兼容 /chat/completions，返回 assistant.content */
@@ -558,7 +608,7 @@ export async function llmChat(
   const url = llmEndpoint(settings.baseUrl);
   if (!/^https?:\/\//i.test(url)) throw new LlmApiError('LLM Base URL 无效，需以 https:// 开头', 400);
 
-  const capKey = capabilityKey(settings);
+  const capKey = capabilityKey(settings.model, url);
   const unsupported = unsupportedParams.get(capKey);
   // 推理类模型（o 系列 / GPT-5 / Kimi K3 等）不接受自定义温度，直接不发该字段；
   // 同一端点/模型探测过不支持后，后续批次也不再发
@@ -586,17 +636,18 @@ export async function llmChat(
     deps.transport ?? defaultHttpTransport,
   );
   if (response.status !== 200) {
-    const detail = extractLlmError(response.text);
+    const info = extractLlmErrorInfo(response.text);
+    const detail = info.message;
     if (response.status === 400) {
       // 降级只有「重试成功」才写入能力缓存：
       // 上下文超长等普通 400 重试同样会失败，不能因此永久关掉 JSON 模式。
-      if (!skipTemperature && /temperature/i.test(detail)) {
+      if (!skipTemperature && rejectsParam(info, 'temperature')) {
         const content = await llmChat(settings, messages, deps, { ...options, omitTemperature: true });
         markUnsupported(capKey, 'temperature');
         return content;
       }
       // 仅当错误明确指向 response_format / json_object 时才降级，避免无关 400 误判
-      if (wantJson && /response[_\s-]?format|json[_\s-]?object|json\s*mode|json mode/i.test(detail)) {
+      if (wantJson && rejectsParam(info, 'json')) {
         const content = await llmChat(settings, messages, deps, { ...options, json: false });
         markUnsupported(capKey, 'json');
         return content;

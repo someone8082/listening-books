@@ -287,3 +287,94 @@ describe('参数降级缓存的边界', () => {
     expect('response_format' in (lowerBody[0]?.body ?? {})).toBe(true);
   });
 });
+
+describe('结构化错误字段与能力缓存键', () => {
+  const messages = [{ role: 'user' as const, content: 'hi' }];
+
+  /** 只给出 error.param、消息里不出现参数名的错误体（部分兼容网关的写法） */
+  function paramOnlyError(param: string, code = 'unsupported_parameter'): HttpResponse {
+    return {
+      status: 400,
+      headers: {},
+      text: JSON.stringify({
+        error: { message: '当前模型不支持该参数', type: 'invalid_request_error', param, code },
+      }),
+    };
+  }
+
+  it('参数名只在 error.param 时也会降级 response_format', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      return 'response_format' in body ? paramOnlyError('response_format') : okResponse();
+    };
+
+    await expect(llmChat(llm(), messages, { transport }, { json: true })).resolves.toBe('{"ok":true}');
+
+    // 第一次被拒 + 降级重试成功
+    expect(bodies).toHaveLength(2);
+    expect('response_format' in bodies[0]!).toBe(true);
+    expect('response_format' in bodies[1]!).toBe(false);
+  });
+
+  it('参数名只在 error.param 时也会降级 temperature，并记住结论', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      return 'temperature' in body ? paramOnlyError('temperature') : okResponse();
+    };
+
+    await llmChat(llm(), messages, { transport });
+    await llmChat(llm(), messages, { transport });
+
+    // 第二次直接不带 temperature；总计 1 次探测 + 2 次成功
+    expect(bodies).toHaveLength(3);
+    expect(bodies.filter((body) => 'temperature' in body)).toHaveLength(1);
+  });
+
+  it('泛化 code 但 param 缺失时不算「拒绝该参数」', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      bodies.push(JSON.parse(req.body ?? '{}') as Record<string, unknown>);
+      return {
+        status: 400,
+        headers: {},
+        text: JSON.stringify({
+          error: { message: 'maximum context length exceeded', code: 'unsupported_parameter' },
+        }),
+      };
+    };
+
+    await expect(llmChat(llm(), messages, { transport }, { json: true })).rejects.toThrow(/HTTP 400/);
+    // 没有降级重试
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('/v1 与 /v1/chat/completions 发往同一地址，只探测一次', async () => {
+    const urls: string[] = [];
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      urls.push(req.url);
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      return 'response_format' in body ? paramOnlyError('response_format') : okResponse();
+    };
+
+    await llmChat(llm({ baseUrl: 'https://proxy.example/v1' }), messages, { transport }, { json: true });
+    await llmChat(
+      llm({ baseUrl: 'https://proxy.example/v1/chat/completions' }),
+      messages,
+      { transport },
+      { json: true },
+    );
+
+    // 两次请求地址一致，且只探测一次（失败 1 + 重试 1 + 第二次调用 1）
+    expect(new Set(urls).size).toBe(1);
+    expect(urls[0]).toBe('https://proxy.example/v1/chat/completions');
+    expect(bodies).toHaveLength(3);
+    expect(bodies.filter((body) => 'response_format' in body)).toHaveLength(1);
+    expect('response_format' in bodies[2]!).toBe(false);
+  });
+});
