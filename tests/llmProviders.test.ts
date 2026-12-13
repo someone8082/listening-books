@@ -378,3 +378,51 @@ describe('结构化错误字段与能力缓存键', () => {
     expect('response_format' in bodies[2]!).toBe(false);
   });
 });
+
+describe('自定义网关的 detail 错误体', () => {
+  const messages = [{ role: 'user' as const, content: 'hi' }];
+
+  it('detail 字符串指向 response_format 时降级，并记住结论', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      return 'response_format' in body
+        ? { status: 400, headers: {}, text: '{"detail":"response_format is not supported"}' }
+        : okResponse();
+    };
+
+    await expect(llmChat(llm(), messages, { transport }, { json: true })).resolves.toBe('{"ok":true}');
+    expect(bodies).toHaveLength(2);
+    expect('response_format' in bodies[1]!).toBe(false);
+
+    // 第二次调用直接省略（1 次探测 + 2 次成功）
+    await llmChat(llm(), messages, { transport }, { json: true });
+    expect(bodies).toHaveLength(3);
+    expect('response_format' in bodies[2]!).toBe(false);
+  });
+
+  it('detail 对象形式同样可识别', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      bodies.push(body);
+      return 'response_format' in body
+        ? { status: 400, headers: {}, text: '{"detail":{"message":"json mode unsupported"}}' }
+        : okResponse();
+    };
+
+    await expect(llmChat(llm(), messages, { transport }, { json: true })).resolves.toBe('{"ok":true}');
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('detail 文案会出现在抛出的错误信息里，而不是只有 HTTP 400', async () => {
+    const transport = async (): Promise<HttpResponse> => ({
+      status: 401,
+      headers: {},
+      text: '{"detail":"invalid api key"}',
+    });
+
+    await expect(llmChat(llm(), messages, { transport })).rejects.toThrow(/invalid api key/);
+  });
+});

@@ -548,7 +548,8 @@ interface LlmErrorInfo {
  * 解析错误响应体。
  *
  * 兼容 OpenAI 的 `{ error: { message, param, code, type } }`、部分厂商的
- * `{ code, message }` 平铺结构，以及非 JSON 文本。结构化字段优先，
+ * `{ code, message }` 平铺结构、FastAPI 风格 `{ detail: '...' }` 或
+ * `{ detail: { message } }`，以及非 JSON 文本。结构化字段优先，
  * 因为不少兼容网关只回一句「当前模型不支持该参数」，参数名只在 param 里。
  */
 function extractLlmErrorInfo(rawText: string): LlmErrorInfo {
@@ -559,16 +560,25 @@ function extractLlmErrorInfo(rawText: string): LlmErrorInfo {
       message?: unknown;
       param?: unknown;
       code?: unknown;
+      /** 自定义网关（FastAPI / 自研代理）常用 detail 承载错误正文 */
+      detail?: { message?: unknown; error?: unknown; param?: unknown; code?: unknown } | unknown;
     };
     const nested = typeof parsed.error === 'object' && parsed.error ? parsed.error : null;
+    const detail =
+      typeof parsed.detail === 'object' && parsed.detail
+        ? (parsed.detail as { message?: unknown; error?: unknown; param?: unknown; code?: unknown })
+        : null;
     const message =
       text(nested?.message) ||
       (typeof parsed.error === 'string' ? parsed.error.trim() : '') ||
-      text(parsed.message);
+      text(parsed.message) ||
+      (typeof parsed.detail === 'string' ? parsed.detail.trim() : '') ||
+      text(detail?.message) ||
+      (typeof detail?.error === 'string' ? detail.error.trim() : '');
     return {
-      message,
-      param: text(nested?.param) || text(parsed.param),
-      code: text(nested?.code) || text(parsed.code) || text(nested?.type),
+      message: message || rawText.slice(0, 160).trim(),
+      param: text(nested?.param) || text(parsed.param) || text(detail?.param),
+      code: text(nested?.code) || text(parsed.code) || text(nested?.type) || text(detail?.code),
     };
   } catch {
     // 非 JSON 错误体直接截断
