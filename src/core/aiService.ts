@@ -544,6 +544,15 @@ interface LlmErrorInfo {
   code: string;
 }
 
+/** 错误体的对象部分：OpenAI 用 error，自建网关常用 detail */
+interface ErrorBody {
+  message?: unknown;
+  error?: unknown;
+  param?: unknown;
+  code?: unknown;
+  type?: unknown;
+}
+
 /**
  * 解析错误响应体。
  *
@@ -556,25 +565,22 @@ function extractLlmErrorInfo(rawText: string): LlmErrorInfo {
   const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
   try {
     const parsed = JSON.parse(rawText) as {
-      error?: { message?: unknown; param?: unknown; code?: unknown; type?: unknown } | string;
+      error?: ErrorBody | string;
       message?: unknown;
       param?: unknown;
       code?: unknown;
       /** 自定义网关（FastAPI / 自研代理）常用 detail 承载错误正文 */
-      detail?: { message?: unknown; error?: unknown; param?: unknown; code?: unknown } | unknown;
+      detail?: ErrorBody | string;
     };
     const nested = typeof parsed.error === 'object' && parsed.error ? parsed.error : null;
-    const detail =
-      typeof parsed.detail === 'object' && parsed.detail
-        ? (parsed.detail as { message?: unknown; error?: unknown; param?: unknown; code?: unknown })
-        : null;
+    const detail = typeof parsed.detail === 'object' && parsed.detail ? parsed.detail : null;
     const message =
       text(nested?.message) ||
       (typeof parsed.error === 'string' ? parsed.error.trim() : '') ||
       text(parsed.message) ||
       (typeof parsed.detail === 'string' ? parsed.detail.trim() : '') ||
       text(detail?.message) ||
-      (typeof detail?.error === 'string' ? detail.error.trim() : '');
+      text(detail?.error);
     return {
       message: message || rawText.slice(0, 160).trim(),
       param: text(nested?.param) || text(parsed.param) || text(detail?.param),
