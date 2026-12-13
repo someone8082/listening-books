@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { llmChat } from '../src/core/aiService';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { annotateChapter, llmChat, resetLlmCapabilitiesForTest } from '../src/core/aiService';
 import {
   LLM_PROVIDER_PRESETS,
   findProviderPreset,
@@ -7,6 +7,10 @@ import {
 } from '../src/core/llmProviders';
 import type { HttpRequest, HttpResponse } from '../src/core/httpClient';
 import type { LlmSettings } from '../src/types/models';
+
+beforeEach(() => {
+  resetLlmCapabilitiesForTest();
+});
 
 function llm(partial: Partial<LlmSettings> = {}): LlmSettings {
   return {
@@ -41,6 +45,10 @@ describe('LLM 供应商预设', () => {
       'custom',
     ]);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('Gemini 预设使用未退役的 gemini-3.5-flash-lite', () => {
+    expect(findProviderPreset('gemini').model).toBe('gemini-3.5-flash-lite');
   });
 
   it('预设端点均为 https，且除自定义外都有模型名', () => {
@@ -146,5 +154,50 @@ describe('llmChat 请求体温度处理', () => {
     expect(bodies[0].temperature).toBe(0.2);
     expect('temperature' in bodies[1]).toBe(false);
     expect(content).toBe('{"ok":true}');
+  });
+});
+
+describe('批量标注的参数能力记忆', () => {
+  it('同一端点+模型只探测一次 temperature，后续批次不再重复失败', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as {
+        messages: Array<{ role: string; content: string }>;
+        temperature?: number;
+      };
+      bodies.push(body as unknown as Record<string, unknown>);
+      if ('temperature' in body) {
+        return {
+          status: 400,
+          headers: {},
+          text: JSON.stringify({ error: { message: 'temperature is not supported' } }),
+        };
+      }
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: nums.map((i) => ({ i, speaker: '旁白' })),
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const lines = Array.from({ length: 200 }, (_, i) => `第${i}句内容`);
+    await annotateChapter(llm(), { lines, knownNames: [], detailedDirecting: false }, { transport });
+
+    // 3 批标注：仅第 1 批多一次温度探测 = 4 次请求（修复前为 6 次）
+    expect(bodies).toHaveLength(4);
+    expect(bodies.filter((body) => 'temperature' in body)).toHaveLength(1);
   });
 });

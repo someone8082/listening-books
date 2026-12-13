@@ -246,4 +246,84 @@ describe('MiMo LLM 旧预设迁移', () => {
   it('默认 LLM 使用未停用的 deepseek-flash', () => {
     expect(DEFAULT_SETTINGS.llm.model).toBe('deepseek-flash');
   });
+
+  it('Gemini 官方端点上的 gemini-2.5-flash 迁移为 gemini-3.5-flash-lite', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: {
+          provider: 'gemini',
+          apiKey: 'x',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          model: 'gemini-2.5-flash',
+        },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('gemini-3.5-flash-lite');
+  });
+
+  it('第三方端点上的 gemini-2.5-flash 不迁移', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: { provider: 'custom', apiKey: 'x', baseUrl: 'https://proxy.example/v1', model: 'gemini-2.5-flash' },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('gemini-2.5-flash');
+  });
+});
+
+describe('切换 LLM 端点时的 Key 保护', () => {
+  function seed(llm: Record<string, unknown>): void {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ llm }));
+  }
+
+  it('切换到另一家预设会清空旧 Key', () => {
+    seed({
+      provider: 'deepseek',
+      apiKey: 'sk-old',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-flash',
+    });
+
+    const next = patchSettings({
+      llm: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-6.1-terra' },
+    });
+
+    expect(next.llm.apiKey).toBe('');
+    expect(loadSettings().llm.apiKey).toBe('');
+  });
+
+  it('手动修改 Base URL 主机也会清空', () => {
+    seed({
+      provider: 'deepseek',
+      apiKey: 'sk-old',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-flash',
+    });
+    expect(patchSettings({ llm: { baseUrl: 'https://my-proxy.example/v1' } }).llm.apiKey).toBe('');
+  });
+
+  it('同主机改路径或只改模型时保留 Key', () => {
+    seed({
+      provider: 'deepseek',
+      apiKey: 'sk-old',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-flash',
+    });
+    expect(patchSettings({ llm: { baseUrl: 'https://api.deepseek.com/v1beta' } }).llm.apiKey).toBe(
+      'sk-old',
+    );
+    expect(patchSettings({ llm: { model: 'deepseek-v4-pro' } }).llm.apiKey).toBe('sk-old');
+  });
+
+  it('端口变化同样视为换端点', () => {
+    seed({
+      provider: 'custom',
+      apiKey: 'sk-old',
+      baseUrl: 'https://proxy.example:8443/v1',
+      model: 'mystery',
+    });
+    expect(patchSettings({ llm: { baseUrl: 'https://proxy.example:9443/v1' } }).llm.apiKey).toBe('');
+  });
 });

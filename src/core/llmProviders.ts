@@ -36,7 +36,8 @@ export const LLM_PROVIDER_PRESETS: ReadonlyArray<LlmProviderPreset> = [
     id: 'gemini',
     label: 'Gemini(兼容)',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.5-flash',
+    // gemini-2.5-flash 自 2026-12-01 起自动转发到 flash-lite，预设直接用新模型
+    model: 'gemini-3.5-flash-lite',
   },
   {
     id: 'qwen',

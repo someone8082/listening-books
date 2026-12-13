@@ -129,6 +129,7 @@ function isOfficialMimoEndpoint(baseUrl: string): boolean {
 }
 
 const OFFICIAL_DEEPSEEK_HOSTS = new Set(['api.deepseek.com']);
+const OFFICIAL_GOOGLE_HOSTS = new Set(['generativelanguage.googleapis.com']);
 
 /** 已停用的 DeepSeek 旧模型名（2026-07-24 之后调用会失败） */
 const LEGACY_DEEPSEEK_MODELS = new Set(['deepseek-chat', 'deepseek-reasoner']);
@@ -147,6 +148,13 @@ function migrateSettings(settings: AppSettings): AppSettings {
     LEGACY_DEEPSEEK_MODELS.has(settings.llm.model.trim())
   ) {
     settings.llm.model = 'deepseek-flash';
+  }
+  // Gemini 2.5 Flash 自 2026-12-01 起转发到 3.5 Flash Lite：仅官方端点下对齐
+  if (
+    isOfficialHost(settings.llm.baseUrl, OFFICIAL_GOOGLE_HOSTS) &&
+    settings.llm.model.trim() === 'gemini-2.5-flash'
+  ) {
+    settings.llm.model = 'gemini-3.5-flash-lite';
   }
   return settings;
 }
@@ -172,11 +180,40 @@ export function saveSettings(settings: AppSettings): void {
   }
 }
 
+/** 端点身份：协议 + 主机 + 端口；非法 URL 返回 null */
+function endpointOrigin(baseUrl: string): string | null {
+  const raw = baseUrl.trim();
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    return `${url.protocol}//${url.host.toLowerCase()}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 换端点必须清空 Key。
+ *
+ * 预设切换与手动改 Base URL 都经过 patchSettings；若用户把旧厂商的 Key 继续发给
+ * 新主机，等于把凭据泄露给另一家服务，所以协议/主机/端口任一变化就丢弃 Key，
+ * 等用户为新端点重新填写。同主机改路径（如 /v1 → /v1beta）视为同一端点，保留。
+ */
+function clearKeyWhenEndpointChanged(prev: AppSettings, next: AppSettings): AppSettings {
+  if (!next.llm.apiKey) return next;
+  const before = endpointOrigin(prev.llm.baseUrl);
+  const after = endpointOrigin(next.llm.baseUrl);
+  const sameEndpoint = before !== null && after !== null ? before === after : prev.llm.baseUrl.trim() === next.llm.baseUrl.trim();
+  return sameEndpoint ? next : { ...next, llm: { ...next.llm, apiKey: '' } };
+}
+
 export function patchSettings(patch: DeepPartial<AppSettings>): AppSettings {
-  const next = mergeDeep(
-    loadSettings() as unknown as Record<string, unknown>,
+  const current = loadSettings();
+  const merged = mergeDeep(
+    current as unknown as Record<string, unknown>,
     patch,
   ) as unknown as AppSettings;
+  const next = clearKeyWhenEndpointChanged(current, merged);
   saveSettings(next);
   return next;
 }

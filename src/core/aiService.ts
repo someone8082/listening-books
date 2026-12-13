@@ -494,6 +494,32 @@ function llmEndpoint(baseUrl: string): string {
   return joinEndpoint(baseUrl, '/chat/completions');
 }
 
+/**
+ * 端点+模型的参数能力缓存。
+ *
+ * 批量标注会连续发多批请求；若每次都在第一批里发现「不支持 temperature」，
+ * 后面每批都会再白白失败一次。这里按「端点 + 模型」记住结论，同一次运行内复用。
+ */
+type UnsupportedParam = 'temperature' | 'json';
+
+const unsupportedParams = new Map<string, Set<UnsupportedParam>>();
+
+function capabilityKey(settings: LlmSettings): string {
+  const endpoint = settings.baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+  return `${endpoint}|${settings.model.trim()}`;
+}
+
+function markUnsupported(key: string, param: UnsupportedParam): void {
+  const set = unsupportedParams.get(key) ?? new Set<UnsupportedParam>();
+  set.add(param);
+  unsupportedParams.set(key, set);
+}
+
+/** 测试用：清空能力缓存 */
+export function resetLlmCapabilitiesForTest(): void {
+  unsupportedParams.clear();
+}
+
 /** 从错误响应体里尽量提取服务端错误详情 */
 function extractLlmError(rawText: string): string {
   try {
@@ -521,12 +547,19 @@ export async function llmChat(
   const url = llmEndpoint(settings.baseUrl);
   if (!/^https?:\/\//i.test(url)) throw new LlmApiError('LLM Base URL 无效，需以 https:// 开头', 400);
 
+  const capKey = capabilityKey(settings);
+  const unsupported = unsupportedParams.get(capKey);
+  // 推理类模型（o 系列 / GPT-5 / Kimi K3 等）不接受自定义温度，直接不发该字段；
+  // 同一端点/模型探测过不支持后，后续批次也不再发
+  const skipTemperature =
+    Boolean(options.omitTemperature) ||
+    !supportsTemperature(settings.model) ||
+    Boolean(unsupported?.has('temperature'));
+  const wantJson = Boolean(options.json) && !unsupported?.has('json');
+
   const payload: Record<string, unknown> = { model: settings.model, messages };
-  // 推理类模型（o 系列 / GPT-5 / Kimi K3 等）不接受自定义温度，直接不发该字段
-  if (!options.omitTemperature && supportsTemperature(settings.model)) {
-    payload.temperature = options.temperature ?? 0.2;
-  }
-  if (options.json) payload.response_format = { type: 'json_object' };
+  if (!skipTemperature) payload.temperature = options.temperature ?? 0.2;
+  if (wantJson) payload.response_format = { type: 'json_object' };
   const body = JSON.stringify(payload);
   const response = await httpRequest(
     {
@@ -544,12 +577,14 @@ export async function llmChat(
   if (response.status !== 200) {
     const detail = extractLlmError(response.text);
     if (response.status === 400) {
-      // 模型不接受自定义温度：去掉 temperature 重试一次（未知模型也能自动兼容）
-      if (!options.omitTemperature && /temperature/i.test(detail)) {
+      // 模型不接受自定义温度：记住结论并去掉该参数重试（未知模型也能自动兼容）
+      if (!skipTemperature && /temperature/i.test(detail)) {
+        markUnsupported(capKey, 'temperature');
         return llmChat(settings, messages, deps, { ...options, omitTemperature: true });
       }
-      // 有些 OpenAI 兼容端点不支持 response_format：自动不带该字段降级重试一次
-      if (options.json) {
+      // 有些 OpenAI 兼容端点不支持 response_format：记住并降级重试一次
+      if (wantJson) {
+        markUnsupported(capKey, 'json');
         return llmChat(settings, messages, deps, { ...options, json: false });
       }
     }

@@ -909,6 +909,9 @@ export function SettingsPage() {
                 value={settings.llm.apiKey}
                 onInput={(event) => updateAppSettings({ llm: { apiKey: event.currentTarget.value } })}
               />
+              <span class="field__hint">
+                Key 只对当前端点生效：切换供应商或改动 Base URL 会自动清空，需为新端点重新填写
+              </span>
             </label>
             <div class="input-with-btn">
               <button
