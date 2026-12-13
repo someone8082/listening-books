@@ -221,23 +221,43 @@ interface NativeTtsPluginLike {
   getSupportedVoices?: () => Promise<{ voices: NativeVoiceLike[] }>;
 }
 
+interface NativePluginHolder {
+  plugin: NativeTtsPluginLike;
+}
+
 let nativePlugin: NativeTtsPluginLike | null = null;
-let nativePluginLoading: Promise<NativeTtsPluginLike | null> | null = null;
+let nativePluginLoading: Promise<NativePluginHolder | null> | null = null;
 
 /** 原生端也最多 2.0x，与 clampSystemRate 的上限保持一致 */
 const NATIVE_MAX_RATE = 2.0;
 
-function loadNativePlugin(): Promise<NativeTtsPluginLike | null> {
-  if (nativePlugin) return Promise.resolve(nativePlugin);
+/**
+ * 必须把 Capacitor 插件包在普通对象里再经 Promise 返回：
+ * registerPlugin() 返回的是拦截所有属性访问的 Proxy（不排除 `then`）。
+ * 若直接把 Proxy 作为 Promise 返回值，JS 会误判成 Thenable 并调用
+ * `TextToSpeech.then()`，触发 Android 未实现异常且 Promise 永久挂起。
+ */
+function loadNativePlugin(): Promise<NativePluginHolder | null> {
+  if (nativePlugin) return Promise.resolve({ plugin: nativePlugin });
   if (!nativePluginLoading) {
     nativePluginLoading = import('@capacitor-community/text-to-speech')
       .then((mod) => {
-        nativePlugin = mod.TextToSpeech as unknown as NativeTtsPluginLike;
-        return nativePlugin;
+        const plugin = mod.TextToSpeech as unknown as NativeTtsPluginLike;
+        nativePlugin = plugin;
+        return { plugin };
       })
-      .catch(() => null);
+      .catch(() => {
+        nativePluginLoading = null;
+        return null;
+      });
   }
   return nativePluginLoading;
+}
+
+/** 测试用：清空原生插件缓存，覆盖首次加载与二次命中两条路径 */
+export function resetNativeTtsPluginForTest(): void {
+  nativePlugin = null;
+  nativePluginLoading = null;
 }
 
 /** Android TextToSpeech.getMaxSpeechInputLength() 通常为 4000，留出安全余量 */
@@ -387,8 +407,9 @@ export class NativeSpeechBackend implements SpeechBackend {
     if (!text.trim()) return;
     if (signal?.aborted) return;
 
-    const plugin = await loadNativePlugin();
-    if (!plugin) throw new Error('系统语音引擎不可用，请确认已正确安装应用');
+    const loaded = await loadNativePlugin();
+    if (!loaded) throw new Error('系统语音引擎不可用，请确认已正确安装应用');
+    const { plugin } = loaded;
     if (signal?.aborted) return;
 
     await this.resolveVoice(plugin);

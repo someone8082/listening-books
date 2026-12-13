@@ -1,18 +1,47 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { speakMock, stopMock, voicesMock } = vi.hoisted(() => ({
+const { speakMock, stopMock, voicesMock, thenAccessMock } = vi.hoisted(() => ({
   speakMock: vi.fn(),
   stopMock: vi.fn(),
   voicesMock: vi.fn(),
+  thenAccessMock: vi.fn(),
 }));
 
-vi.mock('@capacitor-community/text-to-speech', () => ({
-  TextToSpeech: { speak: speakMock, stop: stopMock, getSupportedVoices: voicesMock },
-}));
+/**
+ * 模拟 Capacitor registerPlugin() 的真实 Proxy 行为：
+ * 未显式排除 `then`，访问任何未知属性都返回可调用的原生方法包装器。
+ * 若上层把插件 Proxy 直接作为 Promise 返回值，JS 会调用 `proxy.then(resolve, reject)`，
+ * 既不会回调 resolve/reject（永久挂起），又会产生未捕获拒绝。
+ */
+vi.mock('@capacitor-community/text-to-speech', () => {
+  const impl: Record<string, unknown> = {
+    speak: speakMock,
+    stop: stopMock,
+    getSupportedVoices: voicesMock,
+  };
+  const TextToSpeech = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === '$$typeof') return undefined;
+        if (prop === 'toJSON') return () => ({});
+        if (typeof prop === 'string' && prop in impl) return impl[prop];
+        if (prop === 'then') {
+          thenAccessMock();
+          return () => Promise.reject(new Error('"TextToSpeech.then()" is not implemented on android'));
+        }
+        return () =>
+          Promise.reject(new Error(`"TextToSpeech.${String(prop)}()" is not implemented on android`));
+      },
+    },
+  );
+  return { TextToSpeech };
+});
 
 import {
   NativeSpeechBackend,
   createSystemSpeechBackend,
+  resetNativeTtsPluginForTest,
   splitForNativeTts,
 } from '../src/core/systemTts';
 import { isNativePlatform } from '../src/core/platform';
@@ -31,9 +60,11 @@ const CHINESE_VOICES = {
 };
 
 beforeEach(() => {
+  resetNativeTtsPluginForTest();
   speakMock.mockReset();
   stopMock.mockReset();
   voicesMock.mockReset();
+  thenAccessMock.mockReset();
   stopMock.mockResolvedValue(undefined);
   voicesMock.mockResolvedValue(CHINESE_VOICES);
   globalWithCap.Capacitor = { isNativePlatform: () => true };
@@ -89,6 +120,19 @@ describe('NativeSpeechBackend（Android TextToSpeech）', () => {
     await expect(new NativeSpeechBackend().speak('测试', { rate: 1 })).rejects.toThrow(
       /文字转语音引擎不可用/,
     );
+  });
+
+  it('首次播放、二次命中缓存与连续两句续读均不会触发 Capacitor Proxy 的 then()', async () => {
+    speakMock.mockResolvedValue(undefined);
+    const backend = new NativeSpeechBackend();
+
+    await backend.speak('第一句旁白。', { rate: 1 });
+    await backend.speak('第二句旁白。', { rate: 1 });
+
+    expect(thenAccessMock).not.toHaveBeenCalled();
+    expect(speakMock).toHaveBeenCalledTimes(2);
+    expect(speakMock.mock.calls[0][0].text).toBe('第一句旁白。');
+    expect(speakMock.mock.calls[1][0].text).toBe('第二句旁白。');
   });
 
   it('自动续读：一句结束后 Promise 正常 resolve', async () => {
