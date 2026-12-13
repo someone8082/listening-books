@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
 import { getBookCacheStat, clearBookAudioCache } from '../src/core/audioCache';
 import { makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
-import { mimoTtsClient, type MimoAudioResult } from '../src/core/mimoTts';
+import { MimoNetworkError, MimoTtsClient, mimoTtsClient, type MimoAudioResult } from '../src/core/mimoTts';
 import {
   analyzeIdleCacheChapters,
+  classifyIdleCacheError,
   idleCacheProgress,
   loadPersistedIdleQueue,
   resetIdleCacheForTest,
@@ -240,5 +241,44 @@ describe('闲时缓存', () => {
     } finally {
       Reflect.deleteProperty(globalThis, 'localStorage');
     }
+  });
+
+  it('Android 原生 Read timed out 与包装后的连接文案均正确分类为 timeout 而非 network', async () => {
+    // 1) 文本兜底：含「连接」前缀与 Read timed out 后缀时仍判为 timeout
+    expect(classifyIdleCacheError(new Error('连接小米 MiMo 失败：Read timed out'), 5)).toEqual({
+      reason: 'timeout',
+    });
+    expect(classifyIdleCacheError(new Error('连接小米 MiMo 失败：connect timed out'), 5)).toEqual({
+      reason: 'timeout',
+    });
+
+    // 2) MimoTtsClient 透传原生 SocketTimeoutException 类型到 MimoNetworkError(kind='timeout')
+    const socketTimeout = new Error('Read timed out');
+    socketTimeout.name = 'SocketTimeoutException';
+    const client = new MimoTtsClient({
+      transport: async () => {
+        throw socketTimeout;
+      },
+      sleep: async () => {},
+    });
+    let thrown: unknown;
+    try {
+      await client.synthesize(
+        { mode: 'mimo_preset', text: '测试超时分类', presetVoice: '白桦', priority: 'batch' },
+        input.settings.mimo,
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(MimoNetworkError);
+    expect((thrown as MimoNetworkError).kind).toBe('timeout');
+    expect(classifyIdleCacheError(thrown, 5)).toEqual({ reason: 'timeout' });
+
+    // 3) 真实写入 idle_cache.error 诊断日志时 reason 为 timeout
+    vi.spyOn(mimoTtsClient, 'synthesize').mockRejectedValueOnce(thrown);
+    startIdleCache({ ...input, chapters: [firstChapter] });
+    await vi.waitFor(() => expect(idleCacheProgress.get()?.phase).toBe('retry_wait'));
+    const diag = getDiagnostics().find((entry) => entry.event === 'idle_cache.error');
+    expect(diag?.detail).toMatchObject({ reason: 'timeout', recoverable: true });
   });
 });

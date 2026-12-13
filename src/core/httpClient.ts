@@ -24,6 +24,40 @@ export interface HttpRequest {
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 120_000;
 
+export class HttpTimeoutError extends Error {
+  readonly timeoutMs: number;
+  constructor(timeoutMs: number, message?: string) {
+    super(message ?? `请求超时（${Math.round(timeoutMs / 1000)}s）`);
+    this.name = 'TimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/** 识别结构化超时错误及其 cause 链（兼容 Android SocketTimeoutException / Read timed out） */
+export function isTimeoutError(error: unknown): boolean {
+  if (error instanceof HttpTimeoutError) return true;
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const rec = current as { name?: unknown; message?: unknown; cause?: unknown };
+    const name = typeof rec.name === 'string' ? rec.name : '';
+    const message = typeof rec.message === 'string' ? rec.message : '';
+    if (
+      name === 'TimeoutError' ||
+      /SocketTimeoutException|TimeoutException/i.test(name) ||
+      /超时|timeout|timed[\s_-]?out|etimedout/i.test(message)
+    ) {
+      return true;
+    }
+    current = rec.cause;
+  }
+  if (typeof error === 'string') {
+    return /超时|timeout|timed[\s_-]?out|etimedout/i.test(error);
+  }
+  return false;
+}
+
 export interface HttpResponse {
   status: number;
   headers: Record<string, string>;
@@ -170,7 +204,7 @@ function withAbortAndTimeout<T>(
     signal?.addEventListener('abort', onAbort, { once: true });
     if (timeoutMs > 0) {
       timer = setTimeout(
-        () => finish(() => reject(new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）`))),
+        () => finish(() => reject(new HttpTimeoutError(timeoutMs))),
         timeoutMs,
       );
     }

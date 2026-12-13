@@ -392,6 +392,16 @@ export function extractJsonObject(text: string): unknown | null {
 // 纯函数：标注结果规整
 // ---------------------------------------------------------------------------
 
+/** 解析模型返回的行号（支持数字、"040"、"040:"，拒绝空串避免 Number("") === 0 误判） */
+function parseLineIndex(raw: unknown): number {
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/[:：]+$/, '').trim();
+    if (/^\d+$/.test(cleaned)) return Number(cleaned);
+  }
+  return Number.NaN;
+}
+
 /** 校验并规整 LLM 标注：越界行号丢弃、未知名/空说话人回退旁白、去除非字符串 tag/hint */
 export function normalizeAnnotation(
   raw: unknown,
@@ -426,9 +436,18 @@ export function normalizeAnnotation(
     for (const item of root.lines) {
       if (!item || typeof item !== 'object') continue;
       const l = item as Record<string, unknown>;
-      const i = typeof l.i === 'number' ? l.i : Number(l.i);
+      const rawIdx = l.i !== undefined ? l.i : l.index !== undefined ? l.index : l.line;
+      const i = parseLineIndex(rawIdx);
       if (!Number.isInteger(i) || i < 0 || i >= lineCount) continue;
-      let speaker = typeof l.speaker === 'string' ? l.speaker.trim() : '';
+      const rawSpeaker =
+        typeof l.speaker === 'string'
+          ? l.speaker
+          : typeof l.character === 'string'
+            ? l.character
+            : typeof l.role === 'string'
+              ? l.role
+              : '';
+      let speaker = rawSpeaker.trim();
       if (!speaker || speaker === 'unknown' || speaker === '未知') speaker = '旁白';
       // 未知角色名也接受（可能是新角色）；但保留「旁白」语义
       const line: AnnotatedLine = { i, speaker };
@@ -549,15 +568,17 @@ export function buildAnnotationMessages(input: {
     'characters 中 gender 必须从 "male"（男）/"female"（女）/"neutral"（未知或中性）中选取（男孩填 "male"、女孩填 "female"）；' +
     'ageGroup 必须从 "child"（童年）/"teen"（少年）/"youth"（青年）/"middle"（中年）/"elder"（老年）中选取。' +
     'characters.gender 记录角色全书常态性别；若遇灵魂互换/伪装等临时声线变化，不要改写角色全书性别，仅在该行 hint 中注明临时声线。';
+  const exampleIdx = dialogueIndices.length > 0 ? Number(dialogueIndices[0]) : base;
+  const lastIdx = base + Math.max(0, input.lines.length - 1);
   const user: ChatMessage = {
     role: 'user',
     content:
       `已有角色：${known}\n\n${contextBlock}请按行号对以下台词做归属标注：\n${numbered}\n\n` +
       `只返回形如 {"characters":[{"name":"顾念","aliases":["小念"],"gender":"female","ageGroup":"youth","voiceDescription":"清冷慵懒的年轻女声"}],` +
-      `"lines":[{"i":7,"speaker":"顾念","tag":"(哽咽)","inlinetag":"[轻叹]","hint":"接电话，声音发颤","skip":false}]} 的 JSON；` +
+      `"lines":[{"i":${exampleIdx},"speaker":"顾念","tag":"(哽咽)","inlinetag":"[轻叹]","hint":"接电话，声音发颤","skip":false}]} 的 JSON；` +
       `${enumRule}` +
       `tag 放段首情绪用括号 (风格) 如 (慵懒)/(哽咽)；inlinetag 放句中音频标签用方括号如 [叹气]/[轻笑]；hint 只放动作/语气（不要含标签）；` +
-      `行号 i 必须来自上面列表；${directingRule}${omitRule}`,
+      `行号 i 必须沿用上面列表中的原始整数编号（范围 ${base}–${lastIdx}，切勿从 0 重新编号）；${directingRule}${omitRule}`,
   };
   return [system, user];
 }
@@ -1212,6 +1233,19 @@ function isValidAnnotationSchema(raw: unknown): boolean {
   return Array.isArray(obj.lines);
 }
 
+/** 提取首条 line 对象的纯 ASCII 字段名用于诊断日志（不含任何正文、角色名或值） */
+function extractSampleLineKeys(rawObj: unknown): string | undefined {
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return undefined;
+  const lines = (rawObj as { lines?: unknown }).lines;
+  if (!Array.isArray(lines) || lines.length === 0) return undefined;
+  const first = lines.find((item) => item && typeof item === 'object' && !Array.isArray(item));
+  if (!first || typeof first !== 'object') return undefined;
+  const keys = Object.keys(first as Record<string, unknown>)
+    .filter((k) => /^[a-zA-Z0-9_]{1,20}$/.test(k))
+    .slice(0, 6);
+  return keys.length > 0 ? keys.join(',') : undefined;
+}
+
 /** 构造针对漏标对白的定向补试 Prompt（仅送漏标行及其邻近只读上文，体积小、命中率高） */
 function buildBackfillMessages(input: {
   allLines: readonly string[];
@@ -1355,7 +1389,47 @@ export async function annotateChapter(
     const truncated = response.finishReason === 'length';
     const rawObj = truncated ? null : extractJsonObject(response.content);
     const validSchema = rawObj !== null && isValidAnnotationSchema(rawObj);
-    const normalized = validSchema ? normalizeAnnotation(rawObj, input.lines.length, known) : null;
+    let normalized = validSchema ? normalizeAnnotation(rawObj, input.lines.length, known) : null;
+
+    // 兼容非首批次（start > 0）中模型误将行号从 0 重新编号（0..slice.length-1）的情况：
+    // 仅当本批范围内命中 0 条、全部返回行号都落在 [0, slice.length) 且与本批对白位置明确对齐时才平移 +start，
+    // 绝不对 1-based 或歧义偏移做盲目猜测。
+    if (normalized && start > 0 && normalized.lines.length > 0) {
+      const inRangeBefore = normalized.lines.filter((l) => l.i >= start && l.i < end).length;
+      const allWithinLocal = normalized.lines.every((l) => l.i >= 0 && l.i < slice.length);
+      if (inRangeBefore === 0 && allWithinLocal) {
+        const hasZero = normalized.lines.some((l) => l.i === 0);
+        let canRemapZeroBased = false;
+        let zeroHits = 0;
+        if (sliceIsDialogue && batchDialogueCount > 0) {
+          zeroHits = normalized.lines.filter(
+            (l) => Boolean(sliceIsDialogue[l.i]) && !Boolean(sliceManual?.[l.i]),
+          ).length;
+          const oneHits = normalized.lines.filter(
+            (l) => l.i >= 1 && Boolean(sliceIsDialogue[l.i - 1]) && !Boolean(sliceManual?.[l.i - 1]),
+          ).length;
+          canRemapZeroBased =
+            zeroHits > 0 &&
+            zeroHits > oneHits &&
+            (hasZero || zeroHits >= Math.ceil(batchDialogueCount * 0.5));
+        } else {
+          canRemapZeroBased = hasZero && normalized.lines.length >= Math.min(2, slice.length);
+        }
+        if (canRemapZeroBased) {
+          normalized = {
+            ...normalized,
+            lines: normalized.lines.map((l) => ({ ...l, i: l.i + start })),
+          };
+          logDiag('info', 'ai.annotate.remapped_relative_indices', {
+            model: settings.model,
+            batchStart: start,
+            batchSize: slice.length,
+            count: normalized.lines.length,
+            zeroHits,
+          });
+        }
+      }
+    }
 
     // 校验有待归属对白的批次不能返回 0 条对白（防止 `{"lines":[]}` 把有对白的批次静默当成功）
     const returnedBatchDialogues =
@@ -1382,6 +1456,21 @@ export async function annotateChapter(
             ? 'invalid_schema'
             : 'missing_dialogues';
 
+      const rawLinesCount =
+        rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj) && Array.isArray((rawObj as { lines?: unknown }).lines)
+          ? ((rawObj as { lines: unknown[] }).lines.length)
+          : 0;
+      const normalizedLinesCount = normalized?.lines.length ?? 0;
+      const inRangeLinesCount = normalized
+        ? normalized.lines.filter((l) => l.i >= start && l.i < end).length
+        : 0;
+      const minLineIndex =
+        normalized && normalized.lines.length > 0 ? normalized.lines[0].i : undefined;
+      const maxLineIndex =
+        normalized && normalized.lines.length > 0
+          ? normalized.lines[normalized.lines.length - 1].i
+          : undefined;
+
       logDiag('warn', 'ai.annotate.parse_failed', {
         model: settings.model,
         finishReason: response.finishReason || 'unknown',
@@ -1392,6 +1481,12 @@ export async function annotateChapter(
         batchStart: start,
         batchSize: slice.length,
         batchDialogueCount,
+        rawLinesCount,
+        normalizedLinesCount,
+        inRangeLinesCount,
+        minLineIndex,
+        maxLineIndex,
+        sampleLineKeys: extractSampleLineKeys(rawObj),
         depth,
         formatRetried,
         errorKind,

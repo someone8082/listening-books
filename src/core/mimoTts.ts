@@ -21,6 +21,7 @@ import {
   defaultHttpTransport,
   getHeader,
   httpRequest,
+  isTimeoutError,
   joinEndpoint,
   parseRetryAfterSec,
   type HttpTransport,
@@ -243,6 +244,18 @@ export class MimoRateLimitError extends MimoApiError {
       waitSec,
     );
     this.name = 'MimoRateLimitError';
+  }
+}
+
+export class MimoNetworkError extends Error {
+  readonly kind: 'timeout' | 'network';
+  readonly cause?: unknown;
+
+  constructor(kind: 'timeout' | 'network', message: string, cause?: unknown) {
+    super(message);
+    this.name = 'MimoNetworkError';
+    this.kind = kind;
+    this.cause = cause;
   }
 }
 
@@ -735,8 +748,10 @@ export class MimoTtsClient {
           await this.sleep(2000 * 2 ** (transientAttempts - 1), request.signal);
           continue;
         }
-        throw new Error(
+        throw new MimoNetworkError(
+          isTimeoutError(error) ? 'timeout' : 'network',
           `连接小米 MiMo 失败：${error instanceof Error ? error.message : '网络异常'}`,
+          error,
         );
       }
 
@@ -917,8 +932,10 @@ export class MimoTtsClient {
           await this.sleep(2000 * 2 ** (transientAttempts - 1), request.signal);
           continue;
         }
-        throw new Error(
+        throw new MimoNetworkError(
+          isTimeoutError(error) ? 'timeout' : 'network',
           `连接小米 MiMo 失败：${error instanceof Error ? error.message : '网络异常'}`,
+          error,
         );
       }
       this.poolLastEnded.set(keySlot, this.now());

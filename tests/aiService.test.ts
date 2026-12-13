@@ -741,4 +741,142 @@ describe('annotateChapter 长章分批', () => {
     );
     expect(omittedDialogueCount).toBe(0);
   });
+
+  it('非首批次（batchStart > 0）Prompt 动态标明行号范围；模型误回 0-based 相对行号时安全自动恢复', async () => {
+    const msgs = buildAnnotationMessages({
+      lines: ['旁白行', '对白行'],
+      knownNames: ['乔南'],
+      detailedDirecting: false,
+      startIndex: 40,
+      lineIsDialogue: [false, true],
+    });
+    const userMsg = msgs.find((m) => m.role === 'user')!.content;
+    expect(userMsg).toContain('"i":41');
+    expect(userMsg).toContain('范围 40–41');
+    expect(userMsg).toContain('切勿从 0 重新编号');
+
+    // 80 句按 40+40 分批：第 2 批（40..79）模拟模型返回相对行号 0..39
+    const lines = Array.from({ length: 80 }, (_, i) => (i % 3 === 1 ? `「第${i}句对白」` : `第${i}句旁白`));
+    const lineIsDialogue = lines.map((_, i) => i % 3 === 1);
+    let calls = 0;
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      calls += 1;
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      const batchStart = nums[0] ?? 0;
+      const out = nums.map((globalIdx, localIdx) => ({
+        // 故意在第 2 批返回 0-based 相对行号（0..39），复现 Agnes 非首批次行为
+        i: batchStart > 0 ? localIdx : globalIdx,
+        speaker: lineIsDialogue[globalIdx] ? '沐想想' : '旁白',
+      }));
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '沐想想', gender: 'female' }],
+                  lines: out,
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, lineIsDialogue, knownNames: [], detailedDirecting: false, batchSize: 40 },
+      { transport },
+    );
+
+    expect(calls).toBe(2);
+    expect(res.partial).toBe(false);
+    expect(res.omittedDialogueIndices).toEqual([]);
+    expect(res.lines.find((l) => l.i === 40)).toMatchObject({ speaker: '沐想想' });
+    expect(res.lines.find((l) => l.i === 41)).toMatchObject({ speaker: '旁白' });
+    expect(res.lines.find((l) => l.i === 43)).toMatchObject({ speaker: '沐想想' });
+    const remapDiag = getDiagnostics().find((d) => d.event === 'ai.annotate.remapped_relative_indices');
+    expect(remapDiag?.detail).toMatchObject({ batchStart: 40, batchSize: 40, count: 40 });
+  });
+
+  it('行号不匹配时 parse_failed 记录纯数字与字段名诊断（不含正文），且不误把空串 i 当作行 0', async () => {
+    // 确认空串 "" 不会被 Number("") 误解析为 0，带冒号 "002:" 可正常解析
+    const norm = normalizeAnnotation(
+      {
+        characters: [],
+        lines: [
+          { i: '', speaker: '甲' },
+          { i: '002:', speaker: '乙' },
+        ],
+      },
+      5,
+      [],
+    );
+    expect(norm.lines).toEqual([{ i: 2, speaker: '乙' }]);
+
+    // 模拟第 2 批（40..49）全部返回 1-based 错位索引（1..10）且仅指向非对白行：不盲目平移，并记录完整数字诊断
+    const lines = Array.from({ length: 50 }, (_, i) => `绝密正文句子${i}`);
+    const lineIsDialogue = lines.map((_, i) => i >= 40 && i % 2 === 0);
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      if ((nums[0] ?? 0) === 0) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ characters: [], lines: [] }) } }],
+          }),
+        };
+      }
+      // 返回 1-based 偶数行（与 local 0-based 对白完全错开），且使用非标准字段名测试 sampleLineKeys
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: [
+                    { i: 1, speaker: '甲', tag: '(笑)' },
+                    { i: 3, speaker: '甲' },
+                    { i: 10, speaker: '甲' },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, lineIsDialogue, knownNames: [], detailedDirecting: false, batchSize: 40 },
+      { transport },
+    );
+    expect(res.partial).toBe(true);
+    const diag = getDiagnostics().find((d) => d.event === 'ai.annotate.parse_failed');
+    expect(diag?.detail).toMatchObject({
+      errorKind: 'missing_dialogues',
+      batchStart: 40,
+      rawLinesCount: 3,
+      normalizedLinesCount: 3,
+      inRangeLinesCount: 0,
+      minLineIndex: 1,
+      maxLineIndex: 10,
+      sampleLineKeys: 'i,speaker,tag',
+    });
+    expect(JSON.stringify(diag)).not.toContain('绝密正文');
+  });
 });

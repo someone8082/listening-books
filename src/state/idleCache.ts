@@ -11,7 +11,14 @@
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
 import { logDiag } from '../core/diagnostics';
-import { MimoApiError, MimoRateLimitError, findMimoPresetVoice, parseApiKeys } from '../core/mimoTts';
+import { isTimeoutError } from '../core/httpClient';
+import {
+  MimoApiError,
+  MimoNetworkError,
+  MimoRateLimitError,
+  findMimoPresetVoice,
+  parseApiKeys,
+} from '../core/mimoTts';
 import { cacheSegmentAudio, engineToMode, planChapterSegments, playerEngine } from './player';
 import { createStore } from './signal';
 
@@ -382,7 +389,7 @@ export async function stopIdleCache(bookId?: string): Promise<void> {
   }
 }
 
-function classifyIdleCacheError(
+export function classifyIdleCacheError(
   error: unknown,
   cacheableTotal: number,
 ): { reason: string; status?: number } {
@@ -392,8 +399,12 @@ function classifyIdleCacheError(
     if (error.status === 401 || error.status === 403) return { reason: 'auth', status: error.status };
     return { reason: 'http', status: error.status };
   }
+  if (error instanceof MimoNetworkError) {
+    return { reason: error.kind };
+  }
+  if (isTimeoutError(error)) return { reason: 'timeout' };
   const msg = error instanceof Error ? error.message : String(error);
-  if (/超时|timeout/i.test(msg)) return { reason: 'timeout' };
+  if (/超时|timeout|timed[\s_-]?out|etimedout/i.test(msg)) return { reason: 'timeout' };
   if (/连接|网络|network|fetch/i.test(msg)) return { reason: 'network' };
   return { reason: 'unknown' };
 }
