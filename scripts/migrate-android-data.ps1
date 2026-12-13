@@ -1,10 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
-  利用 Android 调试版（debuggable=true）的 `adb shell run-as` 安全备份与恢复轻咕听书本机数据。
+  利用 Android 调试版（debuggable=true）的 `adb shell run-as` 安全备份、恢复与回滚轻咕听书本机数据。
   安全保障：
   - 备份校验：核对归档内必须同时包含 Local Storage 与 IndexedDB，缺关键目录即判定失败
-  - 恢复强约束：必须显式传入 -Package（无默认值，防误操作旧版）；先校验归档、在目标私有临时目录解包并核对，
-    再保留原目录原子切换，任一步失败自动回滚
+  - 恢复强约束：必须显式传入 -Package（无默认值）；启动时先检测并自动修复上次中断的迁移（若 Default 缺失且 .restore_prev 存在，优先恢复旧目录，绝不先删 .restore_prev）
+  - 保留旧副本：切换成功后保留 app_webview/.restore_prev，待手机端验收无误后再手动 -Action cleanup-prev；任一异常可 -Action rollback，回滚失败明确报错绝不静默吞错
   - 凭据警示：生成的 .tar 包含明文 Local Storage（可能含 API Key），仅保存在 gitignored 的 tmp/backup/，严禁外传或入库
 
 .EXAMPLE
@@ -14,14 +14,21 @@
   # 2) 从旧版备份 WebView 数据到本机 tmp/backup/
   .\scripts\migrate-android-data.ps1 -Action backup -Package cn.qinggu.tts -AdbPath "D:\platform-tools\adb.exe"
 
-  # 3) 首轮先恢复到独立旁装版 cn.qinggu.tts.preview 验证，确认无误后再迁移正式包
+  # 3) 首轮先恢复到独立旁装版 cn.qinggu.tts.preview 验证
   .\scripts\migrate-android-data.ps1 -Action restore -Package cn.qinggu.tts.preview -BackupFile "tmp\backup\qinggu-data-xxxx.tar" -AdbPath "D:\platform-tools\adb.exe"
+
+  # 4) 如恢复后发现异常，立刻回滚旧副本；验收无误后清理旧副本
+  .\scripts\migrate-android-data.ps1 -Action rollback -Package cn.qinggu.tts.preview -AdbPath "D:\platform-tools\adb.exe"
+  .\scripts\migrate-android-data.ps1 -Action cleanup-prev -Package cn.qinggu.tts.preview -AdbPath "D:\platform-tools\adb.exe"
+
+  # 5) 纯本机离线演练（在临时目录测试「两次改名间中断再重试」，不连手机）
+  .\scripts\migrate-android-data.ps1 -Action self-test
 #>
 
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet('inspect', 'backup', 'restore')]
+  [ValidateSet('inspect', 'backup', 'restore', 'rollback', 'cleanup-prev', 'self-test')]
   [string]$Action,
 
   [string]$Package = '',
@@ -76,6 +83,156 @@ function Assert-ValidBackupArchive([string]$TarPath) {
   return $entries
 }
 
+# 生成运行在目标应用私有目录（或本机自测目录）中的防中断恢复脚本
+function Build-SafeRestoreShellScript([string]$RemoteTarPath) {
+  $tpl = @'
+set -e
+mkdir -p app_webview
+
+# 0) 启动时先识别上次未完成的迁移：若 Default 缺失且 .restore_prev 存在，优先恢复旧目录
+if [ ! -d "app_webview/Default" ] && [ -d "app_webview/.restore_prev" ]; then
+  if ! mv app_webview/.restore_prev app_webview/Default; then
+    echo "CRITICAL_PREFLIGHT_RECOVERY_FAILED: Default 缺失且无法从 .restore_prev 恢复" >&2
+    exit 10
+  fi
+  echo "RECOVERED_INTERRUPTED_MIGRATION: 已从 .restore_prev 恢复原有 Default"
+fi
+
+# 1) 仅清理临时解包区（绝不触碰 .restore_prev 或 Default）
+rm -rf app_webview/.restore_stage
+mkdir -p app_webview/.restore_stage
+if ! tar -xf "__REMOTE__" -C app_webview/.restore_stage; then
+  rm -rf app_webview/.restore_stage
+  echo "RESTORE_EXTRACT_FAILED: 归档解包失败，原有数据未改动" >&2
+  exit 2
+fi
+if [ ! -d "app_webview/.restore_stage/app_webview/Default/Local Storage" ] || [ ! -d "app_webview/.restore_stage/app_webview/Default/IndexedDB" ]; then
+  rm -rf app_webview/.restore_stage
+  echo "RESTORE_VERIFY_FAILED: 归档内缺少 Local Storage 或 IndexedDB，原有数据未改动" >&2
+  exit 2
+fi
+
+# 2) 若本次恢复前已有未清理的旧副本，先保留到 .restore_prev_older 直到切换成功再清
+rm -rf app_webview/.restore_prev_older
+if [ -d "app_webview/Default" ]; then
+  if [ -d "app_webview/.restore_prev" ]; then
+    mv app_webview/.restore_prev app_webview/.restore_prev_older
+  fi
+  mv app_webview/Default app_webview/.restore_prev
+fi
+
+# 3) 切入新目录；若失败执行严格回滚，回滚失败必须明确报错退出
+if ! mv app_webview/.restore_stage/app_webview/Default app_webview/Default; then
+  if [ -d "app_webview/.restore_prev" ]; then
+    if mv app_webview/.restore_prev app_webview/Default; then
+      rm -rf app_webview/.restore_stage
+      echo "RESTORE_SWAP_FAILED_ROLLED_BACK_OK: 切换失败，已确认回滚原有 Default" >&2
+      exit 3
+    else
+      echo "CRITICAL_ROLLBACK_FAILED: 切换与回滚均失败，原有数据仍在 app_webview/.restore_prev，请勿删除！" >&2
+      exit 4
+    fi
+  fi
+  echo "RESTORE_SWAP_FAILED_NO_PREV: 切换失败且无旧目录可回滚" >&2
+  exit 5
+fi
+
+# 4) 仅清理临时解包区与更早一轮副本；保留本次旧副本 app_webview/.restore_prev 待用户验收
+rm -rf app_webview/.restore_stage app_webview/.restore_prev_older
+echo "RESTORE_OK_PREV_PRESERVED"
+'@
+  return ($tpl -replace '__REMOTE__', $RemoteTarPath -replace "`r`n", "`n")
+}
+
+# 统一通过 stdin 把 POSIX 脚本送给 sh/bash，彻底避开 PowerShell 5.1 多行参数引号转义缺陷
+function Invoke-ShellScript([string]$Executable, [string[]]$Arguments, [string]$ScriptText, [string]$WorkingDir = '') {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Executable
+  $psi.Arguments = ($Arguments -join ' ')
+  if ($WorkingDir) { $psi.WorkingDirectory = $WorkingDir }
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.UseShellExecute = $false
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $writer = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
+  $writer.Write($ScriptText)
+  $writer.Flush()
+  $writer.Close()
+  $stdout = $proc.StandardOutput.ReadToEnd()
+  $stderr = $proc.StandardError.ReadToEnd()
+  $proc.WaitForExit()
+  return [PSCustomObject]@{ ExitCode = $proc.ExitCode; Stdout = $stdout; Stderr = $stderr }
+}
+
+# 本机沙箱自测：在不连手机的情况下用测试目录模拟「两次改名间中断后重试」与「验收后清理」
+if ($Action -eq 'self-test') {
+  $gitBash = ''
+  $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+  if ($gitCmd) {
+    $gitRoot = Split-Path (Split-Path $gitCmd.Source -Parent) -Parent
+    $candidate = Join-Path $gitRoot 'bin\bash.exe'
+    if (Test-Path $candidate) { $gitBash = $candidate }
+  }
+  if (-not $gitBash) {
+    $bashCmd = Get-Command bash -ErrorAction SilentlyContinue
+    if ($bashCmd -and ($bashCmd.Source -notmatch 'System32\\bash\.exe$')) {
+      $gitBash = $bashCmd.Source
+    }
+  }
+  if (-not $gitBash) {
+    throw "未找到 Git Bash，无法执行 POSIX 迁移脚本自测。"
+  }
+  $root = Join-Path (Get-Location) 'tmp\migrate-selftest'
+  if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+  New-Item -ItemType Directory -Force -Path $root | Out-Null
+  try {
+    # 构造一份合法的新归档（带 >1KB 数据）
+    $srcDir = Join-Path $root 'src'
+    New-Item -ItemType Directory -Force -Path (Join-Path $srcDir 'app_webview\Default\Local Storage') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $srcDir 'app_webview\Default\IndexedDB') | Out-Null
+    ('NEW_SETTINGS_' + ('x' * 1200)) | Set-Content (Join-Path $srcDir 'app_webview\Default\Local Storage\marker.txt') -Encoding UTF8
+    ('NEW_BOOKS_' + ('y' * 1200)) | Set-Content (Join-Path $srcDir 'app_webview\Default\IndexedDB\marker.txt') -Encoding UTF8
+    $goodTar = Join-Path $root 'good.tar'
+    & tar -cf $goodTar -C $srcDir app_webview/Default
+    Assert-ValidBackupArchive $goodTar | Out-Null
+
+    # 构造一份损坏的归档（非 tar）
+    $badTar = Join-Path $root 'bad.tar'
+    ('CORRUPT_' + ('z' * 1200)) | Set-Content $badTar -Encoding UTF8
+
+    # 场景 1：模拟「上次迁移在两次 mv 之间被中断」—— Default 缺失，唯一旧数据在 .restore_prev！
+    $work1 = Join-Path $root 'case_interrupted'
+    New-Item -ItemType Directory -Force -Path (Join-Path $work1 'app_webview\.restore_prev\Local Storage') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $work1 'app_webview\.restore_prev\IndexedDB') | Out-Null
+    'UNIQUE_OLD_DATA' | Set-Content (Join-Path $work1 'app_webview\.restore_prev\Local Storage\old.txt') -Encoding UTF8
+
+    # 1a) 先用损坏 tar 再次运行：应先恢复唯一旧数据到 Default，再在解包阶段失败，旧数据必须完好保留在 Default！
+    $scriptBad = Build-SafeRestoreShellScript '../bad.tar'
+    $res1a = Invoke-ShellScript $gitBash @('-s') $scriptBad $work1
+    if ($res1a.ExitCode -ne 2) { throw "自测 1a 失败：期望退出码 2，实际 $($res1a.ExitCode) ($($res1a.Stdout) $($res1a.Stderr))" }
+    $recoveredOld = Get-Content (Join-Path $work1 'app_webview\Default\Local Storage\old.txt') -Raw
+    if ($recoveredOld.Trim() -ne 'UNIQUE_OLD_DATA') { throw "自测 1a 失败：唯一旧数据未被恢复保留！" }
+
+    # 1b) 再次模拟中断态后用合法 tar 重试：应先恢复旧数据，再保留旧数据到 .restore_prev 并切入新数据
+    Remove-Item -Recurse -Force (Join-Path $work1 'app_webview\.restore_prev') -ErrorAction SilentlyContinue
+    Move-Item (Join-Path $work1 'app_webview\Default') (Join-Path $work1 'app_webview\.restore_prev')
+    $scriptGood = Build-SafeRestoreShellScript '../good.tar'
+    $res1b = Invoke-ShellScript $gitBash @('-s') $scriptGood $work1
+    if ($res1b.ExitCode -ne 0) { throw "自测 1b 失败：期望退出码 0，实际 $($res1b.ExitCode) ($($res1b.Stdout) $($res1b.Stderr))" }
+    $newMarker = Get-Content (Join-Path $work1 'app_webview\Default\Local Storage\marker.txt') -Raw
+    $prevOld = Get-Content (Join-Path $work1 'app_webview\.restore_prev\Local Storage\old.txt') -Raw
+    if (-not $newMarker.StartsWith('NEW_SETTINGS_')) { throw "自测 1b 失败：新数据未生效" }
+    if ($prevOld.Trim() -ne 'UNIQUE_OLD_DATA') { throw "自测 1b 失败：旧副本未保留在 .restore_prev" }
+
+    Write-Host "SELF_TEST_PASSED: 中断恢复（损坏归档不删旧数据）与正常切换（保留 .restore_prev 旧副本）均通过。"
+  } finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root
+  }
+  exit 0
+}
+
 Assert-ValidPackageName $Package
 $adb = Resolve-Adb
 Write-Host "使用 ADB: $adb"
@@ -95,7 +252,7 @@ if ($Action -eq 'inspect') {
   $pkgInfo | ForEach-Object { Write-Host $_.Line }
 
   Write-Host "`n--- 检查调试数据目录 (run-as $Package) ---"
-  & $adb shell run-as $Package ls -la app_webview/Default
+  & $adb shell run-as $Package ls -la app_webview
   if ($LASTEXITCODE -ne 0) {
     throw "run-as $Package 失败：该应用可能非 debuggable 或设备限制了调试访问。"
   }
@@ -172,42 +329,73 @@ if ($Action -eq 'restore') {
   & $adb shell chmod 644 $remoteTmp
 
   try {
-    Write-Host "4. 在目标私有临时目录解包、核对并安全切换（任一步失败自动回滚原目录）..."
-    $restoreCmd = @'
-set -e
-mkdir -p app_webview
-rm -rf app_webview/.restore_stage app_webview/.restore_prev
-mkdir -p app_webview/.restore_stage
-tar -xf "__REMOTE__" -C app_webview/.restore_stage
-if [ ! -d "app_webview/.restore_stage/app_webview/Default/Local Storage" ] || [ ! -d "app_webview/.restore_stage/app_webview/Default/IndexedDB" ]; then
-  rm -rf app_webview/.restore_stage
-  echo "RESTORE_VERIFY_FAILED" >&2
-  exit 2
-fi
-HAD_PREV=0
-if [ -d "app_webview/Default" ]; then
-  mv app_webview/Default app_webview/.restore_prev
-  HAD_PREV=1
-fi
-if ! mv app_webview/.restore_stage/app_webview/Default app_webview/Default; then
-  if [ "$HAD_PREV" = "1" ] && [ -d "app_webview/.restore_prev" ]; then
-    mv app_webview/.restore_prev app_webview/Default || true
-  fi
-  rm -rf app_webview/.restore_stage
-  echo "RESTORE_SWAP_FAILED_ROLLED_BACK" >&2
-  exit 3
-fi
-rm -rf app_webview/.restore_stage app_webview/.restore_prev
-'@ -replace '__REMOTE__', $remoteTmp -replace "`r`n", "`n"
-
-    & $adb shell "run-as $Package sh -c '$restoreCmd'"
-    if ($LASTEXITCODE -ne 0) {
-      throw "安全恢复失败（exit=$LASTEXITCODE），原 app_webview/Default 数据已自动保留或回滚。"
+    Write-Host "4. 在目标私有目录执行防中断安全恢复（先检测未完成迁移，验收前保留旧副本）..."
+    $restoreCmd = Build-SafeRestoreShellScript $remoteTmp
+    $res = Invoke-ShellScript $adb @('shell', "run-as $Package sh") $restoreCmd
+    if ($res.Stdout) { Write-Host $res.Stdout.TrimEnd() }
+    if ($res.Stderr) { Write-Host $res.Stderr.TrimEnd() }
+    if ($res.ExitCode -ne 0) {
+      throw "安全恢复失败（exit=$($res.ExitCode)），请查看上方错误输出（旧数据保护在 app_webview/Default 或 app_webview/.restore_prev）。"
     }
   } finally {
     & $adb shell rm -f $remoteTmp
   }
 
-  Write-Host "恢复成功！请在手机上打开 $Package 核对书架、音色库、角色绑定与设置。"
+  Write-Host "恢复完成！旧数据副本已保留在 app_webview/.restore_prev。"
+  Write-Host "请立即打开 $Package 验收书架、音色库、角色绑定与设置："
+  Write-Host "  - 若需回滚旧数据：.\scripts\migrate-android-data.ps1 -Action rollback -Package $Package"
+  Write-Host "  - 验收无误后释放旧副本：.\scripts\migrate-android-data.ps1 -Action cleanup-prev -Package $Package"
+  exit 0
+}
+
+if ($Action -eq 'rollback') {
+  Write-Host "停止 $Package 并从 app_webview/.restore_prev 严格回滚..."
+  & $adb shell am force-stop $Package
+  $rollbackCmd = @'
+set -e
+if [ ! -d "app_webview/.restore_prev" ]; then
+  echo "NO_PREV_BACKUP: 未找到 app_webview/.restore_prev，无法回滚" >&2
+  exit 2
+fi
+rm -rf app_webview/.rollback_failed_new
+if [ -d "app_webview/Default" ]; then
+  mv app_webview/Default app_webview/.rollback_failed_new
+fi
+if ! mv app_webview/.restore_prev app_webview/Default; then
+  echo "CRITICAL_ROLLBACK_FAILED: 无法将 .restore_prev 移回 Default，请手动排查" >&2
+  exit 4
+fi
+rm -rf app_webview/.rollback_failed_new
+echo "ROLLBACK_OK"
+'@ -replace "`r`n", "`n"
+  $res = Invoke-ShellScript $adb @('shell', "run-as $Package sh") $rollbackCmd
+  if ($res.Stdout) { Write-Host $res.Stdout.TrimEnd() }
+  if ($res.Stderr) { Write-Host $res.Stderr.TrimEnd() }
+  if ($res.ExitCode -ne 0) {
+    throw "回滚失败（exit=$($res.ExitCode)），请检查上方报错！"
+  }
+  Write-Host "已确认回滚成功，原数据已恢复至 app_webview/Default。"
+  exit 0
+}
+
+if ($Action -eq 'cleanup-prev') {
+  Write-Host "核对 $Package 的当前数据完好后清理旧副本 app_webview/.restore_prev..."
+  & $adb shell am force-stop $Package
+  $cleanupCmd = @'
+set -e
+if [ ! -d "app_webview/Default/Local Storage" ] || [ ! -d "app_webview/Default/IndexedDB" ]; then
+  echo "REFUSE_CLEANUP: 当前 app_webview/Default 不完整，拒绝删除 .restore_prev" >&2
+  exit 2
+fi
+rm -rf app_webview/.restore_prev app_webview/.restore_stage app_webview/.restore_prev_older
+echo "CLEANUP_OK"
+'@ -replace "`r`n", "`n"
+  $res = Invoke-ShellScript $adb @('shell', "run-as $Package sh") $cleanupCmd
+  if ($res.Stdout) { Write-Host $res.Stdout.TrimEnd() }
+  if ($res.Stderr) { Write-Host $res.Stderr.TrimEnd() }
+  if ($res.ExitCode -ne 0) {
+    throw "清理被拒绝或失败（exit=$($res.ExitCode)）。"
+  }
+  Write-Host "旧副本已安全清理。"
   exit 0
 }
