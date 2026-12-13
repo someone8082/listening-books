@@ -120,13 +120,14 @@ function pickClonedVoice(
  * 单句语气标签、单句指导语、全局兜底风格、输出格式（MP3 ↔ WAV）。
  */
 function buildStyleKey(input: {
+  engine: TtsEngine;
   sceneMode?: CloneSceneMode;
   character: CharacterProfile | null;
   voice?: ClonedVoice;
   settings: AppSettings;
   line: ScriptLine;
 }): string {
-  const { sceneMode, character, voice, settings, line } = input;
+  const { engine, sceneMode, character, voice, settings, line } = input;
   const parts = [
     sceneMode ?? voice?.styleMode ?? 'inherit',
     voice?.defaultStyle ?? '',
@@ -141,11 +142,57 @@ function buildStyleKey(input: {
   // 但只在非空时追加，否则无标签台词的既有缓存会全部失效。
   const inlineTag = line.inlineTag?.trim();
   if (inlineTag) parts.push(inlineTag);
+  // 换模型 / 换端点会改变音频字节；默认配置不追加，保证既有缓存继续命中
+  const modelVariant = modelVariantKey(engine, settings);
+  if (modelVariant) parts.push(modelVariant);
   return parts.join('|');
 }
 
-/** 参考音频指纹：替换录音后缓存键必须变化，否则会命中旧音色的音频 */
+/** 各引擎的出厂模型名（与 DEFAULT_SETTINGS 保持一致） */
+const DEFAULT_ENGINE_MODELS: Partial<Record<TtsEngine, string>> = {
+  mimo_clone: 'mimo-v2.5-tts-voiceclone',
+  mimo_design: 'mimo-v2.5-tts-voicedesign',
+  mimo_preset: 'mimo-v2.5-tts',
+};
+
+const DEFAULT_MIMO_ENDPOINT = 'https://api.xiaomimimo.com/v1';
+
+/** 归一化端点：去掉尾部斜杠、主机小写，其余（含路径）保留 */
+function normalizeEndpoint(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+/** 非默认模型或端点时返回缓存键片段；默认配置返回空串 */
+function modelVariantKey(engine: TtsEngine, settings: AppSettings): string {
+  const defaults = DEFAULT_ENGINE_MODELS[engine];
+  if (!defaults) return '';
+  const model =
+    engine === 'mimo_clone'
+      ? settings.mimo.cloneModel
+      : engine === 'mimo_design'
+        ? settings.mimo.designModel
+        : settings.mimo.presetModel;
+  const parts: string[] = [];
+  const trimmedModel = model.trim();
+  if (trimmedModel && trimmedModel !== defaults) parts.push(`model=${trimmedModel}`);
+  const endpoint = normalizeEndpoint(settings.mimo.baseUrl);
+  if (endpoint && endpoint !== DEFAULT_MIMO_ENDPOINT) parts.push(`endpoint=${endpoint}`);
+  return parts.join(',');
+}
+
+/**
+ * 参考音频指纹：替换录音后缓存键必须变化，否则会命中旧音色的音频。
+ * 新数据用完整内容摘要；旧数据没有摘要时保留原弱指纹，避免升级即全量失效。
+ */
 function voiceFingerprint(voice: ClonedVoice): string {
+  if (voice.audioDigest) return `${voice.id}:${voice.audioDigest}`;
   return `${voice.id}:${voice.sizeBytes}:${voice.base64Data.slice(0, 24)}`;
 }
 
@@ -176,7 +223,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
         roleStyle: narrator?.voiceDescription.trim() || undefined,
         directingHint,
         voiceKey: voiceFingerprint(preferred),
-        styleKey: buildStyleKey({ character: narrator, voice: preferred, settings, line }),
+        styleKey: buildStyleKey({ engine: 'mimo_clone', character: narrator, voice: preferred, settings, line }),
       };
     }
 
@@ -202,7 +249,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
           clonedVoice: fallback,
           directingHint,
           voiceKey: voiceFingerprint(fallback),
-          styleKey: buildStyleKey({ character: null, voice: fallback, settings, line }),
+          styleKey: buildStyleKey({ engine: 'mimo_clone', character: null, voice: fallback, settings, line }),
         }
       : systemVoice(book.id, 'fallback');
   }
@@ -220,7 +267,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       roleStyle,
       directingHint,
       voiceKey: `design:${designPrompt}`,
-      styleKey: buildStyleKey({ sceneMode, character, settings, line }),
+      styleKey: buildStyleKey({ engine: 'mimo_design', sceneMode, character, settings, line }),
     };
   }
 
@@ -234,7 +281,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       roleStyle,
       directingHint,
       voiceKey: `preset:${preset}`,
-      styleKey: buildStyleKey({ sceneMode, character, settings, line }),
+      styleKey: buildStyleKey({ engine: 'mimo_preset', sceneMode, character, settings, line }),
     };
   }
 
@@ -253,7 +300,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
         roleStyle,
         directingHint,
         voiceKey: voiceFingerprint(cloned),
-        styleKey: buildStyleKey({ sceneMode, character, voice: cloned, settings, line }),
+        styleKey: buildStyleKey({ engine: 'mimo_clone', sceneMode, character, voice: cloned, settings, line }),
       };
     }
     // 克隆音色被删除：再退到预置音色，最后系统离线
@@ -265,7 +312,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       roleStyle,
       directingHint,
       voiceKey: `preset:${settings.mimo.defaultPresetVoice}`,
-      styleKey: buildStyleKey({ sceneMode, character, settings, line }),
+      styleKey: buildStyleKey({ engine: 'mimo_preset', sceneMode, character, settings, line }),
     };
   }
 

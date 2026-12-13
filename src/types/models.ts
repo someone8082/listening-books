@@ -35,6 +35,12 @@ export interface ClonedVoice {
   base64Data: string;
   durationSec: number;
   sizeBytes: number;
+  /**
+   * 参考音频内容摘要（16 位十六进制）。
+   * 旧数据可能没有：缺省时回退到 id+字节数+base64 头部的弱指纹，
+   * 一旦重新上传参考音频就会写入，从而让缓存键真正失效。
+   */
+  audioDigest?: string;
   createdAt: number;
 }
 

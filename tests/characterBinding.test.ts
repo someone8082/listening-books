@@ -219,6 +219,43 @@ describe('resolveVoiceForLine', () => {
     expect(after.voiceKey).not.toBe(before.voiceKey);
   });
 
+  it('参考音频摘要不同（等长同头）时缓存键必须不同', () => {
+    const baseVoice = voices[1] as ClonedVoice;
+    const resolve = (digest: string) =>
+      resolveVoiceForLine({
+        line: makeLine('c1'),
+        book: makeBook(),
+        characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+        clonedVoices: [{ ...baseVoice, audioDigest: digest }, voices[0] as ClonedVoice],
+        settings: makeSettings(),
+      });
+
+    const first = resolve('aaaa1111bbbb2222');
+    const second = resolve('cccc3333dddd4444');
+    expect(first.voiceKey).not.toBe(second.voiceKey);
+  });
+
+  it('切换 MiMo 模型或端点后缓存风格键变化，默认配置保持稳定', () => {
+    const resolve = (settings: AppSettings) =>
+      resolveVoiceForLine({
+        line: makeLine('c1'),
+        book: makeBook(),
+        characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_preset', presetVoice: '冰糖' })],
+        clonedVoices: voices,
+        settings,
+      });
+
+    const baseline = resolve(makeSettings());
+    // 默认配置：与不传额外字段的基线一致（不破坏既有缓存）
+    expect(resolve(makeSettings({ baseUrl: 'https://api.xiaomimimo.com/v1/' })).styleKey).toBe(
+      baseline.styleKey,
+    );
+    expect(resolve(makeSettings({ presetModel: 'mimo-v2.6-tts' })).styleKey).not.toBe(baseline.styleKey);
+    expect(resolve(makeSettings({ baseUrl: 'https://my-proxy.example/v1' })).styleKey).not.toBe(
+      baseline.styleKey,
+    );
+  });
+
   it('单句 directingHint 会透传并进入缓存键', () => {
     const base = {
       book: makeBook(),

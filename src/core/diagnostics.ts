@@ -23,15 +23,35 @@ const SECRET_KEY = /^(api[-_]?key|authorization|auth|token|access[-_]?token|refr
 const SECRET_VALUE = /\b(?:sk|tp)-[A-Za-z0-9._-]{4,}\b/g;
 const BEARER_VALUE = /Bearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
 const BASE64_AUDIO = /(data:audio\/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=]{16,}/gi;
+/**
+ * `api-key: demoValue12345`、`"authorization":"xxx"` 这类「字段名 + 值」的凭据。
+ * 服务端错误正文常原样回显请求头，值本身可能没有 sk- 前缀，必须按键名掩码。
+ */
+const CREDENTIAL_FIELD =
+  /((?:"?)(?:api[-_]?key|x-api-key|authorization|auth|access[-_]?token|refresh[-_]?token|token|secret|password)(?:"?)\s*[:=]\s*)(Bearer\s+[^\s,;}]+|"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+
+/** 保留引号与 Bearer 前缀，只替换值本身 */
+function maskCredentialFields(text: string): string {
+  return text.replace(CREDENTIAL_FIELD, (_match, prefix: string, value: string) => {
+    if (/^Bearer\s/i.test(value)) return `${prefix}Bearer ***`;
+    if (value.startsWith('"')) return `${prefix}"***"`;
+    if (value.startsWith("'")) return `${prefix}'***'`;
+    return `${prefix}***`;
+  });
+}
 
 const entries: DiagEntry[] = [];
 
-/** 文本脱敏：Key 值、Bearer、内联 base64 音频 */
+/** 仅做模式替换，不截断（导出整份日志时用） */
+function maskPatterns(text: string): string {
+  return maskCredentialFields(
+    text.replace(BASE64_AUDIO, '$1***').replace(BEARER_VALUE, 'Bearer ***'),
+  ).replace(SECRET_VALUE, '***');
+}
+
+/** 文本脱敏：Key 值、Bearer、字段名+值、内联 base64 音频（单值过长时截断） */
 export function maskSecrets(text: string): string {
-  const masked = text
-    .replace(BASE64_AUDIO, '$1***')
-    .replace(BEARER_VALUE, 'Bearer ***')
-    .replace(SECRET_VALUE, '***');
+  const masked = maskPatterns(text);
   return masked.length > MAX_TEXT_LENGTH ? `${masked.slice(0, MAX_TEXT_LENGTH)}…` : masked;
 }
 
@@ -86,15 +106,16 @@ export function formatDiagnostics(): string {
   const lines = [
     '# 轻咕听书 · 诊断日志（已脱敏，可安全分享）',
     `生成时间：${stamp(Date.now())}`,
-    `平台：${typeof navigator === 'undefined' ? 'unknown' : navigator.userAgent}`,
+    `平台：${typeof navigator === 'undefined' ? 'unknown' : maskPatterns(navigator.userAgent)}`,
     `条目数：${entries.length}`,
     '',
   ];
   for (const entry of entries) {
-    const detail = entry.detail === undefined ? '' : ` ${JSON.stringify(entry.detail)}`;
-    lines.push(`[${stamp(entry.at)}] ${entry.level.toUpperCase()} ${entry.event}${detail}`);
+    // 导出前再脱敏一次：即便写入路径未来放宽，导出物也不会漏凭据
+    const detail = entry.detail === undefined ? '' : ` ${maskPatterns(JSON.stringify(entry.detail))}`;
+    lines.push(`[${stamp(entry.at)}] ${entry.level.toUpperCase()} ${maskPatterns(entry.event)}${detail}`);
   }
-  return `${lines.join('\n')}\n`;
+  return maskPatterns(`${lines.join('\n')}\n`);
 }
 
 let installed = false;

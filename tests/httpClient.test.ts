@@ -1,0 +1,102 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defaultHttpTransport } from '../src/core/httpClient';
+
+interface NativeResponse {
+  status: number;
+  headers?: Record<string, string>;
+  data: unknown;
+}
+
+interface FakeCapacitorHttp {
+  request: (options: Record<string, unknown>) => Promise<NativeResponse>;
+}
+
+interface FakeCapacitor {
+  isNativePlatform?: () => boolean;
+  Plugins?: { CapacitorHttp?: FakeCapacitorHttp };
+}
+
+const globalWithCap = globalThis as unknown as { Capacitor?: FakeCapacitor };
+const originalCapacitor = globalWithCap.Capacitor;
+
+function installNative(request: FakeCapacitorHttp): void {
+  globalWithCap.Capacitor = {
+    isNativePlatform: () => true,
+    Plugins: { CapacitorHttp: request },
+  };
+}
+
+beforeEach(() => {
+  vi.useRealTimers();
+});
+
+afterEach(() => {
+  globalWithCap.Capacitor = originalCapacitor;
+  vi.useRealTimers();
+});
+
+describe('CapacitorHttp 原生传输', () => {
+  it('正常返回时解析为统一响应结构', async () => {
+    installNative({
+      request: async () => ({
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+        data: '{"ok":true}',
+      }),
+    });
+
+    const res = await defaultHttpTransport({ url: 'https://api.example.com/v1', method: 'POST' });
+    expect(res.status).toBe(200);
+    expect(res.text).toBe('{"ok":true}');
+    expect(res.headers['content-type']).toBe('application/json');
+  });
+
+  it('请求发出后取消：调用方立即收到 AbortError，不再等待原生返回', async () => {
+    let resolveNative: (value: NativeResponse) => void = () => {};
+    installNative({
+      request: () =>
+        new Promise<NativeResponse>((resolve) => {
+          resolveNative = resolve;
+        }),
+    });
+
+    const controller = new AbortController();
+    const pending = defaultHttpTransport({
+      url: 'https://api.example.com/v1',
+      signal: controller.signal,
+    });
+
+    // 原生请求已发出、尚未返回时取消
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    // 原生侧随后返回也不应影响已结束的调用
+    resolveNative({ status: 200, data: 'late' });
+  });
+
+  it('超时会主动失败，避免悬挂请求堵住串行队列', async () => {
+    vi.useFakeTimers();
+    installNative({ request: () => new Promise(() => {}) });
+
+    const pending = defaultHttpTransport({
+      url: 'https://api.example.com/v1',
+      timeoutMs: 5000,
+    });
+    const assertion = expect(pending).rejects.toThrow(/请求超时/);
+    await vi.advanceTimersByTimeAsync(5001);
+    await assertion;
+  });
+
+  it('调用前已取消则不发起请求', async () => {
+    const request = vi.fn(async () => ({ status: 200, data: 'x' }));
+    installNative({ request });
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      defaultHttpTransport({ url: 'https://api.example.com/v1', signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});

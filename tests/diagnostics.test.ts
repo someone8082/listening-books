@@ -23,6 +23,12 @@ describe('诊断日志脱敏', () => {
     expect(maskSecrets('第三章合成失败')).toBe('第三章合成失败');
   });
 
+  it('无 sk- 前缀的凭据也会按键名掩码（服务端回显请求头）', () => {
+    expect(maskSecrets('upstream 401: api-key: demoValue12345')).toBe('upstream 401: api-key: ***');
+    expect(maskSecrets('{"authorization":"Bearer abcdefghijkl"}')).toBe('{"authorization":"***"}');
+    expect(maskSecrets("x-api-key='demoValue'")).toBe("x-api-key='***'");
+  });
+
   it('内联 base64 音频被截断', () => {
     const masked = maskSecrets('voice: data:audio/wav;base64,UklGRgAAAABXQVZFZm10IBAAAAAB');
     expect(masked).toBe('voice: data:audio/wav;base64,***');
@@ -57,6 +63,17 @@ describe('诊断日志脱敏', () => {
     expect(text).toContain('平台：');
     expect(text).not.toContain('sk-should-never-appear');
     expect(text).not.toContain('abcdefghijkl');
+  });
+
+  it('导出端到端：虚构 Key 不出现在可分享日志里', () => {
+    logDiag('error', 'player.speak.failed', {
+      message: 'HTTP 401 Unauthorized: api-key: demoValue12345',
+      headers: '{"Authorization":"Bearer demoBearerValue"}',
+    });
+    const text = formatDiagnostics();
+    expect(text).not.toContain('demoValue12345');
+    expect(text).not.toContain('demoBearerValue');
+    expect(text).toContain('api-key: ***');
   });
 
   it('环形缓冲只保留最近 200 条', () => {

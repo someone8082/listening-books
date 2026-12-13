@@ -21,6 +21,7 @@ import {
   type PreparedVoiceAudio,
 } from '../core/voiceRecorder';
 import { saveClonedVoice, showToast } from '../state/store';
+import { digestBase64 } from '../core/contentDigest';
 import { MicIcon, PlayIcon, SoundWaveIcon, StopIcon, UploadIcon } from './icons';
 
 interface VoiceCloneSheetProps {
@@ -278,6 +279,8 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
         base64Data: audio.base64Data,
         durationSec: audio.durationSec,
         sizeBytes: audio.sizeBytes,
+        // 重新上传才写入摘要；沿用旧音频时保留原值（旧数据可能没有）
+        audioDigest: prepared ? digestBase64(prepared.base64Data) : editing?.audioDigest,
         createdAt: editing?.createdAt ?? Date.now(),
       };
       await saveClonedVoice(next, { setAsGlobalDefault: setAsDefault });

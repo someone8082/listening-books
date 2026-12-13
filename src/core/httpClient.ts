@@ -18,7 +18,11 @@ export interface HttpRequest {
   headers?: Record<string, string>;
   body?: string;
   signal?: AbortSignal;
+  /** 超时（毫秒），缺省 120s；用于避免原生请求悬挂占住串行队列 */
+  timeoutMs?: number;
 }
+
+export const DEFAULT_HTTP_TIMEOUT_MS = 120_000;
 
 export interface HttpResponse {
   status: number;
@@ -121,6 +125,61 @@ function headersToRecord(headers: Headers): Record<string, string> {
   return record;
 }
 
+/**
+ * 让 Promise 响应 AbortSignal 与超时。
+ *
+ * CapacitorHttp 的原生请求本身不可取消，但调用方（MiMo 串行队列）必须能立刻退出：
+ * 否则「停止闲时缓存 → 点播放」会被上一个在途请求堵住整个队列。
+ */
+function withAbortAndTimeout<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<T> {
+  if (!signal && timeoutMs <= 0) return promise;
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (action: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      action();
+    };
+    function onAbort(): void {
+      finish(() => reject(new DOMException('请求已取消', 'AbortError')));
+    }
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (timeoutMs > 0) {
+      timer = setTimeout(
+        () => finish(() => reject(new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）`))),
+        timeoutMs,
+      );
+    }
+
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => {
+        finish(() => reject(error instanceof Error ? error : new Error('请求失败')));
+      },
+    );
+  });
+}
+
 async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginLike): Promise<HttpResponse> {
   if (req.signal?.aborted) {
     throw new DOMException('请求已取消', 'AbortError');
@@ -133,13 +192,21 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
       data = req.body;
     }
   }
-  const response = await plugin.request({
-    url: req.url,
-    method: req.method ?? 'POST',
-    headers: req.headers,
-    data,
-    responseType: 'text',
-  });
+  const response = await withAbortAndTimeout(
+    plugin.request({
+      url: req.url,
+      method: req.method ?? 'POST',
+      headers: req.headers,
+      data,
+      responseType: 'text',
+    }),
+    req.signal,
+    req.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+  );
+  // 超时/取消后原生请求仍可能返回，这里只是不再有调用方在等它
+  if (req.signal?.aborted) {
+    throw new DOMException('请求已取消', 'AbortError');
+  }
   const text =
     typeof response.data === 'string'
       ? response.data
