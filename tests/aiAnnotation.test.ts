@@ -2,13 +2,17 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   aiAnnotationProgress,
+  aiDetailedDirectingStore,
   cancelAiAnnotation,
   resetAiAnnotationForTest,
+  setAiDetailedDirecting,
   startAnnotateBook,
 } from '../src/state/aiAnnotation';
-import { appStore, openBook } from '../src/state/store';
+import { appStore, applyAnnotation, openBook, removeBook } from '../src/state/store';
 import {
   clearAllStores,
+  deleteBook,
+  getBook,
   listChapters,
   listCharacters,
   putCharacter,
@@ -237,5 +241,150 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
     await task;
 
     expect(aiAnnotationProgress.get()?.status).toBe('cancelled');
+  });
+
+  it('P1：运行中途修改 LLM 端点/模型时暂停任务，绝不把下一章书稿自动发往新服务', async () => {
+    await saveBookWithChapters(makeBook('book-p1', '端点隔离测试', 2), [
+      makeChapter('book-p1', 0),
+      makeChapter('book-p1', 1),
+    ]);
+    await putCharacter(makeNarratorCharacter('book-p1'));
+    await openBook('book-p1');
+
+    const requestedUrls: string[] = [];
+    let releaseFirst: (res: HttpResponse) => void = () => {};
+    const transport = (req: HttpRequest): Promise<HttpResponse> => {
+      requestedUrls.push(req.url);
+      if (requestedUrls.length === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '主角乙', gender: 'female' }],
+                  lines: [{ i: 1, speaker: '主角乙' }],
+                }),
+              },
+            },
+          ],
+        }),
+      });
+    };
+
+    setAiDetailedDirecting(true);
+    const task = startAnnotateBook({
+      bookId: 'book-p1',
+      bookTitle: '端点隔离测试',
+      deps: { transport },
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    // 模拟用户在第 1 章请求期间切换了设置页 LLM 端点 B
+    appStore.set((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
+        llm: {
+          provider: 'custom',
+          apiKey: 'sk-provider-b',
+          baseUrl: 'https://api.provider-b.test/v1',
+          model: 'model-b',
+        },
+      },
+    }));
+
+    releaseFirst({
+      status: 200,
+      headers: {},
+      text: JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                characters: [{ name: '主角甲', gender: 'male' }],
+                lines: [{ i: 1, speaker: '主角甲' }],
+              }),
+            },
+          },
+        ],
+      }),
+    });
+    await task;
+
+    // 仅第 1 章发往原端点 A，绝不把第 2 章发往新端点 B，且任务进入 paused 并保留第 1 章成果
+    expect(requestedUrls).toEqual(['https://api.example.test/v1/chat/completions']);
+    expect(aiAnnotationProgress.get()).toMatchObject({
+      status: 'paused',
+      completedChapters: 1,
+      detailedDirecting: true,
+    });
+    // 模拟切页重挂后「精标模式」偏好仍保留为 true
+    expect(aiDetailedDirectingStore.get()).toBe(true);
+
+    // 用户确认后再次点击续跑：此时才把第 2 章发往新端点 B
+    await startAnnotateBook({
+      bookId: 'book-p1',
+      bookTitle: '端点隔离测试',
+      deps: { transport },
+    });
+    expect(requestedUrls).toEqual([
+      'https://api.example.test/v1/chat/completions',
+      'https://api.provider-b.test/v1/chat/completions',
+    ]);
+    expect(aiAnnotationProgress.get()?.status).toBe('done');
+  });
+
+  it('P2：解析中途删除书籍时立即终止任务且单事务原子放弃回写，IndexedDB 零残留孤儿章节与角色', async () => {
+    await saveBookWithChapters(makeBook('book-del', '待删测试书', 2), [
+      makeChapter('book-del', 0),
+      makeChapter('book-del', 1),
+    ]);
+    await putCharacter(makeNarratorCharacter('book-del'));
+    await openBook('book-del');
+
+    // 1) 并发删书：removeBook 应先取消并等待任务退出，再级联删除
+    const hangingTransport = (req: HttpRequest): Promise<HttpResponse> =>
+      new Promise((_, reject) => {
+        req.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
+          once: true,
+        });
+      });
+    const task = startAnnotateBook({
+      bookId: 'book-del',
+      bookTitle: '待删测试书',
+      deps: { transport: hangingTransport },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await removeBook('book-del');
+    await task;
+
+    expect(aiAnnotationProgress.get()?.status).toBe('cancelled');
+    expect(await getBook('book-del')).toBeUndefined();
+    expect(await listChapters('book-del')).toEqual([]);
+    expect(await listCharacters('book-del')).toEqual([]);
+
+    // 2) 迟到的标注提交（即便已拿到响应体，在落库前书已被删）：单事务原子校验必须拒绝写入，零残留
+    await saveBookWithChapters(makeBook('book-late', '迟到回写测试', 1), [makeChapter('book-late', 0)]);
+    await putCharacter(makeNarratorCharacter('book-late'));
+    await openBook('book-late');
+    await deleteBook('book-late');
+
+    const outcome = await applyAnnotation('book-late', 'book-late:0', {
+      characters: [{ name: '幽灵角色', gender: 'female' }],
+      lines: [{ i: 1, speaker: '幽灵角色' }],
+    });
+    expect(outcome.bookDeleted).toBe(true);
+    expect(await getBook('book-late')).toBeUndefined();
+    expect(await listChapters('book-late')).toEqual([]);
+    expect(await listCharacters('book-late')).toEqual([]);
   });
 });

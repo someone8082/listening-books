@@ -14,7 +14,9 @@ import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } fro
 import type { TabKey } from '../components/TabBar';
 import {
   aiAnnotationProgress,
+  aiDetailedDirectingStore,
   cancelAiAnnotation,
+  setAiDetailedDirecting,
   startAnnotateBook,
   startAnnotateChapter,
 } from '../state/aiAnnotation';
@@ -72,7 +74,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [mergeMode, setMergeMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeTarget, setMergeTarget] = useState('');
-  const [detailedDirecting, setDetailedDirecting] = useState(false);
+  const [detailedDirecting, setDetailedDirectingView] = useState(aiDetailedDirectingStore.get);
   const [matchBusy, setMatchBusy] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const [cacheSnap, setCacheSnap] = useState(idleCacheProgress.get);
@@ -84,9 +86,13 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     const syncAi = (): void => setAiSnap(aiAnnotationProgress.get());
     const unsubAi = aiAnnotationProgress.subscribe(syncAi);
     syncAi();
+    const syncDirecting = (): void => setDetailedDirectingView(aiDetailedDirectingStore.get());
+    const unsubDirecting = aiDetailedDirectingStore.subscribe(syncDirecting);
+    syncDirecting();
     return () => {
       unsubCache();
       unsubAi();
+      unsubDirecting();
     };
   }, []);
 
@@ -388,8 +394,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               <label class="check-row">
                 <input
                   type="checkbox"
-                  checked={detailedDirecting}
-                  onChange={(event) => setDetailedDirecting(event.currentTarget.checked)}
+                  disabled={aiRunning}
+                  checked={aiRunning && sameBookAiSnap ? sameBookAiSnap.detailedDirecting : detailedDirecting}
+                  onChange={(event) => setAiDetailedDirecting(event.currentTarget.checked)}
                 />
                 <span>精标导演模式（逐句填语气/动作，会打散旁白合并省流）</span>
               </label>

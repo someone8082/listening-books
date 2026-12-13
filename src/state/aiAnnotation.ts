@@ -2,24 +2,27 @@
  * 应用级 AI 角色解析队列（单章 / 全书续跑）
  *
  * 设计要点：
- * - 驻留应用级内存而非页面组件 state：切换「本书 / 播放 / 设置 / 书架」Tab 时不中断任务、不丢失进度与取消按钮。
- * - 每完成一章立刻落盘到 IndexedDB（经 book-switch 安全的 applyAnnotation），切书或应用被系统回收后已解析章节不丢。
- * - 「解析全书」默认智能续跑：自动跳过已完整解析（aiAnnotated === true 且非 partial）的章节，只补未解析与部分解析章节；
- *   全部完成后可显式触发重跑全书。
+ * - 驻留应用级内存而非页面组件 state：切换「本书 / 播放 / 设置 / 书架」Tab 时不中断任务、不丢失进度、取消按钮与精标勾选状态。
+ * - 任务启动时绑定 LLM 端点/模型/Key 快照：运行期间若用户在设置页更改 LLM 配置，绝不自动把后续章节书稿发往新端点，
+ *   而是保存已完成章并暂停任务，等用户明确确认后以新配置续跑。
+ * - 删书时通过钩子立即取消并等待该书任务退出；落盘走单事务原子校验书仍存在，绝不残留孤儿章节或角色。
+ * - 「解析全书」默认智能续跑：自动跳过已完整解析（aiAnnotated === true 且非 partial）的章节，只补未解析与部分解析章节。
  */
 
-import type { Chapter, CharacterProfile } from '../types/models';
+import type { Chapter, CharacterProfile, LlmSettings } from '../types/models';
 import { annotateChapter, type LlmDeps } from '../core/aiService';
 import { logDiag } from '../core/diagnostics';
+import { normalizeBaseUrl } from '../core/httpClient';
 import { getBook, listChapters, listCharacters } from '../storage/db';
 import { createStore } from './signal';
-import { appStore, applyAnnotation, showToast } from './store';
+import { appStore, applyAnnotation, registerBeforeRemoveBookHook, showToast } from './store';
 
 export interface AiAnnotationProgress {
-  status: 'running' | 'done' | 'cancelled' | 'error';
+  status: 'running' | 'paused' | 'done' | 'cancelled' | 'error';
   mode: 'chapter' | 'book';
   bookId: string;
   bookTitle: string;
+  detailedDirecting: boolean;
   totalChapters: number;
   completedChapters: number;
   skippedChapters: number;
@@ -31,6 +34,13 @@ export interface AiAnnotationProgress {
 }
 
 export const aiAnnotationProgress = createStore<AiAnnotationProgress | null>(null);
+
+/** 应用级「精标导演模式」勾选偏好（切换 Tab 不重置） */
+export const aiDetailedDirectingStore = createStore<boolean>(false);
+
+export function setAiDetailedDirecting(enabled: boolean): void {
+  aiDetailedDirectingStore.set(enabled);
+}
 
 interface ActiveAnnotationTask {
   bookId: string;
@@ -44,13 +54,21 @@ function clearActiveTask(controller: AbortController): void {
   if (activeTask?.controller === controller) activeTask = null;
 }
 
-function ensureLlmConfigured(): boolean {
+function hasLlmConfigChanged(bound: LlmSettings, current: LlmSettings): boolean {
+  return (
+    normalizeBaseUrl(bound.baseUrl) !== normalizeBaseUrl(current.baseUrl) ||
+    bound.model.trim() !== current.model.trim() ||
+    bound.apiKey.trim() !== current.apiKey.trim()
+  );
+}
+
+function captureBoundLlm(): LlmSettings | null {
   const llm = appStore.get().settings.llm;
   if (!llm.apiKey.trim() || !llm.baseUrl.trim() || !llm.model.trim()) {
     showToast('请先在设置页填写 AI 解析模型（LLM）', 'error');
-    return false;
+    return null;
   }
-  return true;
+  return { ...llm };
 }
 
 async function loadLatestChapters(bookId: string): Promise<Chapter[]> {
@@ -72,14 +90,14 @@ async function loadLatestCharacters(bookId: string): Promise<CharacterProfile[]>
 async function runSingleChapter(
   bookId: string,
   chapter: Chapter,
+  boundLlm: LlmSettings,
   detailedDirecting: boolean,
   signal: AbortSignal,
   deps?: LlmDeps,
-): Promise<{ partial: boolean; omittedDialogueCount: number }> {
+): Promise<{ partial: boolean; omittedDialogueCount: number; bookDeleted?: boolean }> {
   const liveCharacters = await loadLatestCharacters(bookId);
-  const llm = appStore.get().settings.llm;
   const result = await annotateChapter(
-    llm,
+    boundLlm,
     {
       lines: chapter.lines.map((l) => l.text),
       lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
@@ -114,6 +132,23 @@ export function cancelAiAnnotation(bookId?: string): void {
   }
 }
 
+/** 取消并等待目标书籍的 AI 解析任务彻底退出（供删书流程调用，杜绝竞态回写） */
+export async function stopAiAnnotationAndWait(bookId?: string): Promise<void> {
+  const task = activeTask;
+  if (!task) return;
+  if (bookId && task.bookId !== bookId) return;
+  if (!task.controller.signal.aborted) {
+    task.controller.abort('书籍已删除');
+  }
+  try {
+    await task.promise;
+  } catch {
+    // 退出等待不向上抛错
+  }
+}
+
+registerBeforeRemoveBookHook((bookId) => stopAiAnnotationAndWait(bookId));
+
 export interface AnnotateChapterTaskOptions {
   bookId: string;
   bookTitle: string;
@@ -128,8 +163,10 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
     showToast('已有 AI 解析任务正在进行，请先等待或取消', 'info');
     return activeTask.promise;
   }
-  if (!ensureLlmConfigured()) return Promise.resolve();
+  const boundLlm = captureBoundLlm();
+  if (!boundLlm) return Promise.resolve();
 
+  const detailedDirecting = options.detailedDirecting ?? aiDetailedDirectingStore.get();
   const controller = new AbortController();
   const promise = (async () => {
     try {
@@ -145,6 +182,7 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
         mode: 'chapter',
         bookId: options.bookId,
         bookTitle: options.bookTitle,
+        detailedDirecting,
         totalChapters: 1,
         completedChapters: 0,
         skippedChapters: 0,
@@ -158,10 +196,30 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
       const outcome = await runSingleChapter(
         options.bookId,
         chapter,
-        Boolean(options.detailedDirecting),
+        boundLlm,
+        detailedDirecting,
         controller.signal,
         options.deps,
       );
+      if (outcome.bookDeleted) {
+        const msg = '书籍已删除，已终止本章解析';
+        aiAnnotationProgress.set({
+          status: 'cancelled',
+          mode: 'chapter',
+          bookId: options.bookId,
+          bookTitle: options.bookTitle,
+          detailedDirecting,
+          totalChapters: 1,
+          completedChapters: 0,
+          skippedChapters: 0,
+          partialChapters: 0,
+          currentChapterNumber: chNum,
+          currentChapterTitle: chapter.title,
+          bookChapterCount: chapters.length,
+          message: msg,
+        });
+        return;
+      }
       const msg = outcome.partial
         ? `第 ${chNum} 章部分解析（仍有 ${outcome.omittedDialogueCount} 句对白未归属，已保留原说话人，可重试）`
         : `已解析第 ${chNum} 章`;
@@ -170,6 +228,7 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
         mode: 'chapter',
         bookId: options.bookId,
         bookTitle: options.bookTitle,
+        detailedDirecting,
         totalChapters: 1,
         completedChapters: 1,
         skippedChapters: 0,
@@ -182,12 +241,14 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
       showToast(msg, outcome.partial ? 'info' : 'success');
     } catch (error) {
       if (controller.signal.aborted) {
-        const msg = '已取消本章 AI 解析';
+        const deleted = controller.signal.reason === '书籍已删除';
+        const msg = deleted ? '书籍已删除，已终止本章解析' : '已取消本章 AI 解析';
         aiAnnotationProgress.set({
           status: 'cancelled',
           mode: 'chapter',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: 1,
           completedChapters: 0,
           skippedChapters: 0,
@@ -197,7 +258,7 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
           bookChapterCount: 0,
           message: msg,
         });
-        showToast(msg, 'info');
+        if (!deleted) showToast(msg, 'info');
       } else {
         const msg = error instanceof Error ? error.message : 'AI 解析失败';
         aiAnnotationProgress.set({
@@ -205,6 +266,7 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
           mode: 'chapter',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: 1,
           completedChapters: 0,
           skippedChapters: 0,
@@ -234,14 +296,16 @@ export interface AnnotateBookTaskOptions {
   deps?: LlmDeps;
 }
 
-/** 解析全书（应用级串行续跑，切页不断；若中断或被系统回收，下次点击自动从剩余未完成章续跑） */
+/** 解析全书（绑定启动时 LLM 快照、切页不断、删书不回写；中断后下次自动续跑剩余章） */
 export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<void> {
   if (activeTask) {
     showToast('已有 AI 解析任务正在进行，请先等待或取消', 'info');
     return activeTask.promise;
   }
-  if (!ensureLlmConfigured()) return Promise.resolve();
+  const boundLlm = captureBoundLlm();
+  if (!boundLlm) return Promise.resolve();
 
+  const detailedDirecting = options.detailedDirecting ?? aiDetailedDirectingStore.get();
   const controller = new AbortController();
   const promise = (async () => {
     let completed = 0;
@@ -279,6 +343,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           mode: 'book',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: 0,
           completedChapters: 0,
           skippedChapters,
@@ -301,6 +366,30 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
 
       for (const chIdx of targetIndices) {
         if (controller.signal.aborted) break;
+
+        // P1：启动时已绑定 LLM 端点/模型/Key，若期间用户改了设置则暂停并等待确认，绝不自动把书稿发往新端点
+        if (hasLlmConfigChanged(boundLlm, appStore.get().settings.llm)) {
+          const remaining = Math.max(0, totalTargets - completed);
+          const msg = `检测到 AI 模型/端点设置已变更，已暂停全书解析（已保存 ${completed} 章，剩余 ${remaining} 章）；如需改用新配置继续，请重新点击「继续解析」。`;
+          aiAnnotationProgress.set({
+            status: 'paused',
+            mode: 'book',
+            bookId: options.bookId,
+            bookTitle: options.bookTitle,
+            detailedDirecting,
+            totalChapters: totalTargets,
+            completedChapters: completed,
+            skippedChapters,
+            partialChapters,
+            currentChapterNumber,
+            currentChapterTitle,
+            bookChapterCount,
+            message: msg,
+          });
+          showToast(msg, 'info');
+          return;
+        }
+
         const stillExists = await getBook(options.bookId);
         if (!stillExists) {
           controller.abort('书籍已删除');
@@ -318,6 +407,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           mode: 'book',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: totalTargets,
           completedChapters: completed,
           skippedChapters,
@@ -331,18 +421,25 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         const outcome = await runSingleChapter(
           options.bookId,
           chapter,
-          Boolean(options.detailedDirecting),
+          boundLlm,
+          detailedDirecting,
           controller.signal,
           options.deps,
         );
+        if (outcome.bookDeleted) {
+          controller.abort('书籍已删除');
+          break;
+        }
         completed += 1;
         if (outcome.partial) partialChapters += 1;
       }
 
       if (controller.signal.aborted) {
+        const deleted = controller.signal.reason === '书籍已删除';
         const remaining = Math.max(0, totalTargets - completed);
-        const msg =
-          completed > 0
+        const msg = deleted
+          ? '书籍已删除，已终止全书解析'
+          : completed > 0
             ? `已停止全书解析（本轮已保存 ${completed} 章，剩余 ${remaining} 章下次可续跑）`
             : '已取消全书解析';
         aiAnnotationProgress.set({
@@ -350,6 +447,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           mode: 'book',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: totalTargets,
           completedChapters: completed,
           skippedChapters,
@@ -359,7 +457,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           bookChapterCount,
           message: msg,
         });
-        showToast(msg, 'info');
+        if (!deleted) showToast(msg, 'info');
         return;
       }
 
@@ -374,6 +472,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         mode: 'book',
         bookId: options.bookId,
         bookTitle: options.bookTitle,
+        detailedDirecting,
         totalChapters: totalTargets,
         completedChapters: completed,
         skippedChapters,
@@ -386,9 +485,11 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
       showToast(msg, partialChapters > 0 ? 'info' : 'success');
     } catch (error) {
       if (controller.signal.aborted) {
+        const deleted = controller.signal.reason === '书籍已删除';
         const remaining = Math.max(0, totalTargets - completed);
-        const msg =
-          completed > 0
+        const msg = deleted
+          ? '书籍已删除，已终止全书解析'
+          : completed > 0
             ? `已停止全书解析（本轮已保存 ${completed} 章，剩余 ${remaining} 章下次可续跑）`
             : '已取消全书解析';
         aiAnnotationProgress.set({
@@ -396,6 +497,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           mode: 'book',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: totalTargets,
           completedChapters: completed,
           skippedChapters,
@@ -405,7 +507,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           bookChapterCount,
           message: msg,
         });
-        showToast(msg, 'info');
+        if (!deleted) showToast(msg, 'info');
       } else {
         const errMsg = error instanceof Error ? error.message : 'AI 解析失败';
         const remaining = Math.max(0, totalTargets - completed);
@@ -424,6 +526,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           mode: 'book',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
+          detailedDirecting,
           totalChapters: totalTargets,
           completedChapters: completed,
           skippedChapters,
@@ -451,4 +554,5 @@ export function resetAiAnnotationForTest(): void {
   }
   activeTask = null;
   aiAnnotationProgress.set(null);
+  aiDetailedDirectingStore.set(false);
 }

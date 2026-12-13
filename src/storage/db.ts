@@ -156,6 +156,38 @@ export async function putChapter(chapter: Chapter): Promise<void> {
   await wrapTransaction(tx);
 }
 
+/**
+ * 原子提交单章 AI 标注结果：在同一 IndexedDB readwrite 事务内校验书籍仍存在。
+ * 若解析期间书籍已被删除，放弃全部章节与角色写入（避免残留孤儿数据）并返回 null；
+ * 否则一次性写入章节、角色列表与书籍 aiParsedChapters，返回更新后的 Book。
+ */
+export async function commitChapterAnnotationIfBookExists(
+  bookId: string,
+  nextChapter: Chapter,
+  characters: readonly CharacterProfile[],
+  aiParsedChapters: number,
+): Promise<Book | null> {
+  const db = await openDb();
+  const tx = db.transaction(['books', 'chapters', 'characters'], 'readwrite');
+  const booksStore = tx.objectStore('books');
+  const existingBook = await wrapRequest<Book | undefined>(
+    booksStore.get(bookId) as IDBRequest<Book | undefined>,
+  );
+  if (!existingBook) {
+    await wrapTransaction(tx);
+    return null;
+  }
+  const nextBook: Book = { ...existingBook, aiParsedChapters };
+  booksStore.put(nextBook);
+  tx.objectStore('chapters').put(nextChapter);
+  const charStore = tx.objectStore('characters');
+  for (const character of characters) {
+    charStore.put(character);
+  }
+  await wrapTransaction(tx);
+  return nextBook;
+}
+
 export async function updateReadingProgress(
   bookId: string,
   chapterIndex: number,
