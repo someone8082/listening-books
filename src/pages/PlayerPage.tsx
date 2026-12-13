@@ -245,7 +245,9 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
             {aiBusy
               ? 'AI 解析中…'
               : chapterForExport?.aiAnnotationStatus === 'partial'
-                ? `重试 AI 解析（漏 ${chapterForExport.aiOmittedDialogues ?? 0} 句）`
+                ? (chapterForExport.aiOmittedDialogues ?? 0) > 0
+                  ? `重试 AI 解析（漏 ${chapterForExport.aiOmittedDialogues} 句）`
+                  : '重试 AI 解析（未完成）'
                 : 'AI 解析本章'}
           </button>
           <button type="button" class="btn btn--ghost btn--sm" onClick={() => setReaderOpen(true)}>

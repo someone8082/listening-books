@@ -458,7 +458,12 @@ export async function applyAnnotation(
   bookId: string,
   chapterId: string,
   result: AnnotationResult,
-): Promise<{ partial: boolean; omittedDialogueCount: number; bookDeleted?: boolean }> {
+): Promise<{
+  partial: boolean;
+  omittedDialogueCount: number;
+  incompleteDetailed?: boolean;
+  bookDeleted?: boolean;
+}> {
   const existingBook = await getBook(bookId);
   if (!existingBook) return { partial: false, omittedDialogueCount: 0, bookDeleted: true };
 
@@ -543,19 +548,21 @@ export async function applyAnnotation(
     if (name && name !== '旁白' && !nameToId.has(name)) ensureCharacter(name);
   }
 
-  // 3) 按行号回填（区分手动指定、有意省略普通旁白与模型漏行）；
-  // 章节状态统一以回填后真正仍需处理的漏标对白数判定，杜绝「部分解析 · 漏 0 句」
+  // 3) 按行号回填（区分手动指定、有意省略普通旁白、精标空回包与模型漏行）；
+  // 精标模式整批返回空结果时保留原台词数据并显式标为未完成（aiAnnotated: false），防止续跑误跳过。
   const { lines, omittedDialogueCount } = applyAnnotationToLines(
     chapter.lines,
     result,
     nameToId,
     narratorId,
   );
-  const partial = omittedDialogueCount > 0;
+  const incompleteDetailed = Boolean(result.incompleteDetailed);
+  const partial = omittedDialogueCount > 0 || incompleteDetailed;
+  const preserveOriginalLines = incompleteDetailed && result.lines.length === 0;
 
   const nextChapter: Chapter = {
     ...chapter,
-    lines,
+    lines: preserveOriginalLines ? chapter.lines : lines,
     aiAnnotated: !partial,
     aiAnnotationStatus: partial ? 'partial' : 'complete',
     aiOmittedDialogues: omittedDialogueCount,
@@ -597,7 +604,7 @@ export async function applyAnnotation(
     loadChapter(nextChapter, lineIdx, { skipFlush: true });
     if (wasPlaying) play();
   }
-  return { partial, omittedDialogueCount, bookDeleted: false };
+  return { partial, omittedDialogueCount, incompleteDetailed, bookDeleted: false };
 }
 
 /** 应用「一键智能匹配音色」结果，返回改动角色数 */

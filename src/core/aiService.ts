@@ -153,7 +153,9 @@ export interface AnnotationResult {
   omitPlainNarrator?: boolean;
   /** 经主批次与定向补试后，仍未返回归属的对白行号 */
   omittedDialogueIndices?: number[];
-  /** 是否存在漏标对白（true 时调用方应标为「部分解析」而非整章已完成） */
+  /** 精标模式下是否存在整批返回空结果（重试后仍为空，章节不得标为已完成） */
+  incompleteDetailed?: boolean;
+  /** 是否存在漏标对白或精标空批次（true 时调用方应标为未完成/部分解析而非整章已完成） */
   partial?: boolean;
 }
 
@@ -551,7 +553,9 @@ export function buildAnnotationMessages(input: {
       '未知归属对白一律标为「旁白」，宁可归旁白也不要乱猜。' +
       '纯标点/纯拟声句（如「……」「？」）标 skip=true。' +
       (input.strictJsonReminder
-        ? '重要：上次输出未能解析为 JSON，请务必直接以 `{` 开头、`}` 结尾，严格符合标准 JSON 语法。'
+        ? input.detailedDirecting
+          ? '重要：上次输出未通过校验（或精标批次返回空 lines），请务必直接以 `{` 开头、`}` 结尾，并为本批每一行返回有效标注，不得返回空 lines 数组。'
+          : '重要：上次输出未能解析为 JSON 或未命中本批行号，请务必直接以 `{` 开头、`}` 结尾，严格符合标准 JSON 语法并沿用原始行号。'
         : ''),
   };
   const directingRule = input.detailedDirecting
@@ -1314,10 +1318,12 @@ export async function annotateChapter(
     lines: [],
     omitPlainNarrator,
     omittedDialogueIndices: [],
+    incompleteDetailed: false,
     partial: false,
   };
   const seenChar = new Set<string>();
   const lineByIndex = new Map<number, AnnotatedLine>();
+  let emptyDetailedBatches = 0;
 
   const registerKnown = (c: AnnotatedCharacter): void => {
     if (!seenChar.has(c.name)) {
@@ -1403,6 +1409,14 @@ export async function annotateChapter(
     const allOutOfRange =
       normalized !== null && normalized.lines.length > 0 && inRangeLinesCount === 0;
 
+    // 精标模式（omitPlainNarrator === false）要求逐句返回旁白/对白标注：
+    // 非空批次若返回 0 条本批有效行（例如纯旁白章返回 `{"lines":[]}`），绝不能视作成功完成。
+    const emptyDetailedBatch =
+      input.detailedDirecting &&
+      slice.length > 0 &&
+      normalized !== null &&
+      normalized.lines.length === 0;
+
     // 校验有待归属对白的批次不能返回 0 条对白（防止 `{"lines":[]}` 把有对白的批次静默当成功）
     const returnedBatchDialogues =
       normalized && sliceIsDialogue
@@ -1417,7 +1431,7 @@ export async function annotateChapter(
     const droppedAllDialogues =
       normalized !== null && batchDialogueCount > 0 && returnedBatchDialogues === 0;
 
-    if (!normalized || droppedAllDialogues || allOutOfRange) {
+    if (!normalized || droppedAllDialogues || allOutOfRange || emptyDetailedBatch) {
       const errorKind = truncated
         ? response.content.trim()
           ? 'truncated'
@@ -1428,7 +1442,9 @@ export async function annotateChapter(
             ? 'invalid_schema'
             : allOutOfRange
               ? 'out_of_range_indices'
-              : 'missing_dialogues';
+              : emptyDetailedBatch
+                ? 'empty_detailed_batch'
+                : 'missing_dialogues';
 
       const rawLinesCount =
         rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj) && Array.isArray((rawObj as { lines?: unknown }).lines)
@@ -1486,9 +1502,13 @@ export async function annotateChapter(
         return;
       }
 
-      // 仅对白全漏或行号越批（但返回了合法结构）：允许以「部分解析」继续走后续定向补试，
-      // acceptBatchResult 会严格过滤非 [start, end) 行，绝不把错位行号贴到本批。
-      if ((droppedAllDialogues || allOutOfRange) && normalized) {
+      // 仅对白全漏、行号越批或精标整批空回包（但返回了合法结构）：
+      // 限次重试耗尽后允许保留原数据并标为未完成/部分解析，绝不虚标整章已完成；
+      // acceptBatchResult 严格过滤非 [start, end) 行，绝不把错位行号贴到本批。
+      if ((droppedAllDialogues || allOutOfRange || emptyDetailedBatch) && normalized) {
+        if (input.detailedDirecting && inRangeLinesCount === 0 && slice.length > 0) {
+          emptyDetailedBatches += 1;
+        }
         acceptBatchResult(normalized, start, end);
         return;
       }
@@ -1575,7 +1595,8 @@ export async function annotateChapter(
 
     const remainingMissing = collectMissing();
     merged.omittedDialogueIndices = remainingMissing;
-    merged.partial = remainingMissing.length > 0;
+    merged.incompleteDetailed = emptyDetailedBatches > 0;
+    merged.partial = remainingMissing.length > 0 || emptyDetailedBatches > 0;
     if (remainingMissing.length > 0) {
       logDiag('info', 'ai.annotate.omitted_dialogue', {
         model: settings.model,
@@ -1583,6 +1604,9 @@ export async function annotateChapter(
         totalLines: input.lines.length,
       });
     }
+  } else if (emptyDetailedBatches > 0) {
+    merged.incompleteDetailed = true;
+    merged.partial = true;
   }
 
   merged.lines = [...lineByIndex.values()].sort((a, b) => a.i - b.i);

@@ -16,6 +16,9 @@ import {
   aiAnnotationProgress,
   aiDetailedDirectingStore,
   cancelAiAnnotation,
+  discardPendingBookReparse,
+  pendingBookReparseStore,
+  resumeBookReparse,
   setAiDetailedDirecting,
   startAnnotateBook,
   startAnnotateChapter,
@@ -77,6 +80,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [detailedDirecting, setDetailedDirectingView] = useState(aiDetailedDirectingStore.get);
   const [matchBusy, setMatchBusy] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
+  const [pendingReparse, setPendingReparseView] = useState(pendingBookReparseStore.get);
   const [cacheSnap, setCacheSnap] = useState(idleCacheProgress.get);
 
   useEffect(() => {
@@ -89,10 +93,14 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     const syncDirecting = (): void => setDetailedDirectingView(aiDetailedDirectingStore.get());
     const unsubDirecting = aiDetailedDirectingStore.subscribe(syncDirecting);
     syncDirecting();
+    const syncReparse = (): void => setPendingReparseView(pendingBookReparseStore.get());
+    const unsubReparse = pendingBookReparseStore.subscribe(syncReparse);
+    syncReparse();
     return () => {
       unsubCache();
       unsubAi();
       unsubDirecting();
+      unsubReparse();
     };
   }, []);
 
@@ -123,6 +131,12 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const aiRunning = aiSnap?.status === 'running';
   const aiBusy = aiRunning || matchBusy;
   const sameBookAiSnap = aiSnap && aiSnap.bookId === book.id ? aiSnap : null;
+  const bookPendingReparse =
+    pendingReparse &&
+    pendingReparse.bookId === book.id &&
+    pendingReparse.remainingChapterIds.length > 0
+      ? pendingReparse
+      : null;
 
   const runAnnotateChapter = (): void => {
     void startAnnotateChapter({
@@ -139,6 +153,14 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
       bookTitle: book.title,
       detailedDirecting,
       forceReparseAll,
+    });
+  };
+
+  const runResumeReparse = (): void => {
+    void resumeBookReparse({
+      bookId: book.id,
+      bookTitle: book.title,
+      detailedDirecting,
     });
   };
 
@@ -324,8 +346,10 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                     </span>
                   </span>
                   {chapter.aiAnnotationStatus === 'partial' ? (
-                    <span class="chip" title="模型漏标部分对白，可重试解析本章">
-                      部分解析 · 漏 {chapter.aiOmittedDialogues ?? 0} 句
+                    <span class="chip" title="本章解析未完整，可重试解析本章">
+                      {(chapter.aiOmittedDialogues ?? 0) > 0
+                        ? `部分解析 · 漏 ${chapter.aiOmittedDialogues} 句`
+                        : '未完成 · 需重试'}
                     </span>
                   ) : null}
                   {active ? <span class="chip chip--accent">当前</span> : null}
@@ -361,18 +385,44 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 >
                   AI 解析本章
                 </button>
-                <button
-                  type="button"
-                  class="btn btn--ghost btn--sm"
-                  disabled={aiBusy || chapters.length === 0}
-                  onClick={() => runAnnotateAll(unparsedCount === 0)}
-                >
-                  {unparsedCount === 0 && chapters.length > 0
-                    ? '重跑全书解析'
-                    : book.aiParsedChapters > 0 && unparsedCount < chapters.length
-                      ? `继续解析剩余 ${unparsedCount} 章`
-                      : 'AI 解析全书'}
-                </button>
+                {bookPendingReparse ? (
+                  <>
+                    <button
+                      type="button"
+                      class="btn btn--primary btn--sm"
+                      disabled={aiBusy}
+                      onClick={runResumeReparse}
+                    >
+                      继续本轮重跑（剩 {bookPendingReparse.remainingChapterIds.length} 章）
+                    </button>
+                    {!aiRunning ? (
+                      <button
+                        type="button"
+                        class="btn btn--ghost btn--sm"
+                        disabled={aiBusy}
+                        onClick={() => {
+                          discardPendingBookReparse(book.id);
+                          showToast('已放弃本轮重跑队列', 'info');
+                        }}
+                      >
+                        放弃本轮重跑
+                      </button>
+                    ) : null}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    class="btn btn--ghost btn--sm"
+                    disabled={aiBusy || chapters.length === 0}
+                    onClick={() => runAnnotateAll(unparsedCount === 0)}
+                  >
+                    {unparsedCount === 0 && chapters.length > 0
+                      ? '重跑全书解析'
+                      : book.aiParsedChapters > 0 && unparsedCount < chapters.length
+                        ? `继续解析剩余 ${unparsedCount} 章`
+                        : 'AI 解析全书'}
+                  </button>
+                )}
                 <button
                   type="button"
                   class="btn btn--ghost btn--sm"

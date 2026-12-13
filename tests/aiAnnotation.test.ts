@@ -4,7 +4,9 @@ import {
   aiAnnotationProgress,
   aiDetailedDirectingStore,
   cancelAiAnnotation,
+  pendingBookReparseStore,
   resetAiAnnotationForTest,
+  resumeBookReparse,
   setAiDetailedDirecting,
   startAnnotateBook,
 } from '../src/state/aiAnnotation';
@@ -386,5 +388,216 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
     expect(await getBook('book-late')).toBeUndefined();
     expect(await listChapters('book-late')).toEqual([]);
     expect(await listCharacters('book-late')).toEqual([]);
+  });
+
+  it('P2：精标模式纯旁白章收到空回包时保留原数据并标未完成，下次续跑不会跳过该章', async () => {
+    const narratorChapter: Chapter = {
+      id: 'book-detail-empty:0',
+      bookId: 'book-detail-empty',
+      index: 0,
+      title: '纯旁白序章',
+      charCount: 16,
+      lines: [
+        {
+          id: 'book-detail-empty:0:0',
+          index: 0,
+          text: '夜色渐深。',
+          isDialogue: false,
+          speakerId: 'narrator',
+          styleTag: '(旧旁白)',
+        },
+        {
+          id: 'book-detail-empty:0:1',
+          index: 1,
+          text: '长街无声。',
+          isDialogue: false,
+          speakerId: 'narrator',
+        },
+      ],
+    };
+    await saveBookWithChapters(makeBook('book-detail-empty', '纯旁白测试', 1), [narratorChapter]);
+    await putCharacter(makeNarratorCharacter('book-detail-empty'));
+    await openBook('book-detail-empty');
+
+    // 第一轮：精标收到空 lines（自动重试 1 次共 2 次），应保留原 styleTag 并标为未完成
+    let emptyCalls = 0;
+    await startAnnotateBook({
+      bookId: 'book-detail-empty',
+      bookTitle: '纯旁白测试',
+      detailedDirecting: true,
+      deps: {
+        transport: async () => {
+          emptyCalls += 1;
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { content: '{"characters":[],"lines":[]}' } }],
+            }),
+          };
+        },
+      },
+    });
+    expect(emptyCalls).toBe(2);
+    const afterEmpty = (await listChapters('book-detail-empty'))[0];
+    expect(afterEmpty.aiAnnotated).toBe(false);
+    expect(afterEmpty.aiAnnotationStatus).toBe('partial');
+    expect(afterEmpty.lines[0].styleTag).toBe('(旧旁白)');
+    expect(aiAnnotationProgress.get()?.partialChapters).toBe(1);
+
+    // 第二轮点续跑：绝不跳过这章，成功拿到精标后才标为 aiAnnotated: true
+    let resumeCalls = 0;
+    await startAnnotateBook({
+      bookId: 'book-detail-empty',
+      bookTitle: '纯旁白测试',
+      detailedDirecting: true,
+      deps: {
+        transport: async () => {
+          resumeCalls += 1;
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: JSON.stringify({
+                      characters: [],
+                      lines: [
+                        { i: 0, speaker: '旁白', tag: '(轻缓)' },
+                        { i: 1, speaker: '旁白', tag: '(低沉)' },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        },
+      },
+    });
+    expect(resumeCalls).toBe(1);
+    const afterResume = (await listChapters('book-detail-empty'))[0];
+    expect(afterResume.aiAnnotated).toBe(true);
+    expect(afterResume.aiAnnotationStatus).toBe('complete');
+    expect(afterResume.lines[0].styleTag).toBe('(轻缓)');
+  });
+
+  it('P2：三章全已标注的书重跑全书并在第 1 章后换模型暂停，继续本轮重跑只发剩余 2 章且保留原标注', async () => {
+    const completedBook = { ...makeBook('book-reparse', '重跑续跑测试', 3), aiParsedChapters: 3 };
+    const chapters = [0, 1, 2].map((idx) =>
+      makeChapter('book-reparse', idx, {
+        aiAnnotated: true,
+        aiAnnotationStatus: 'complete',
+        lines: [
+          { id: `book-reparse:${idx}:0`, index: 0, text: `第${idx + 1}章旁白。`, isDialogue: false, speakerId: 'narrator' },
+          { id: `book-reparse:${idx}:1`, index: 1, text: `「第${idx + 1}章对白！」`, isDialogue: true, speakerId: 'old-speaker' },
+        ],
+      }),
+    );
+    await saveBookWithChapters(completedBook, chapters);
+    await putCharacter(makeNarratorCharacter('book-reparse'));
+    await openBook('book-reparse');
+
+    const sentLog: Array<{ url: string; userSnippet: string }> = [];
+    let releaseFirst: (res: HttpResponse) => void = () => {};
+    const transport = (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const match = user.match(/第\d章对白/);
+      sentLog.push({ url: req.url, userSnippet: match?.[0] ?? '' });
+      if (sentLog.length === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '新模型角色', gender: 'female' }],
+                  lines: [{ i: 1, speaker: '新模型角色' }],
+                }),
+              },
+            },
+          ],
+        }),
+      });
+    };
+
+    // 1) 重跑全书：第 1 章请求期间切换模型 B
+    const run1 = startAnnotateBook({
+      bookId: 'book-reparse',
+      bookTitle: '重跑续跑测试',
+      forceReparseAll: true,
+      deps: { transport },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    appStore.set((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
+        llm: {
+          provider: 'custom',
+          apiKey: 'sk-provider-b',
+          baseUrl: 'https://api.provider-b.test/v1',
+          model: 'model-b',
+        },
+      },
+    }));
+    releaseFirst({
+      status: 200,
+      headers: {},
+      text: JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                characters: [{ name: '旧模型角色', gender: 'male' }],
+                lines: [{ i: 1, speaker: '旧模型角色' }],
+              }),
+            },
+          },
+        ],
+      }),
+    });
+    await run1;
+
+    // 暂停后：剩余章节 ID 精确记录为第 2、3 章，原书第 2、3 章旧标注仍完整保留供播放
+    expect(aiAnnotationProgress.get()).toMatchObject({
+      status: 'paused',
+      isReparse: true,
+      completedChapters: 1,
+      remainingChapterIds: ['book-reparse:1', 'book-reparse:2'],
+    });
+    expect(pendingBookReparseStore.get()?.remainingChapterIds).toEqual([
+      'book-reparse:1',
+      'book-reparse:2',
+    ]);
+    const midChapters = await listChapters('book-reparse');
+    expect(midChapters[1].aiAnnotated).toBe(true);
+    expect(midChapters[1].lines[1].speakerId).toBe('old-speaker');
+    expect(midChapters[2].lines[1].speakerId).toBe('old-speaker');
+
+    // 2) 点击「继续本轮重跑」：只向新端点 B 发第 2、3 章（绝不重复请求第 1 章）
+    await resumeBookReparse({
+      bookId: 'book-reparse',
+      bookTitle: '重跑续跑测试',
+      deps: { transport },
+    });
+    expect(sentLog).toEqual([
+      { url: 'https://api.example.test/v1/chat/completions', userSnippet: '第1章对白' },
+      { url: 'https://api.provider-b.test/v1/chat/completions', userSnippet: '第2章对白' },
+      { url: 'https://api.provider-b.test/v1/chat/completions', userSnippet: '第3章对白' },
+    ]);
+    expect(pendingBookReparseStore.get()).toBeNull();
+    expect(aiAnnotationProgress.get()?.status).toBe('done');
   });
 });
