@@ -214,9 +214,11 @@ interface NativeTtsPluginLike {
     rate?: number;
     pitch?: number;
     volume?: number;
-    queue?: number;
+    voice?: number;
+    queueStrategy?: number;
   }): Promise<void>;
   stop(): Promise<void>;
+  getSupportedVoices?: () => Promise<{ voices: NativeVoiceLike[] }>;
 }
 
 let nativePlugin: NativeTtsPluginLike | null = null;
@@ -238,6 +240,39 @@ function loadNativePlugin(): Promise<NativeTtsPluginLike | null> {
   return nativePluginLoading;
 }
 
+/** Android TextToSpeech.getMaxSpeechInputLength() 通常为 4000，留出安全余量 */
+export const NATIVE_TTS_MAX_CHARS = 3000;
+
+/**
+ * 按句末/逗号把超长文本切成多段。
+ * 结构化剧本的一行可能远超单次朗读上限，整行提交会被原生引擎截断。
+ */
+export function splitForNativeTts(text: string, maxChars = NATIVE_TTS_MAX_CHARS): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+
+  const chunks: string[] = [];
+  let rest = trimmed;
+  while (rest.length > maxChars) {
+    const window = rest.slice(0, maxChars);
+    const candidates = ['。', '！', '？', '；', '…', '\n', '，'].map((mark) => window.lastIndexOf(mark));
+    const cut = Math.max(...candidates);
+    // 断点太靠前会切出过碎的小段，退化为硬切
+    const at = cut > maxChars * 0.5 ? cut + 1 : maxChars;
+    chunks.push(rest.slice(0, at).trim());
+    rest = rest.slice(at).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.filter(Boolean);
+}
+
+interface NativeVoiceLike {
+  lang: string;
+  localService: boolean;
+  name: string;
+}
+
 /**
  * 系统 TTS 的原生实现（Android TextToSpeech）。
  * 能力与 Web 版一致：无句内定位、无真正 pause（暂停由上层停播 + 重新朗读实现）。
@@ -246,19 +281,66 @@ export class NativeSpeechBackend implements SpeechBackend {
   readonly id = 'native_tts';
   readonly supportsPreciseSeek = false;
 
+  private voiceIndex: number | null = null;
+  private voiceProbed = false;
+  private chineseVoiceKnown = false;
+
   isAvailable(): boolean {
+    // 平台可用不代表引擎/中文语音包就绪，那一层在 speak 时探测并给出可读提示
     return isNativePlatform();
   }
 
-  async speak(text: string, options: SpeakOptions, signal?: AbortSignal): Promise<void> {
-    if (!text.trim()) return;
-    if (signal?.aborted) return;
+  /** 选择本地中文声线；返回 null 表示列表里没有中文语音 */
+  private async resolveVoice(plugin: NativeTtsPluginLike): Promise<number | null> {
+    if (this.voiceProbed) return this.voiceIndex;
+    this.voiceProbed = true;
+    try {
+      const result = await plugin.getSupportedVoices?.();
+      const voices = result?.voices ?? [];
+      if (voices.length === 0) return null;
+      const localChinese = voices.findIndex(
+        (voice) => /^zh([-_]|$)/i.test(voice.lang) && voice.localService,
+      );
+      const anyChinese = voices.findIndex((voice) => /^zh([-_]|$)/i.test(voice.lang));
+      const index = localChinese >= 0 ? localChinese : anyChinese;
+      this.voiceIndex = index >= 0 ? index : null;
+      this.chineseVoiceKnown = voices.length > 0;
+    } catch {
+      // 旧版插件没有该方法：跳过探测，交给 speak 的 lang 参数
+      this.voiceIndex = null;
+    }
+    return this.voiceIndex;
+  }
 
-    const plugin = await loadNativePlugin();
-    if (!plugin) throw new Error('系统语音引擎不可用，请确认已正确安装应用');
-    if (signal?.aborted) return;
+  private assertChineseAvailable(): void {
+    if (this.chineseVoiceKnown && this.voiceIndex === null) {
+      throw new Error(
+        '系统缺少中文语音包：请到「设置 → 文字转语音」安装中文语音数据，或改用 MiMo 音色',
+      );
+    }
+  }
 
-    await new Promise<void>((resolve, reject) => {
+  private toReadableError(error: unknown): Error {
+    const raw = error instanceof Error ? error.message : String(error);
+    if (/not (installed|initialized)|no engine|missing engine|init failed/i.test(raw)) {
+      return new Error(
+        '系统文字转语音引擎不可用：请安装或启用系统 TTS（如 Google 文字转语音），或改用 MiMo 音色',
+      );
+    }
+    if (/language|voice/i.test(raw) && !this.chineseVoiceKnown) {
+      return new Error('系统缺少中文语音数据，请在系统设置中为文字转语音安装中文语音包');
+    }
+    return new Error(`系统语音合成失败：${raw}`);
+  }
+
+  private speakChunk(
+    plugin: NativeTtsPluginLike,
+    text: string,
+    rate: number,
+    options: SpeakOptions,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
 
       const cleanup = (): void => {
@@ -269,7 +351,7 @@ export class NativeSpeechBackend implements SpeechBackend {
         if (settled) return;
         settled = true;
         cleanup();
-        void plugin?.stop().catch(() => {});
+        void plugin.stop().catch(() => {});
         resolve();
       }
 
@@ -278,12 +360,13 @@ export class NativeSpeechBackend implements SpeechBackend {
       plugin
         .speak({
           text,
-          lang: options.lang ?? 'zh-CN',
-          rate: Math.min(NATIVE_MAX_RATE, Math.max(0.1, options.rate)),
+          lang: options.lang ?? (this.voiceIndex === null ? 'zh-CN' : undefined),
+          rate,
           pitch: 1,
           volume: 1,
+          voice: this.voiceIndex ?? undefined,
           // 0 = Flush：清空上一句，避免切句时旧语音还在队列里
-          queue: 0,
+          queueStrategy: 0,
         })
         .then(() => {
           if (settled) return;
@@ -298,6 +381,30 @@ export class NativeSpeechBackend implements SpeechBackend {
           reject(error instanceof Error ? error : new Error('系统语音合成失败'));
         });
     });
+  }
+
+  async speak(text: string, options: SpeakOptions, signal?: AbortSignal): Promise<void> {
+    if (!text.trim()) return;
+    if (signal?.aborted) return;
+
+    const plugin = await loadNativePlugin();
+    if (!plugin) throw new Error('系统语音引擎不可用，请确认已正确安装应用');
+    if (signal?.aborted) return;
+
+    await this.resolveVoice(plugin);
+    this.assertChineseAvailable();
+
+    const rate = Math.min(NATIVE_MAX_RATE, Math.max(0.1, options.rate));
+    const chunks = splitForNativeTts(text);
+
+    for (const chunk of chunks) {
+      if (signal?.aborted) return;
+      try {
+        await this.speakChunk(plugin, chunk, rate, options, signal);
+      } catch (error) {
+        throw this.toReadableError(error);
+      }
+    }
   }
 
   /** 原生 TTS 不支持暂停/恢复：保持接口一致，暂停由播放层取消 + 重读实现 */

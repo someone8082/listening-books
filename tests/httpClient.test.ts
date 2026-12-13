@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaultHttpTransport } from '../src/core/httpClient';
+import { defaultHttpTransport, resetNativeSlotsForTest } from '../src/core/httpClient';
 
 interface NativeResponse {
   status: number;
@@ -28,6 +28,7 @@ function installNative(request: FakeCapacitorHttp): void {
 
 beforeEach(() => {
   vi.useRealTimers();
+  resetNativeSlotsForTest();
 });
 
 afterEach(() => {
@@ -86,6 +87,61 @@ describe('CapacitorHttp 原生传输', () => {
     const assertion = expect(pending).rejects.toThrow(/请求超时/);
     await vi.advanceTimersByTimeAsync(5001);
     await assertion;
+  });
+
+  it('取消后不立刻释放原生槽位：下一个请求必须等旧请求真正结束', async () => {
+    const resolvers: Array<(value: NativeResponse) => void> = [];
+    const request = vi.fn(
+      () =>
+        new Promise<NativeResponse>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    installNative({ request });
+    const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const first = new AbortController();
+    const pending = defaultHttpTransport({
+      url: 'https://api.example.com/v1',
+      signal: first.signal,
+    });
+    await flush();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    first.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+
+    // 旧的原生请求仍在途：新请求不得并发发出（否则峰值 2、重复耗额）
+    const next = defaultHttpTransport({ url: 'https://api.example.com/v1' });
+    await flush();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // 旧请求真正结束后才放行
+    resolvers[0]?.({ status: 200, data: 'old' });
+    await flush();
+    expect(request).toHaveBeenCalledTimes(2);
+
+    resolvers[1]?.({ status: 200, data: 'new' });
+    await expect(next).resolves.toMatchObject({ status: 200, text: 'new' });
+  });
+
+  it('不同 origin 之间互不阻塞', async () => {
+    const resolvers: Array<(value: NativeResponse) => void> = [];
+    const request = vi.fn(
+      () =>
+        new Promise<NativeResponse>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    installNative({ request });
+    const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+    void defaultHttpTransport({ url: 'https://api.a.example/v1' });
+    await flush();
+    void defaultHttpTransport({ url: 'https://api.b.example/v1' });
+    await flush();
+
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
   it('调用前已取消则不发起请求', async () => {

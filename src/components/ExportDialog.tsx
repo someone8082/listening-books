@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Chapter } from '../types/models';
-import { logDiag } from '../core/diagnostics';
+import { describeError, logDiag } from '../core/diagnostics';
 import { buildExportAudio, buildExportFileName } from '../core/mp3Exporter';
 import { shareAudioFile } from '../core/nativeExport';
 import { planChapterExportSegments, synthesizeSegmentAudio } from '../state/player';
@@ -105,7 +105,7 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
       } catch (error) {
         if (aborter.signal.aborted) return;
         const message = error instanceof Error ? error.message : '导出失败';
-        logDiag('error', 'export.failed', { message, chapter: chapter.title });
+        logDiag('error', 'export.failed', { ...describeError(error), chapter: chapter.title });
         setStatus('error');
         setMessage(message);
       } finally {

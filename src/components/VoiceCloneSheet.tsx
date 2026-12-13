@@ -279,8 +279,8 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
         base64Data: audio.base64Data,
         durationSec: audio.durationSec,
         sizeBytes: audio.sizeBytes,
-        // 重新上传才写入摘要；沿用旧音频时保留原值（旧数据可能没有）
-        audioDigest: prepared ? digestBase64(prepared.base64Data) : editing?.audioDigest,
+        // 任何一次保存都补算摘要：旧记录没有摘要时，用户改个名字保存即可让旧缓存失效
+        audioDigest: digestBase64(audio.base64Data),
         createdAt: editing?.createdAt ?? Date.now(),
       };
       await saveClonedVoice(next, { setAsGlobalDefault: setAsDefault });

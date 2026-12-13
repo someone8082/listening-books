@@ -180,6 +180,31 @@ function withAbortAndTimeout<T>(
   });
 }
 
+/**
+ * 每个 origin 的原生请求串行槽。
+ *
+ * CapacitorHttp 的原生请求无法取消，所以「调用方已取消」不等于「请求真的结束」。
+ * 若立刻放行下一个请求，旧请求仍在跑 → 同一时刻两个在途请求，重复占用配额。
+ * 因此：取消只结束调用方的等待，槽位等原生真正 settle 后才释放。
+ */
+const nativeSlots = new Map<string, Promise<void>>();
+
+/** 原生请求彻底失联时的兜底放行时间，避免槽位永久占住 */
+const NATIVE_SLOT_MAX_MS = 300_000;
+
+/** 测试用：清空槽位状态，避免用例之间互相阻塞 */
+export function resetNativeSlotsForTest(): void {
+  nativeSlots.clear();
+}
+
+function originKey(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+}
+
 async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginLike): Promise<HttpResponse> {
   if (req.signal?.aborted) {
     throw new DOMException('请求已取消', 'AbortError');
@@ -192,14 +217,62 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
       data = req.body;
     }
   }
-  const response = await withAbortAndTimeout(
-    plugin.request({
+
+  const origin = originKey(req.url);
+  const previous = nativeSlots.get(origin) ?? Promise.resolve();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => gate);
+  nativeSlots.set(origin, tail);
+
+  const cleanupSlot = (): void => {
+    if (nativeSlots.get(origin) === tail) {
+      void tail.then(() => {
+        if (nativeSlots.get(origin) === tail) nativeSlots.delete(origin);
+      });
+    }
+  };
+
+  // 等上一个原生请求真正结束；等待期间被取消就不发起新请求
+  await previous;
+  if (req.signal?.aborted) {
+    release();
+    cleanupSlot();
+    throw new DOMException('请求已取消', 'AbortError');
+  }
+
+  let slotTimer: ReturnType<typeof setTimeout> | null = null;
+  const releaseSlot = (): void => {
+    if (slotTimer !== null) {
+      clearTimeout(slotTimer);
+      slotTimer = null;
+    }
+    release();
+    cleanupSlot();
+  };
+  // 原生请求失联时兜底放行，避免整条链路被永久堵住
+  slotTimer = setTimeout(releaseSlot, NATIVE_SLOT_MAX_MS);
+
+  let nativePromise: Promise<{ status: number; headers?: Record<string, string>; data: unknown }>;
+  try {
+    nativePromise = plugin.request({
       url: req.url,
       method: req.method ?? 'POST',
       headers: req.headers,
       data,
       responseType: 'text',
-    }),
+    });
+  } catch (error) {
+    releaseSlot();
+    throw error instanceof Error ? error : new Error('请求失败');
+  }
+  // 槽位只看原生是否真的结束，与调用方是否已取消无关
+  void nativePromise.then(releaseSlot, releaseSlot);
+
+  const response = await withAbortAndTimeout(
+    nativePromise,
     req.signal,
     req.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
   );

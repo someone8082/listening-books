@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   clearDiagnostics,
+  describeError,
   formatDiagnostics,
   getDiagnostics,
   installGlobalDiagnostics,
@@ -27,6 +28,17 @@ describe('诊断日志脱敏', () => {
     expect(maskSecrets('upstream 401: api-key: demoValue12345')).toBe('upstream 401: api-key: ***');
     expect(maskSecrets('{"authorization":"Bearer abcdefghijkl"}')).toBe('{"authorization":"***"}');
     expect(maskSecrets("x-api-key='demoValue'")).toBe("x-api-key='***'");
+  });
+
+  it('Basic 认证与单引号字典里的凭据同样被掩码', () => {
+    expect(maskSecrets('Authorization: Basic ZGVtbzpwYXNzd29yZA==')).toBe(
+      'Authorization: Basic ***',
+    );
+    expect(maskSecrets("{'api-key': 'demoValue12345'}")).toBe("{'api-key': '***'}");
+    // 带引号的值整体替换，避免引号内再残留任何凭据片段
+    expect(maskSecrets("headers={'authorization': 'Basic ZGVtbw=='}")).toBe(
+      "headers={'authorization': '***'}",
+    );
   });
 
   it('内联 base64 音频被截断', () => {
@@ -69,11 +81,26 @@ describe('诊断日志脱敏', () => {
     logDiag('error', 'player.speak.failed', {
       message: 'HTTP 401 Unauthorized: api-key: demoValue12345',
       headers: '{"Authorization":"Bearer demoBearerValue"}',
+      basic: 'Authorization: Basic ZGVtbzpwYXNzd29yZA==',
+      dict: "{'api-key': 'demoDictValue'}",
     });
     const text = formatDiagnostics();
     expect(text).not.toContain('demoValue12345');
     expect(text).not.toContain('demoBearerValue');
+    expect(text).not.toContain('ZGVtbzpwYXNzd29yZA==');
+    expect(text).not.toContain('demoDictValue');
     expect(text).toContain('api-key: ***');
+  });
+
+  it('describeError 只保留名称/状态码，不记录服务端正文', () => {
+    const error = Object.assign(new Error('upstream 401: api-key: demoValue12345'), {
+      name: 'MimoApiError',
+      status: 401,
+      reason: '请求被拒绝',
+    });
+    const summary = describeError(error);
+    expect(summary).toEqual({ name: 'MimoApiError', status: 401, reason: '请求被拒绝' });
+    expect(JSON.stringify(summary)).not.toContain('demoValue12345');
   });
 
   it('环形缓冲只保留最近 200 条', () => {

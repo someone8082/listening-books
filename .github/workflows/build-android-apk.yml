@@ -41,12 +41,17 @@ jobs:
       # 固定测试签名（可选）：配置 ANDROID_TEST_KEYSTORE_BASE64 后，每次出包签名一致，
       # 同包名可直接覆盖安装，不会因卸载重装丢失本地书库。
       # 生成方式见 docs/superpowers/specs 阶段 4 说明；未配置时回退 Gradle 默认 debug 签名。
+      # 注意：GitHub 不允许在 if 条件里引用 secrets.*（表达式校验会直接失败），
+      # 因此该步骤始终执行，由脚本判断变量是否为空后再决定是否落盘。
       - name: Restore stable test keystore
-        if: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > android/app/qinggu-test.keystore
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ANDROID_TEST_KEYSTORE_BASE64 未配置，回退 Gradle 默认 debug 签名"
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/app/qinggu-test.keystore
           echo "keystore restored: $(stat -c%s android/app/qinggu-test.keystore) bytes"
 
       - name: Setup Node.js

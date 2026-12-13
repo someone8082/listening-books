@@ -21,19 +21,21 @@ const MAX_TEXT_LENGTH = 800;
 
 const SECRET_KEY = /^(api[-_]?key|authorization|auth|token|access[-_]?token|refresh[-_]?token|secret|password)$/i;
 const SECRET_VALUE = /\b(?:sk|tp)-[A-Za-z0-9._-]{4,}\b/g;
-const BEARER_VALUE = /Bearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
+const BEARER_VALUE = /\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
+const BASIC_VALUE = /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi;
 const BASE64_AUDIO = /(data:audio\/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=]{16,}/gi;
 /**
  * `api-key: demoValue12345`、`"authorization":"xxx"` 这类「字段名 + 值」的凭据。
  * 服务端错误正文常原样回显请求头，值本身可能没有 sk- 前缀，必须按键名掩码。
  */
 const CREDENTIAL_FIELD =
-  /((?:"?)(?:api[-_]?key|x-api-key|authorization|auth|access[-_]?token|refresh[-_]?token|token|secret|password)(?:"?)\s*[:=]\s*)(Bearer\s+[^\s,;}]+|"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+  /((['"]?)(?:api[-_]?key|x-api-key|authorization|auth|access[-_]?token|refresh[-_]?token|token|secret|password)\2\s*[:=]\s*)((?:Bearer|Basic)\s+[^\s,;}]+|"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
 
 /** 保留引号与 Bearer 前缀，只替换值本身 */
 function maskCredentialFields(text: string): string {
-  return text.replace(CREDENTIAL_FIELD, (_match, prefix: string, value: string) => {
+  return text.replace(CREDENTIAL_FIELD, (_match, prefix: string, _quote: string, value: string) => {
     if (/^Bearer\s/i.test(value)) return `${prefix}Bearer ***`;
+    if (/^Basic\s/i.test(value)) return `${prefix}Basic ***`;
     if (value.startsWith('"')) return `${prefix}"***"`;
     if (value.startsWith("'")) return `${prefix}'***'`;
     return `${prefix}***`;
@@ -45,7 +47,10 @@ const entries: DiagEntry[] = [];
 /** 仅做模式替换，不截断（导出整份日志时用） */
 function maskPatterns(text: string): string {
   return maskCredentialFields(
-    text.replace(BASE64_AUDIO, '$1***').replace(BEARER_VALUE, 'Bearer ***'),
+    text
+      .replace(BASE64_AUDIO, '$1***')
+      .replace(BEARER_VALUE, 'Bearer ***')
+      .replace(BASIC_VALUE, 'Basic ***'),
   ).replace(SECRET_VALUE, '***');
 }
 
@@ -70,6 +75,21 @@ export function sanitizeDetail(value: unknown, depth = 0): unknown {
     return out;
   }
   return String(value);
+}
+
+/**
+ * 只提取「可安全分享」的错误特征：类型名、HTTP 状态、内部 reason。
+ * 服务端返回的原始错误正文可能回显请求头，一律不进入诊断日志（界面提示仍保留全文）。
+ */
+export function describeError(error: unknown): Record<string, unknown> {
+  if (error instanceof Error) {
+    const extra = error as Error & { status?: unknown; reason?: unknown };
+    const summary: Record<string, unknown> = { name: error.name };
+    if (typeof extra.status === 'number') summary.status = extra.status;
+    if (typeof extra.reason === 'string') summary.reason = maskSecrets(extra.reason);
+    return summary;
+  }
+  return { type: typeof error };
 }
 
 export function logDiag(level: DiagLevel, event: string, detail?: unknown): void {

@@ -1,0 +1,20 @@
+name: lint-workflows
+
+# 单独校验工作流本身：即使 build-android-apk.yml 写坏了（例如在 if 里引用
+# secrets.*），这个作业仍能运行并给出具体报错行，而不是等到出包时才失败。
+on:
+  push:
+    paths: ['.github/workflows/**']
+  pull_request:
+    paths: ['.github/workflows/**']
+  workflow_dispatch:
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run actionlint
+        run: |
+          docker run --rm -v "$PWD:$PWD" -w "$PWD" rhysd/actionlint:1.7.7 -color

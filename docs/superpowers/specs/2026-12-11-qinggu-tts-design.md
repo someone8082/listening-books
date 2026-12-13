@@ -411,7 +411,7 @@ export interface AppSettings {
   - 在 **Android APK（Capacitor 原生运行环境）** 中自动走 `CapacitorHttp.request()`，通过安卓原生网络栈直连 `api.xiaomimimo.com` / `api.deepseek.com`，**彻底绕过浏览器 CORS，零后端服务器**。
   - 在 **Web 本地开发（`vite dev`）** 中自动通过内置轻量 Vite 代理中间件转发，确保桌面浏览器调试无 CORS 报错；在纯静态托管 Web 端优先直连并在遇到 CORS 失败时给出清晰提示（推荐使用 Android APK 或配置反代地址）。
 - **Capacitor Android 工程**：
-  - 包名：`cn.qinggu.tts`，应用名：`轻咕听书`，`minSdkVersion 24`（Android 7.0+），权限仅声明最小集：`INTERNET`、`RECORD_AUDIO`（应用内麦克风录音克隆音色）、`MODIFY_AUDIO_SETTINGS`（Capacitor `getUserMedia` 桥接必需，安装期普通权限、不弹窗）。`allowBackup=false` + `dataExtractionRules` 禁止云备份与设备迁移。
+  - 包名：`cn.qinggu.tts`，应用名：`轻咕听书`，`minSdkVersion 24`（Android 7.0+），权限仅声明最小集：`INTERNET`、`RECORD_AUDIO`（应用内麦克风录音克隆音色）、`MODIFY_AUDIO_SETTINGS`（Capacitor `getUserMedia` 桥接必需，安装期普通权限、不弹窗）。`allowBackup=false` + `fullBackupContent=false`，并由 `dataExtractionRules` 显式排除 `root` 与 `external` 两个域，禁止云备份与设备迁移。
   - 体积控制：Preact + 零重型 UI 库 + 纯前端 MP3 拼接，前端静态产物预计 < 150 KB（gzip < 50 KB），最终 Android Debug/Release `.apk` 约 3–6 MB。
 - **GitHub Actions 自动出包（`.github/workflows/build-android-apk.yml`）**：
   - 触发方式：`push` 到目标分支或手动 `workflow_dispatch`。
