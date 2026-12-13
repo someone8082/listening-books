@@ -430,4 +430,205 @@ describe('annotateChapter 长章分批', () => {
     expect(res.characters[0]).toMatchObject({ name: '阿棠', gender: 'female' });
     expect(res.lines).toHaveLength(2);
   });
+
+  it('推理阶段耗尽输出（finish_reason=length 且 content 为空）时按截断折半拆批，不提前报内容为空', async () => {
+    const lines = Array.from({ length: 24 }, (_, i) => `第${i}句对白`);
+    const calls: number[] = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      calls.push(nums.length);
+      if (nums.length > 12) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: { content: '', reasoning_content: 'long reasoning...' },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [{ name: '乔南', gender: 'male' }],
+                  lines: nums.map((i) => ({ i, speaker: '乔南' })),
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: false, batchSize: 24 },
+      { transport },
+    );
+
+    expect(calls).toEqual([24, 12, 12]);
+    expect(res.lines).toHaveLength(24);
+    const diag = getDiagnostics().find((entry) => entry.event === 'ai.annotate.parse_failed');
+    expect(diag?.detail).toMatchObject({
+      finishReason: 'length',
+      hasReasoning: true,
+      errorKind: 'truncated_empty',
+    });
+  });
+
+  it('遇到 length 截断后按端点+模型记住安全批大小，后续批次直接按 40 句发不再重复撞墙', async () => {
+    const lines = Array.from({ length: 160 }, (_, i) => `第${i}句内容`);
+    const batchSizes: number[] = [];
+    const transport = async (req: HttpRequest): Promise<HttpResponse> => {
+      const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+      const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const nums = [...user.matchAll(/^(\d{3}):/gm)].map((m) => Number(m[1]));
+      batchSizes.push(nums.length);
+      if (nums.length > 40) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{ finish_reason: 'length', message: { content: '{"lines":[{' } }],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: nums.map((i) => ({ i, speaker: '旁白' })),
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, knownNames: [], detailedDirecting: false },
+      { transport },
+    );
+
+    // 仅第 1 批试探 80 句截断一次，随后 40+40，剩余 80 句直接走 40+40
+    expect(batchSizes).toEqual([80, 40, 40, 40, 40]);
+    expect(res.lines).toHaveLength(160);
+  });
+
+  it('对白批次返回空对象 {} 时拒绝视为成功，纯旁白章返回空 lines 仍合法完成', async () => {
+    const dialogueLines = Array.from({ length: 24 }, (_, i) => `对白${i}`);
+    const allDialogue = dialogueLines.map(() => true);
+    const emptyTransport = async (): Promise<HttpResponse> => ({
+      status: 200,
+      headers: {},
+      text: JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{}' } }] }),
+    });
+
+    await expect(
+      annotateChapter(
+        llm,
+        { lines: dialogueLines, lineIsDialogue: allDialogue, knownNames: [], detailedDirecting: false },
+        { transport: emptyTransport },
+      ),
+    ).rejects.toThrow(/有效标注 JSON/);
+
+    // 纯旁白章节合法返回 {"characters":[],"lines":[]}
+    const narratorLines = ['夜色渐深。', '长街无声。'];
+    const narratorTransport = async (): Promise<HttpResponse> => ({
+      status: 200,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: '{"characters":[],"lines":[]}' } }],
+      }),
+    });
+    const narratorRes = await annotateChapter(
+      llm,
+      {
+        lines: narratorLines,
+        lineIsDialogue: [false, false],
+        knownNames: [],
+        detailedDirecting: false,
+      },
+      { transport: narratorTransport },
+    );
+    expect(narratorRes.partial).toBe(false);
+    expect(narratorRes.omittedDialogueIndices).toEqual([]);
+  });
+
+  it('主批次漏标部分对白时定向补试；补试仍漏则标记 partial 并列出漏标行号', async () => {
+    const lines = ['旁白一', '对白一', '旁白二', '对白二', '对白三'];
+    const lineIsDialogue = [false, true, false, true, true];
+    let call = 0;
+    const transport = async (): Promise<HttpResponse> => {
+      call += 1;
+      if (call === 1) {
+        // 主批次漏掉了行 3 与行 4
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    characters: [{ name: '沐想想', gender: 'female' }],
+                    lines: [{ i: 1, speaker: '沐想想' }],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      // 定向补试补回了行 3，仍漏行 4
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  characters: [],
+                  lines: [{ i: 3, speaker: '沐想想' }],
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const res = await annotateChapter(
+      llm,
+      { lines, lineIsDialogue, knownNames: [], detailedDirecting: false },
+      { transport },
+    );
+    expect(call).toBe(2);
+    expect(res.lines.map((l) => l.i)).toEqual([1, 3]);
+    expect(res.partial).toBe(true);
+    expect(res.omittedDialogueIndices).toEqual([4]);
+  });
 });

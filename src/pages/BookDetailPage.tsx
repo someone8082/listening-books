@@ -110,9 +110,12 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     return true;
   };
 
-  const annotateOne = async (chIndex: number, signal?: AbortSignal): Promise<void> => {
+  const annotateOne = async (
+    chIndex: number,
+    signal?: AbortSignal,
+  ): Promise<{ partial: boolean; omittedDialogueCount: number }> => {
     const chapter = chapters[chIndex];
-    if (!chapter) return;
+    if (!chapter) return { partial: false, omittedDialogueCount: 0 };
     const liveCharacters = appStore.get().characters;
     const result = await annotateChapter(settings.llm, {
       lines: chapter.lines.map((l) => l.text),
@@ -130,7 +133,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
       detailedDirecting,
       signal,
     });
-    await applyAnnotation(book.id, chapter.id, result);
+    return applyAnnotation(book.id, chapter.id, result);
   };
 
   const runAnnotateChapter = async (): Promise<void> => {
@@ -138,8 +141,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     setAiBusy('chapter');
     setAiProgress(`AI 解析第 ${activeIndex + 1} 章…`);
     try {
-      await annotateOne(activeIndex);
-      showToast(`已解析第 ${activeIndex + 1} 章`, 'success');
+      const outcome = await annotateOne(activeIndex);
+      if (outcome.partial) {
+        showToast(
+          `第 ${activeIndex + 1} 章部分解析（仍有 ${outcome.omittedDialogueCount} 句对白未归属，已保留原说话人，可重试）`,
+          'info',
+        );
+      } else {
+        showToast(`已解析第 ${activeIndex + 1} 章`, 'success');
+      }
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
     } finally {
@@ -153,14 +163,18 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     const controller = new AbortController();
     aiAbortRef.current = controller;
     setAiBusy('all');
+    let partialChapters = 0;
     try {
       for (let i = 0; i < chapters.length; i += 1) {
         if (controller.signal.aborted) break;
         setAiProgress(`AI 解析 ${i + 1}/${chapters.length} 章…`);
-        await annotateOne(i, controller.signal);
+        const outcome = await annotateOne(i, controller.signal);
+        if (outcome.partial) partialChapters += 1;
       }
       if (controller.signal.aborted) showToast('已取消全书解析', 'info');
-      else showToast(`已解析全书 ${chapters.length} 章`, 'success');
+      else if (partialChapters > 0) {
+        showToast(`全书解析完成，其中 ${partialChapters} 章为部分解析（可在章节目录重试）`, 'info');
+      } else showToast(`已解析全书 ${chapters.length} 章`, 'success');
     } catch (error) {
       if (controller.signal.aborted) showToast('已取消全书解析', 'info');
       else showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
@@ -326,8 +340,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
         >
           {cacheSnap?.bookId === book.id && cacheSnap.status === 'running'
             ? `闲时缓存中 · ${cacheSnap.ready}/${cacheSnap.cacheableTotal} 句（点击查看或追加章节）`
-            : cacheSnap?.bookId === book.id && cacheSnap.status === 'paused'
-              ? `闲时缓存已暂停 · 待办 ${cacheSnap.chapters.filter((c) => c.state !== 'done').length} 章`
+            : cacheSnap?.bookId === book.id &&
+                (cacheSnap.status === 'paused' || (cacheSnap.status === 'error' && cacheSnap.recoverable))
+              ? `闲时缓存${cacheSnap.status === 'error' ? '等待重试' : '已暂停'} · 待办 ${cacheSnap.chapters.filter((c) => c.state !== 'done').length} 章`
               : '闲时缓存'}
         </button>
 
@@ -351,6 +366,11 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                       {active && resumeLineIndex > 0 ? ` · 已听到第 ${resumeLineIndex + 1} 句` : ''}
                     </span>
                   </span>
+                  {chapter.aiAnnotationStatus === 'partial' ? (
+                    <span class="chip" title="模型漏标部分对白，可重试解析本章">
+                      部分解析 · 漏 {chapter.aiOmittedDialogues ?? 0} 句
+                    </span>
+                  ) : null}
                   {active ? <span class="chip chip--accent">当前</span> : null}
                   <ChevronRightIcon size={15} />
                 </button>

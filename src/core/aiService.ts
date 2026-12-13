@@ -151,8 +151,10 @@ export interface AnnotationResult {
   lines: AnnotatedLine[];
   /** 本次解析是否允许模型省略普通无情绪旁白（决定未返回非对白行的回填语义） */
   omitPlainNarrator?: boolean;
-  /** 模型意外漏返回的对白行号（仅诊断/提示用，不盲目覆盖既有归属） */
+  /** 经主批次与定向补试后，仍未返回归属的对白行号 */
   omittedDialogueIndices?: number[];
+  /** 是否存在漏标对白（true 时调用方应标为「部分解析」而非整章已完成） */
+  partial?: boolean;
 }
 
 export interface LlmDeps {
@@ -868,6 +870,8 @@ export interface LlmCallOptions {
   signal?: AbortSignal;
   /** 内部用：服务端拒绝 temperature 后，去掉该参数重试一次 */
   omitTemperature?: boolean;
+  /** 内部用：标注层允许把 finish_reason="length" 且 content 为空交由上层折半拆批 */
+  allowEmptyOnLength?: boolean;
 }
 
 function llmEndpoint(baseUrl: string): string {
@@ -883,6 +887,8 @@ function llmEndpoint(baseUrl: string): string {
 type UnsupportedParam = 'temperature' | 'json';
 
 const unsupportedParams = new Map<string, Set<UnsupportedParam>>();
+/** 端点+模型的自适应安全批大小上限：遇 length 截断后记住折半结果，避免后续批次反复撞墙 */
+const adaptiveBatchCaps = new Map<string, number>();
 
 /** 归一化请求 URL：协议与主机小写，路径/查询保留大小写（HTTP 路径区分大小写） */
 function normalizeCapabilityEndpoint(raw: string): string {
@@ -911,9 +917,10 @@ function markUnsupported(key: string, param: UnsupportedParam): void {
   unsupportedParams.set(key, set);
 }
 
-/** 测试用：清空能力缓存 */
+/** 测试用：清空能力与批大小缓存 */
 export function resetLlmCapabilitiesForTest(): void {
   unsupportedParams.clear();
+  adaptiveBatchCaps.clear();
 }
 
 interface LlmErrorInfo {
@@ -1133,6 +1140,11 @@ async function llmChatDetailed(
   const hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
   const { content, contentType } = extractMessageContent(choice?.message?.content);
   if (!content.trim()) {
+    // 推理模型在思考阶段耗尽输出配额时，常返回 finish_reason="length" 且 content 为空：
+    // 若调用方支持折半拆批（如 annotateChapter），交由上层按截断处理而非直接判空失败。
+    if (options.allowEmptyOnLength && finishReason === 'length') {
+      return { content: '', finishReason, contentType, hasReasoning };
+    }
     logDiag('error', 'llm.empty_content', {
       model: settings.model,
       finishReason: finishReason || 'unknown',
@@ -1184,22 +1196,72 @@ export interface AnnotateChapterInput {
 const MIN_SPLIT_BATCH_SIZE = 10;
 const MAX_SPLIT_DEPTH = 3;
 const CONTEXT_WINDOW_LINES = 3;
+const BACKFILL_CHUNK_SIZE = 20;
+const MAX_BACKFILL_CALLS = 2;
+
+/** 校验提取出的 JSON 具备合法标注结构（必须包含 lines 数组，拒绝空对象 `{}`） */
+function isValidAnnotationSchema(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return Array.isArray(obj.lines);
+}
+
+/** 构造针对漏标对白的定向补试 Prompt（仅送漏标行及其邻近只读上文，体积小、命中率高） */
+function buildBackfillMessages(input: {
+  allLines: readonly string[];
+  missingIndices: readonly number[];
+  knownNames: readonly string[];
+  knownCharacters?: readonly KnownCharacterHint[];
+}): ChatMessage[] {
+  const known = formatKnownCharacters(input.knownNames, input.knownCharacters);
+  const blocks: string[] = [];
+  for (const idx of input.missingIndices) {
+    const prev = idx > 0 ? input.allLines[idx - 1] : '';
+    const curr = input.allLines[idx] ?? '';
+    const next = idx + 1 < input.allLines.length ? input.allLines[idx + 1] : '';
+    const snippet: string[] = [];
+    if (prev) snippet.push(`> 上文: ${prev}`);
+    snippet.push(`${String(idx).padStart(3, '0')}: ${curr}`);
+    if (next) snippet.push(`> 下文: ${next}`);
+    blocks.push(snippet.join('\n'));
+  }
+  const required = input.missingIndices.map((i) => String(i).padStart(3, '0')).join('、');
+  return [
+    {
+      role: 'system',
+      content:
+        '你是有声书剧本标注助手。以下对白行在上一轮遗漏，请严格返回单个合法 JSON 对象补齐每一行的说话人归属。' +
+        '未知归属填「旁白」，绝不遗漏指定行号，绝不输出解释文字。',
+    },
+    {
+      role: 'user',
+      content:
+        `已有角色：${known}\n\n以下对白行号必须全部返回（${required}）：\n${blocks.join('\n\n')}\n\n` +
+        `返回格式：{"characters":[...],"lines":[{"i":行号,"speaker":"角色名"}]}；` +
+        `characters 中 gender 仅用 "male"/"female"/"neutral"，ageGroup 仅用 "child"/"teen"/"youth"/"middle"/"elder"。`,
+    },
+  ];
+}
 
 /**
  * 解析一章（按 ~80 句分批，保留全局行号；前批新角色名透传后批，避免角色名分裂）。
  *
  * 容错与诊断原则：
  * - 失败时仅记录可诊断元信息（finish_reason/内容类型/长度/批次/错误类别），绝不记书稿、思考内容或 Key。
- * - 明确截断（finish_reason === 'length'）时限次折半重试（最多 3 层，最小 10 句）。
- * - 非截断 JSON 格式错误限次重试（同批严格提示 1 次；仍失败且批次 > 20 时折半 1 次），
- *   绝不因单次格式失败就永久关闭 response_format。
+ * - 明确截断（含推理耗尽导致 finish_reason === 'length' 且 content 为空）时限次折半重试，
+ *   并按「端点 + 模型」记住安全批大小上限，避免后续批次重复撞墙。
+ * - 校验 JSON 标注结构（拒绝 `{}` 等缺 `lines` 数组的空对象），对漏标对白做限次定向补试；
+ *   仍有漏标时标记 `partial: true` 与 `omittedDialogueIndices`，绝不虚标整章已完成。
+ * - 绝不因单次 JSON/格式失败关闭 `response_format`。
  */
 export async function annotateChapter(
   settings: LlmSettings,
   input: AnnotateChapterInput,
   deps: LlmDeps = {},
 ): Promise<AnnotationResult> {
-  const batchSize = Math.max(1, input.batchSize ?? 80);
+  const url = llmEndpoint(settings.baseUrl);
+  const capKey = capabilityKey(settings.model, url);
+  const explicitBatch = input.batchSize != null ? Math.max(1, input.batchSize) : null;
   const omitPlainNarrator = !input.detailedDirecting && Array.isArray(input.lineIsDialogue);
   const known = [...input.knownNames];
   const knownChars: KnownCharacterHint[] = (input.knownCharacters ?? []).map((c) => ({ ...c }));
@@ -1208,9 +1270,10 @@ export async function annotateChapter(
     lines: [],
     omitPlainNarrator,
     omittedDialogueIndices: [],
+    partial: false,
   };
   const seenChar = new Set<string>();
-  const returnedIndices = new Set<number>();
+  const lineByIndex = new Map<number, AnnotatedLine>();
 
   const registerKnown = (c: AnnotatedCharacter): void => {
     if (!seenChar.has(c.name)) {
@@ -1228,6 +1291,27 @@ export async function annotateChapter(
     }
   };
 
+  const acceptBatchResult = (res: AnnotationResult, start: number, end: number): void => {
+    for (const c of res.characters) registerKnown(c);
+    for (const l of res.lines) {
+      if (l.i >= start && l.i < end) {
+        lineByIndex.set(l.i, l);
+        if (l.speaker !== '旁白' && !known.includes(l.speaker)) {
+          known.push(l.speaker);
+          if (!knownChars.some((k) => k.name === l.speaker)) knownChars.push({ name: l.speaker });
+        }
+      }
+    }
+  };
+
+  const recordSafeBatchCap = (failedSize: number): void => {
+    const nextCap = Math.max(MIN_SPLIT_BATCH_SIZE, Math.floor(failedSize / 2));
+    const prevCap = adaptiveBatchCaps.get(capKey);
+    if (prevCap === undefined || nextCap < prevCap) {
+      adaptiveBatchCaps.set(capKey, nextCap);
+    }
+  };
+
   const processBatch = async (
     start: number,
     end: number,
@@ -1236,6 +1320,9 @@ export async function annotateChapter(
   ): Promise<void> => {
     const slice = input.lines.slice(start, end);
     const sliceIsDialogue = input.lineIsDialogue?.slice(start, end);
+    const batchDialogueCount = sliceIsDialogue
+      ? sliceIsDialogue.filter(Boolean).length
+      : 0;
     const contextLines =
       start > 0 ? input.lines.slice(Math.max(0, start - CONTEXT_WINDOW_LINES), start) : undefined;
 
@@ -1254,13 +1341,35 @@ export async function annotateChapter(
       json: true,
       temperature: 0.1,
       signal: input.signal,
+      allowEmptyOnLength: true,
     });
     const { hadThink } = stripThinkingBlocks(response.content);
     const truncated = response.finishReason === 'length';
-    const obj = truncated ? null : extractJsonObject(response.content);
+    const rawObj = truncated ? null : extractJsonObject(response.content);
+    const validSchema = rawObj !== null && isValidAnnotationSchema(rawObj);
+    const normalized = validSchema ? normalizeAnnotation(rawObj, input.lines.length, known) : null;
 
-    if (!obj) {
-      const errorKind = truncated ? 'truncated' : 'invalid_json';
+    // 校验有对白的批次不能返回 0 条对白（防止 `{"lines":[]}` 把有对白的批次静默当成功）
+    const returnedBatchDialogues =
+      normalized && sliceIsDialogue
+        ? normalized.lines.filter(
+            (l) => l.i >= start && l.i < end && Boolean(sliceIsDialogue[l.i - start]),
+          ).length
+        : 0;
+    const droppedAllDialogues =
+      normalized !== null && batchDialogueCount > 0 && returnedBatchDialogues === 0;
+
+    if (!normalized || droppedAllDialogues) {
+      const errorKind = truncated
+        ? response.content.trim()
+          ? 'truncated'
+          : 'truncated_empty'
+        : rawObj === null
+          ? 'invalid_json'
+          : !validSchema
+            ? 'invalid_schema'
+            : 'missing_dialogues';
+
       logDiag('warn', 'ai.annotate.parse_failed', {
         model: settings.model,
         finishReason: response.finishReason || 'unknown',
@@ -1270,26 +1379,28 @@ export async function annotateChapter(
         hasReasoning: response.hasReasoning,
         batchStart: start,
         batchSize: slice.length,
+        batchDialogueCount,
         depth,
         formatRetried,
         errorKind,
       });
 
-      // 明确截断：限次折半拆批重试
+      // 明确截断（含推理耗尽空 content）：记安全批上限并限次折半重试
       if (truncated && slice.length > MIN_SPLIT_BATCH_SIZE && depth < MAX_SPLIT_DEPTH) {
+        recordSafeBatchCap(slice.length);
         const mid = start + Math.ceil(slice.length / 2);
         await processBatch(start, mid, depth + 1, false);
         await processBatch(mid, end, depth + 1, false);
         return;
       }
 
-      // 格式错误（非截断）：先同批严格提醒重试 1 次（保持 response_format 不变）
+      // 格式错 / 空 `{}` / 全漏对白：先同批严格提醒重试 1 次（保留 response_format）
       if (!truncated && !formatRetried) {
         await processBatch(start, end, depth, true);
         return;
       }
 
-      // 格式重试仍失败且批次较大：限次折半一次
+      // 重试仍失败且批次较大：限次折半一次
       if (!truncated && slice.length > MIN_SPLIT_BATCH_SIZE * 2 && depth < 1) {
         const mid = start + Math.ceil(slice.length / 2);
         await processBatch(start, mid, depth + 1, false);
@@ -1297,50 +1408,98 @@ export async function annotateChapter(
         return;
       }
 
+      // 仅对白全漏（但返回了合法结构）：允许以「部分解析」落盘，不丢弃角色与其他批次结果
+      if (droppedAllDialogues && normalized) {
+        acceptBatchResult(normalized, start, end);
+        return;
+      }
+
       throw new LlmApiError(
         truncated
           ? 'AI 输出因长度被截断，拆批重试后仍不完整，请更换支持更长输出的模型'
-          : 'AI 返回无法解析为 JSON，请重试、切换模型或在设置页导出诊断日志',
+          : 'AI 返回无法解析为有效标注 JSON，请重试、切换模型或在设置页导出诊断日志',
         200,
       );
     }
 
-    const res = normalizeAnnotation(obj, input.lines.length, known);
-    for (const c of res.characters) registerKnown(c);
-    for (const l of res.lines) {
-      // 只接纳本批行号范围，防止模型回吐越批旧行覆盖已解析结果
-      if (l.i >= start && l.i < end) {
-        merged.lines.push(l);
-        returnedIndices.add(l.i);
-        if (l.speaker !== '旁白' && !known.includes(l.speaker)) {
-          known.push(l.speaker);
-          if (!knownChars.some((k) => k.name === l.speaker)) knownChars.push({ name: l.speaker });
+    acceptBatchResult(normalized, start, end);
+  };
+
+  let cursor = 0;
+  while (cursor < input.lines.length) {
+    const step = explicitBatch ?? (adaptiveBatchCaps.get(capKey) ?? 80);
+    const end = Math.min(input.lines.length, cursor + Math.max(1, step));
+    await processBatch(cursor, end, 0, false);
+    cursor = end;
+  }
+
+  // 对漏标的对白行做限次定向补试（最多 2 轮，每轮最多 20 句）
+  if (input.lineIsDialogue) {
+    const collectMissing = (): number[] => {
+      const missing: number[] = [];
+      for (let i = 0; i < input.lines.length; i += 1) {
+        if (input.lineIsDialogue?.[i] && !lineByIndex.has(i)) missing.push(i);
+      }
+      return missing;
+    };
+
+    const initialMissing = collectMissing();
+    if (initialMissing.length > 0 && initialMissing.length <= BACKFILL_CHUNK_SIZE * MAX_BACKFILL_CALLS) {
+      let calls = 0;
+      for (let offset = 0; offset < initialMissing.length && calls < MAX_BACKFILL_CALLS; offset += BACKFILL_CHUNK_SIZE) {
+        calls += 1;
+        const chunk = initialMissing.slice(offset, offset + BACKFILL_CHUNK_SIZE);
+        const wanted = new Set(chunk);
+        try {
+          const messages = buildBackfillMessages({
+            allLines: input.lines,
+            missingIndices: chunk,
+            knownNames: known,
+            knownCharacters: knownChars.length > 0 ? knownChars : undefined,
+          });
+          const response = await llmChatDetailed(settings, messages, deps, {
+            json: true,
+            temperature: 0.1,
+            signal: input.signal,
+            allowEmptyOnLength: true,
+          });
+          const obj = response.finishReason === 'length' ? null : extractJsonObject(response.content);
+          if (obj && isValidAnnotationSchema(obj)) {
+            const res = normalizeAnnotation(obj, input.lines.length, known);
+            for (const c of res.characters) registerKnown(c);
+            for (const l of res.lines) {
+              if (wanted.has(l.i)) {
+                lineByIndex.set(l.i, l);
+                if (l.speaker !== '旁白' && !known.includes(l.speaker)) {
+                  known.push(l.speaker);
+                  if (!knownChars.some((k) => k.name === l.speaker)) knownChars.push({ name: l.speaker });
+                }
+              }
+            }
+          }
+        } catch (error) {
+          if (input.signal?.aborted) throw error;
+          logDiag('warn', 'ai.annotate.backfill_failed', {
+            model: settings.model,
+            chunkSize: chunk.length,
+          });
         }
       }
     }
-  };
 
-  for (let start = 0; start < input.lines.length; start += batchSize) {
-    const end = Math.min(input.lines.length, start + batchSize);
-    await processBatch(start, end, 0, false);
-  }
-
-  if (input.lineIsDialogue) {
-    for (let i = 0; i < input.lines.length; i += 1) {
-      if (input.lineIsDialogue[i] && !returnedIndices.has(i)) {
-        merged.omittedDialogueIndices?.push(i);
-      }
-    }
-    if ((merged.omittedDialogueIndices?.length ?? 0) > 0) {
+    const remainingMissing = collectMissing();
+    merged.omittedDialogueIndices = remainingMissing;
+    merged.partial = remainingMissing.length > 0;
+    if (remainingMissing.length > 0) {
       logDiag('info', 'ai.annotate.omitted_dialogue', {
         model: settings.model,
-        count: merged.omittedDialogueIndices?.length ?? 0,
+        count: remainingMissing.length,
         totalLines: input.lines.length,
       });
     }
   }
 
-  merged.lines.sort((a, b) => a.i - b.i);
+  merged.lines = [...lineByIndex.values()].sort((a, b) => a.i - b.i);
   return merged;
 }
 

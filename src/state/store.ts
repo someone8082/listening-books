@@ -438,10 +438,10 @@ export async function applyAnnotation(
   bookId: string,
   chapterId: string,
   result: AnnotationResult,
-): Promise<void> {
+): Promise<{ partial: boolean; omittedDialogueCount: number }> {
   const state = appStore.get();
   const chapter = state.activeChapters.find((c) => c.id === chapterId);
-  if (!chapter) return;
+  if (!chapter) return { partial: false, omittedDialogueCount: 0 };
 
   const characters = [...state.characters];
   const nameToId = new Map<string, string>();
@@ -521,9 +521,21 @@ export async function applyAnnotation(
   }
 
   // 3) 按行号回填（区分手动指定、有意省略普通旁白与模型漏行）
-  const { lines } = applyAnnotationToLines(chapter.lines, result, nameToId, narratorId);
+  const { lines, omittedDialogueCount } = applyAnnotationToLines(
+    chapter.lines,
+    result,
+    nameToId,
+    narratorId,
+  );
+  const partial = omittedDialogueCount > 0 || Boolean(result.partial);
 
-  const nextChapter: Chapter = { ...chapter, lines, aiAnnotated: true };
+  const nextChapter: Chapter = {
+    ...chapter,
+    lines,
+    aiAnnotated: !partial,
+    aiAnnotationStatus: partial ? 'partial' : 'complete',
+    aiOmittedDialogues: omittedDialogueCount,
+  };
   const activeChapters = state.activeChapters.map((c) => (c.id === chapterId ? nextChapter : c));
   appStore.set((prev) => ({ ...prev, activeChapters, characters }));
   await putChapter(nextChapter);
@@ -538,6 +550,7 @@ export async function applyAnnotation(
     loadChapter(nextChapter, lineIdx, { skipFlush: true });
     if (wasPlaying) play();
   }
+  return { partial, omittedDialogueCount };
 }
 
 /** 应用「一键智能匹配音色」结果，返回改动角色数 */

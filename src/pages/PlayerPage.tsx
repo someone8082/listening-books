@@ -146,8 +146,15 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
           })),
         detailedDirecting: false,
       });
-      await applyAnnotation(book.id, chapter.id, result);
-      showToast('已 AI 解析本章', 'success');
+      const outcome = await applyAnnotation(book.id, chapter.id, result);
+      if (outcome.partial) {
+        showToast(
+          `本章部分解析（仍有 ${outcome.omittedDialogueCount} 句对白未归属，已保留原说话人，可点击重试）`,
+          'info',
+        );
+      } else {
+        showToast('已 AI 解析本章', 'success');
+      }
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
     } finally {
@@ -256,7 +263,11 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
             disabled={aiBusy}
             onClick={() => void runAnnotateChapter()}
           >
-            {aiBusy ? 'AI 解析中…' : 'AI 解析本章'}
+            {aiBusy
+              ? 'AI 解析中…'
+              : chapterForExport?.aiAnnotationStatus === 'partial'
+                ? `重试 AI 解析（漏 ${chapterForExport.aiOmittedDialogues ?? 0} 句）`
+                : 'AI 解析本章'}
           </button>
           <button type="button" class="btn btn--ghost btn--sm" onClick={() => setReaderOpen(true)}>
             AI 阅读

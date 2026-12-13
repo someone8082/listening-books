@@ -89,7 +89,12 @@ export interface Chapter {
   title: string;
   charCount: number;
   lines: ScriptLine[];
+  /** 仅当整章解析完整（无剩余漏标对白）时为 true */
   aiAnnotated?: boolean;
+  /** 区分完整解析与部分解析（模型漏标对白时记 partial，避免虚标完成） */
+  aiAnnotationStatus?: 'complete' | 'partial';
+  /** 部分解析时剩余漏标的对白句数 */
+  aiOmittedDialogues?: number;
 }
 
 export interface CharacterProfile {
