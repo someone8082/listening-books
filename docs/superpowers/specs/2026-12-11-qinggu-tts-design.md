@@ -530,10 +530,13 @@ e:\AI_Pro\one\tts\
    - 开放「本书 → 角色与音色」（多人/单音色切换、克隆/`voicedesign`/预置三层配音绑定与试听）及书架默认克隆音色条联动；
    - 实现 `mp3Exporter.ts` 整章 ID3 剥离帧拼接导出。
 5. **阶段 3（AI 角色解析与「AI 阅读」）**：`aiService.ts` 分批角色提取、别名合并、一键智能匹配音色、当章语气补全、全书 RAG 问答与模糊人物消歧。
-6. **阶段 4（Android `.apk` 工程与交付收口，工程已落地 · 待云端构建与真机验收）**：
+6. **阶段 4（Android `.apk` 工程与交付收口，云端已出包 · 待真机验收）**：
    - **Capacitor 8.7.1**（Node 22 基线；Capacitor 9 要求 Node ≥ 24，本机未升级运行时，故锁定 8.x）：`capacitor.config.ts`（`appId=cn.qinggu.tts`、`webDir=dist`、`androidScheme=https`、`allowMixedContent=false`、`CapacitorHttp` 开启）+ `android/` 原生工程（`namespace/applicationId=cn.qinggu.tts`、Manifest 仅 `INTERNET` + `RECORD_AUDIO`）。
    - **原生导出**：`src/core/nativeExport.ts` 用 `Filesystem.writeFile(Directory.Cache)` + `Share.share()` 落盘分享；Web 端仍走 `a[download]`，插件走动态 `import()`，不进入首屏包。
    - **CI**：`.github/workflows/build-android-apk.yml`（Node 22 + JDK 21 + Android SDK 36，`npm ci → typecheck → test → build → cap sync → gradlew assembleDebug`，产物上传 artifact）。触发含 `workflow_dispatch` / `push`（main、master、`feat/**`）/ `pull_request`（main、master），功能分支合并前即可验包。
    - **固定测试签名**：仓库不入库 keystore。本地或 CI 提供 `android/app/qinggu-test.keystore` 时，`build.gradle` 的 debug 构建改用它，保证连续两次出包签名一致、可覆盖安装（不会因卸载重装丢失书库）。CI 通过 Secrets 注入：`ANDROID_TEST_KEYSTORE_BASE64`（必填，`base64 -w0 qinggu-test.keystore`）、`ANDROID_TEST_KEYSTORE_PASSWORD`、`ANDROID_TEST_KEY_ALIAS`、`ANDROID_TEST_KEY_PASSWORD`；未配置时回退 Gradle 默认 debug 签名。生成命令：`keytool -genkeypair -v -keystore qinggu-test.keystore -alias qinggu -keyalg RSA -keysize 2048 -validity 10000 -storepass <密码> -keypass <密码> -dname "CN=QingGu Test"`。
    - **可观测性**：`src/core/diagnostics.ts` 环形缓冲（200 条）、设置页「导出诊断日志」，写入与导出均掩码 `apiKey`/`Authorization`/`Bearer` 并截断内联 base64 音频。
-   - **验证边界（如实注明）**：本机无 Android SDK（AGENTS 决策 A），`gradlew assembleDebug` 未在本地执行；APK 需由 GitHub Actions 首次运行产出，Android WebView 的真机行为（Filesystem/Share、麦克风权限弹窗、音频焦点）待真机验收。
+   - **云端出包（已通过）**：`feat/aooguu-clone` 推送后 `build-android-apk` 与 `lint-workflows` 均成功；首个 APK 由 run `49072463008` 产出（`qinggu-tts-debug-apk`，4,356,794 字节，sha256 `0acda9b4…4776`），下载到 `tmp/apk/app-debug.apk`。
+     - 首次运行曾失败：`android-actions/setup-android@v3` 执行 `sdkmanager tools`，而 Google 已下架该包；升级到 `@v4`（显式跳过 `tools`、改用自带 cmdline-tools）后通过。
+     - 构建末尾新增 `aapt2` 校验，从**合并后的清单**直接读出：`package cn.qinggu.tts`（versionCode 1 / versionName 1.0 / compileSdk 36）、`allowBackup=false`、`fullBackupContent=false`、`dataExtractionRules` 已引用；`uses-permission` 仅 INTERNET、RECORD_AUDIO、MODIFY_AUDIO_SETTINGS（另有 AndroidX 自动生成的签名级 `cn.qinggu.tts.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`，无实际能力），并对 `allowBackup=true` 直接 fail。
+   - **验证边界（如实注明）**：本机无 Android SDK（AGENTS 决策 A），`gradlew assembleDebug` 仅在 CI 执行，本地从未运行；APK 未安装到任何设备，Android WebView 的真机行为（断网零 Key 连读、Filesystem/Share 落盘、麦克风权限弹窗、音频焦点与息屏续播）仍待真机验收；真实 MiMo / LLM Key 的连通性也未验证。
