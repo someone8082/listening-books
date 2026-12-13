@@ -34,11 +34,11 @@ import {
   listChapters,
   listCharacters,
   listClonedVoices,
-  putBook,
   putChapter,
   putCharacter,
   putClonedVoice,
   saveBookWithChapters,
+  updateBookCastMode,
   updateBookPendingReparse,
   updateReadingProgress,
 } from '../storage/db';
@@ -457,7 +457,7 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   return moved;
 }
 
-/** 原子写入或清理单本书的「重跑全书」断点，并同步到当前视图与书架列表 */
+/** 原子写入或清理单本书的「重跑全书」断点，仅合并 pendingReparse 字段到当前视图避免覆盖并发进度 */
 export async function setBookPendingReparse(
   bookId: string,
   pendingReparse: BookPendingReparse | null,
@@ -465,22 +465,36 @@ export async function setBookPendingReparse(
   const updated = await updateBookPendingReparse(bookId, pendingReparse);
   if (!updated) return null;
   if (appStore.get().activeBookId === bookId) {
-    appStore.set((prev) => ({ ...prev, activeBook: updated }));
+    appStore.set((prev) => {
+      if (!prev.activeBook || prev.activeBook.id !== bookId) {
+        return { ...prev, activeBook: updated };
+      }
+      const nextBook: Book = { ...prev.activeBook };
+      if (updated.pendingReparse) nextBook.pendingReparse = updated.pendingReparse;
+      else delete nextBook.pendingReparse;
+      return { ...prev, activeBook: nextBook };
+    });
   }
   await refreshBooks();
   return updated;
 }
 
+/** 随单章落盘同步推进的重跑断点上下文（仅当本章完整解析且非 partial 时才从待办移除） */
+export interface ReparseChapterCommit {
+  currentPending: BookPendingReparse;
+  chapterId: string;
+}
+
 /**
  * 应用一章的 AI 标注：在内存中完成角色补建/合并与行号回填，
  * 随后在同一 IndexedDB 事务内原子校验书籍仍存在并一次性提交章节、角色、已解析章数与可选的重跑断点。
- * 若解析期间书籍已被删除，放弃全部写入并返回 bookDeleted: true，杜绝残留孤儿记录。
+ * 若本章仍为部分解析（partial），部分结果照常落盘供播放，但本章会保留在重跑待办队列中供下次续跑。
  */
 export async function applyAnnotation(
   bookId: string,
   chapterId: string,
   result: AnnotationResult,
-  pendingReparseUpdate?: BookPendingReparse | null,
+  reparseCommit?: ReparseChapterCommit,
 ): Promise<{
   partial: boolean;
   omittedDialogueCount: number;
@@ -618,6 +632,30 @@ export async function applyAnnotation(
   }));
   const parsedCount = updatedChapters.filter((c) => c.aiAnnotated).length;
 
+  // 重跑队列仅移除「完整解析」的章节；部分结果允许落盘供播放，但保留在待办队列中供下次续跑沿用原模式
+  let pendingReparseUpdate: BookPendingReparse | null | undefined = undefined;
+  if (reparseCommit) {
+    if (!partial) {
+      const nextRemaining = reparseCommit.currentPending.remainingChapterIds.filter(
+        (id) => id !== reparseCommit.chapterId,
+      );
+      pendingReparseUpdate =
+        nextRemaining.length > 0
+          ? {
+              ...reparseCommit.currentPending,
+              remainingChapterIds: nextRemaining,
+              completedChapters: reparseCommit.currentPending.completedChapters + 1,
+              updatedAt: Date.now(),
+            }
+          : null;
+    } else {
+      pendingReparseUpdate = {
+        ...reparseCommit.currentPending,
+        updatedAt: Date.now(),
+      };
+    }
+  }
+
   // 单事务原子校验书仍存在并同步提交章节/角色/书架计数/本轮重跑断点：
   // 绝不出现「章节已落盘但断点未推进」或「并发删书后残留孤儿记录」
   const committedBook = await commitChapterAnnotationIfBookExists(
@@ -632,12 +670,23 @@ export async function applyAnnotation(
   }
 
   if (appStore.get().activeBookId === bookId) {
-    appStore.set((prev) => ({
-      ...prev,
-      activeBook: committedBook,
-      activeChapters: updatedChapters,
-      characters: recountedCharacters,
-    }));
+    appStore.set((prev) => {
+      const nextActiveBook: Book =
+        prev.activeBook && prev.activeBook.id === bookId
+          ? {
+              ...prev.activeBook,
+              aiParsedChapters: committedBook.aiParsedChapters,
+            }
+          : { ...committedBook };
+      if (committedBook.pendingReparse) nextActiveBook.pendingReparse = committedBook.pendingReparse;
+      else delete nextActiveBook.pendingReparse;
+      return {
+        ...prev,
+        activeBook: nextActiveBook,
+        activeChapters: updatedChapters,
+        characters: recountedCharacters,
+      };
+    });
   }
   await refreshBooks();
 
@@ -709,14 +758,18 @@ export async function assignLineSpeaker(
   return next;
 }
 
-/** 多人配音 / 单音色通读 */
+/** 多人配音 / 单音色通读（单事务仅更新 castMode，避免旧快照覆写并发进度或断点） */
 export async function setCastMode(mode: 'multi' | 'single'): Promise<void> {
   const { activeBookId, activeBook } = appStore.get();
   if (!activeBookId || !activeBook || activeBook.castMode === mode) return;
 
-  const next = { ...activeBook, castMode: mode };
-  await putBook(next);
-  appStore.set((prev) => ({ ...prev, activeBook: next }));
+  const updated = await updateBookCastMode(activeBookId, mode);
+  if (!updated) return;
+  appStore.set((prev) =>
+    prev.activeBook && prev.activeBook.id === activeBookId
+      ? { ...prev, activeBook: { ...prev.activeBook, castMode: updated.castMode } }
+      : prev,
+  );
   await refreshBooks();
 }
 

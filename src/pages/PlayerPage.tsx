@@ -25,7 +25,11 @@ import { ExportDialog } from '../components/ExportDialog';
 import { SpeedSeekSheet } from '../components/SpeedSeekSheet';
 import { CharacterSheet } from '../components/CharacterSheet';
 import { AiReaderModal } from '../components/AiReaderModal';
-import { aiAnnotationProgress, startAnnotateChapter } from '../state/aiAnnotation';
+import {
+  aiAnnotationProgress,
+  shouldRetryChapterDetailed,
+  startAnnotateChapter,
+} from '../state/aiAnnotation';
 import type { TabKey } from '../components/TabBar';
 import {
   jumpToLine,
@@ -137,7 +141,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
       bookId: book.id,
       bookTitle: book.title,
       chapterIndex,
-      detailedDirecting: false,
+      detailedDirecting: shouldRetryChapterDetailed(chapter, book.pendingReparse),
     });
   };
 

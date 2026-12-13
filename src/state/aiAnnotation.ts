@@ -25,6 +25,7 @@ import {
   registerBeforeRemoveBookHook,
   setBookPendingReparse,
   showToast,
+  type ReparseChapterCommit,
 } from './store';
 
 export interface AiAnnotationProgress {
@@ -67,6 +68,29 @@ export async function getBookPendingReparse(bookId: string): Promise<BookPending
 /** 放弃指定书籍的未完成重跑断点（不影响原书已落盘标注） */
 export async function discardPendingBookReparse(bookId: string): Promise<void> {
   await setBookPendingReparse(bookId, null);
+}
+
+/**
+ * 判断单章重跑/重试入口是否应使用精标模式：
+ * - 若该章是精标漏行导致的未完成状态（aiOmittedDetailed > 0），必须强制使用精标模式重试，
+ *   绝不能误走普通模式把纯旁白章按空标注覆盖成 complete；
+ * - 若该书当前存在精标重跑断点，同样保持精标模式一致。
+ */
+export function shouldRetryChapterDetailed(
+  chapter: Pick<Chapter, 'aiAnnotationStatus' | 'aiOmittedDetailed'> | null | undefined,
+  bookPendingReparse?: BookPendingReparse | null,
+): boolean {
+  if (chapter?.aiAnnotationStatus === 'partial' && (chapter.aiOmittedDetailed ?? 0) > 0) {
+    return true;
+  }
+  if (
+    bookPendingReparse &&
+    bookPendingReparse.remainingChapterIds.length > 0 &&
+    bookPendingReparse.detailedDirecting
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface ActiveAnnotationTask {
@@ -121,7 +145,7 @@ async function runSingleChapter(
   detailedDirecting: boolean,
   signal: AbortSignal,
   deps?: LlmDeps,
-  pendingReparseUpdate?: BookPendingReparse | null,
+  reparseCommit?: ReparseChapterCommit,
 ): Promise<{
   partial: boolean;
   omittedDialogueCount: number;
@@ -151,7 +175,7 @@ async function runSingleChapter(
     },
     deps,
   );
-  return applyAnnotation(bookId, chapter.id, result, pendingReparseUpdate);
+  return applyAnnotation(bookId, chapter.id, result, reparseCommit);
 }
 
 export function isAiAnnotationRunning(): boolean {
@@ -229,6 +253,14 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
         message: `AI 解析第 ${chNum} 章《${chapter.title}》…`,
       });
 
+      const savedPending = await getBookPendingReparse(options.bookId);
+      const chapterReparseCommit: ReparseChapterCommit | undefined =
+        savedPending &&
+        savedPending.detailedDirecting === detailedDirecting &&
+        savedPending.remainingChapterIds.includes(chapter.id)
+          ? { currentPending: savedPending, chapterId: chapter.id }
+          : undefined;
+
       const outcome = await runSingleChapter(
         options.bookId,
         chapter,
@@ -236,6 +268,7 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
         detailedDirecting,
         controller.signal,
         options.deps,
+        chapterReparseCommit,
       );
       if (outcome.bookDeleted) {
         const msg = '书籍已删除，已终止本章解析';
@@ -365,6 +398,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
   const promise = (async () => {
     let detailedDirecting = options.detailedDirecting ?? aiDetailedDirectingStore.get();
     let completed = 0;
+    let attempted = 0;
     let baseCompleted = 0;
     let totalInReparseRound = 0;
     let partialChapters = 0;
@@ -546,21 +580,22 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           currentChapterTitle,
           bookChapterCount,
           remainingChapterIds: [...remainingIds],
-          message: `AI ${isReparse ? '重跑' : '解析'}第 ${currentChapterNumber}/${bookChapterCount} 章（本轮 ${completed + 1}/${totalTargets}）${skipNote}…`,
+          message: `AI ${isReparse ? '重跑' : '解析'}第 ${currentChapterNumber}/${bookChapterCount} 章（本轮 ${attempted + 1}/${totalTargets}）${skipNote}…`,
         });
 
-        // 计算本章提交后应同事务写入的新断点：章节落盘与剔除已跑章节严格原子生效
-        const nextRemainingIds = remainingIds.filter((id) => id !== chapterId);
-        const nextPendingUpdate: BookPendingReparse | null | undefined = isReparse
-          ? nextRemainingIds.length > 0
-            ? {
-                remainingChapterIds: nextRemainingIds,
+        // 仅当本章完整解析（!partial）时才在同事务内从重跑待办移除；
+        // 部分解析结果照常落盘供播放，但保留在 remainingIds 中供下次续跑沿用本轮模式重试。
+        const reparseCommit: ReparseChapterCommit | undefined = isReparse
+          ? {
+              currentPending: {
+                remainingChapterIds: [...remainingIds],
                 totalChapters: totalInReparseRound,
-                completedChapters: baseCompleted + completed + 1,
+                completedChapters: baseCompleted + completed,
                 detailedDirecting,
                 updatedAt: Date.now(),
-              }
-            : null
+              },
+              chapterId,
+            }
           : undefined;
 
         const outcome = await runSingleChapter(
@@ -570,15 +605,19 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           detailedDirecting,
           controller.signal,
           options.deps,
-          nextPendingUpdate,
+          reparseCommit,
         );
         if (outcome.bookDeleted) {
           controller.abort('书籍已删除');
           break;
         }
-        completed += 1;
-        if (outcome.partial) partialChapters += 1;
-        remainingIds = nextRemainingIds;
+        attempted += 1;
+        if (outcome.partial) {
+          partialChapters += 1;
+        } else {
+          completed += 1;
+          remainingIds = remainingIds.filter((id) => id !== chapterId);
+        }
       }
 
       if (controller.signal.aborted) {
@@ -612,7 +651,9 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
 
       const msg =
         partialChapters > 0
-          ? `本轮 ${completed} 章处理结束，其中 ${partialChapters} 章未完整解析（已保留原数据，可续跑或单章重试）`
+          ? isReparse
+            ? `本轮重跑结束（完整 ${completed} 章，${partialChapters} 章未完整已保留在重跑待办中，可点击「继续本轮${detailedDirecting ? '精标' : '普通'}重跑」重试）`
+            : `本轮 ${attempted} 章处理结束，其中 ${partialChapters} 章未完整解析（已保留原数据，可续跑或单章重试）`
           : isReparse && baseCompleted > 0
             ? `已续跑完成本轮剩余 ${completed} 章重跑（全书共 ${bookChapterCount} 章）`
             : skippedChapters > 0 && !isReparse
@@ -632,7 +673,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         currentChapterNumber,
         currentChapterTitle,
         bookChapterCount,
-        remainingChapterIds: [],
+        remainingChapterIds: isReparse ? [...remainingIds] : [],
         message: msg,
       });
       showToast(msg, partialChapters > 0 ? 'info' : 'success');

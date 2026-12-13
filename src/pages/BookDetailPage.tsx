@@ -19,6 +19,7 @@ import {
   discardPendingBookReparse,
   resumeBookReparse,
   setAiDetailedDirecting,
+  shouldRetryChapterDetailed,
   startAnnotateBook,
   startAnnotateChapter,
 } from '../state/aiAnnotation';
@@ -139,7 +140,8 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
       bookId: book.id,
       bookTitle: book.title,
       chapterIndex: activeIndex,
-      detailedDirecting: effectiveDetailed,
+      detailedDirecting:
+        shouldRetryChapterDetailed(chapters[activeIndex], bookPendingReparse) || effectiveDetailed,
     });
   };
 

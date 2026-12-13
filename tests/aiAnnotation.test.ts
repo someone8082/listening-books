@@ -8,9 +8,18 @@ import {
   resetAiAnnotationForTest,
   resumeBookReparse,
   setAiDetailedDirecting,
+  shouldRetryChapterDetailed,
   startAnnotateBook,
+  startAnnotateChapter,
 } from '../src/state/aiAnnotation';
-import { appStore, applyAnnotation, openBook, removeBook } from '../src/state/store';
+import {
+  appStore,
+  applyAnnotation,
+  openBook,
+  removeBook,
+  setBookPendingReparse,
+  setCastMode,
+} from '../src/state/store';
 import {
   clearAllStores,
   deleteBook,
@@ -19,6 +28,7 @@ import {
   listCharacters,
   putCharacter,
   saveBookWithChapters,
+  updateReadingProgress,
 } from '../src/storage/db';
 import { makeNarratorCharacter } from '../src/core/characterBinding';
 import type { HttpRequest, HttpResponse } from '../src/core/httpClient';
@@ -717,5 +727,257 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
         Reflect.deleteProperty(globalThis, 'localStorage');
       }
     }
+  });
+
+  it('P2：播放进度/配音模式与重跑标注提交并发写入互不覆盖，重启后只请求剩余章节', async () => {
+    const book = makeBook('book-concurrent', '并发进度重跑测试', 2);
+    const chapters = [0, 1].map((idx) =>
+      makeChapter('book-concurrent', idx, {
+        lines: [
+          { id: `book-concurrent:${idx}:0`, index: 0, text: `第${idx + 1}章旁白。`, isDialogue: false, speakerId: 'narrator' },
+          { id: `book-concurrent:${idx}:1`, index: 1, text: `「第${idx + 1}章对白！」`, isDialogue: true, speakerId: 'narrator' },
+        ],
+      }),
+    );
+    await saveBookWithChapters(book, chapters);
+    await putCharacter(makeNarratorCharacter('book-concurrent'));
+    await openBook('book-concurrent');
+
+    const initialPending = {
+      remainingChapterIds: ['book-concurrent:0', 'book-concurrent:1'],
+      totalChapters: 2,
+      completedChapters: 0,
+      detailedDirecting: true,
+      updatedAt: Date.now(),
+    };
+    await setBookPendingReparse('book-concurrent', initialPending);
+
+    // 并发执行：播放进度更新 + 配音模式切换 + 第 1 章完整标注与断点推进
+    await Promise.all([
+      updateReadingProgress('book-concurrent', 0, 1),
+      setCastMode('single'),
+      applyAnnotation(
+        'book-concurrent',
+        'book-concurrent:0',
+        {
+          characters: [{ name: '阿棠', gender: 'female' }],
+          lines: [
+            { i: 0, speaker: '旁白', tag: '(轻缓)' },
+            { i: 1, speaker: '阿棠' },
+          ],
+          incompleteDetailed: false,
+          partial: false,
+        },
+        { currentPending: initialPending, chapterId: 'book-concurrent:0' },
+      ),
+    ]);
+
+    // 四个字段全部各自保留，绝不出现进度/配音覆盖断点或已解析章数退回 0
+    const saved = await getBook('book-concurrent');
+    expect(saved?.lastChapterIndex).toBe(0);
+    expect(saved?.lastLineIndex).toBe(1);
+    expect(saved?.castMode).toBe('single');
+    expect(saved?.aiParsedChapters).toBe(1);
+    expect(saved?.pendingReparse?.remainingChapterIds).toEqual(['book-concurrent:1']);
+
+    // 模拟重启后点击续跑：只请求第 2 章，绝不重复请求第 1 章
+    resetAiAnnotationForTest();
+    await openBook('book-concurrent');
+    const requestedChapters: string[] = [];
+    await resumeBookReparse({
+      bookId: 'book-concurrent',
+      bookTitle: '并发进度重跑测试',
+      deps: {
+        transport: async (req: HttpRequest): Promise<HttpResponse> => {
+          const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+          const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+          const match = user.match(/第\d章对白/);
+          requestedChapters.push(match?.[0] ?? '');
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: JSON.stringify({
+                      characters: [{ name: '阿棠', gender: 'female' }],
+                      lines: [
+                        { i: 0, speaker: '旁白', tag: '(平稳)' },
+                        { i: 1, speaker: '阿棠' },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        },
+      },
+    });
+    expect(requestedChapters).toEqual(['第2章对白']);
+    expect(await getBookPendingReparse('book-concurrent')).toBeNull();
+  });
+
+  it('P2：精标重跑遇到部分解析章节保留在待办队列中；播放页「重试精标」真实走精标模式不误标 complete', async () => {
+    const book = { ...makeBook('book-retry-detail', '精标重试测试', 2), aiParsedChapters: 2 };
+    const chapters = [0, 1].map((idx) => ({
+      id: `book-retry-detail:${idx}`,
+      bookId: 'book-retry-detail',
+      index: idx,
+      title: `第${idx + 1}章`,
+      charCount: 16,
+      aiAnnotated: true,
+      aiAnnotationStatus: 'complete' as const,
+      lines: [
+        {
+          id: `book-retry-detail:${idx}:0`,
+          index: 0,
+          text: `第${idx + 1}章旁白零。`,
+          isDialogue: false,
+          speakerId: 'narrator',
+          styleTag: '(旧0)',
+        },
+        {
+          id: `book-retry-detail:${idx}:1`,
+          index: 1,
+          text: `第${idx + 1}章旁白一。`,
+          isDialogue: false,
+          speakerId: 'narrator',
+          styleTag: '(旧1)',
+        },
+      ],
+    }));
+    await saveBookWithChapters(book, chapters);
+    await putCharacter(makeNarratorCharacter('book-retry-detail'));
+    await openBook('book-retry-detail');
+
+    // 1) 精标重跑全书：第 1 章只返回第 0 句（漏第 1 句 → partial），第 2 章两句齐全（complete）
+    await startAnnotateBook({
+      bookId: 'book-retry-detail',
+      bookTitle: '精标重试测试',
+      detailedDirecting: true,
+      forceReparseAll: true,
+      deps: {
+        transport: async (req: HttpRequest): Promise<HttpResponse> => {
+          const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+          const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+          const isCh1 = user.includes('第1章旁白');
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: JSON.stringify({
+                      characters: [],
+                      lines: isCh1
+                        ? [{ i: 0, speaker: '旁白', tag: '(新第1章0)' }]
+                        : [
+                            { i: 0, speaker: '旁白', tag: '(新第2章0)' },
+                            { i: 1, speaker: '旁白', tag: '(新第2章1)' },
+                          ],
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        },
+      },
+    });
+
+    // 验证：第 1 章部分结果已落盘供播放（第 0 句更新、第 1 句保留旧 tag），
+    // 第 2 章已从重跑队列移出，但第 1 章仍保留在 pendingReparse 中且保持精标模式！
+    const midChapters = await listChapters('book-retry-detail');
+    expect(midChapters[0].aiAnnotated).toBe(false);
+    expect(midChapters[0].aiAnnotationStatus).toBe('partial');
+    expect(midChapters[0].aiOmittedDetailed).toBe(1);
+    expect(midChapters[0].lines[0].styleTag).toBe('(新第1章0)');
+    expect(midChapters[0].lines[1].styleTag).toBe('(旧1)');
+    expect(midChapters[1].aiAnnotated).toBe(true);
+    expect(await getBookPendingReparse('book-retry-detail')).toMatchObject({
+      remainingChapterIds: ['book-retry-detail:0'],
+      detailedDirecting: true,
+    });
+
+    // 2) 模拟重启后从播放页点击「重试精标」：即便收到的仍是空标注，也必须走精标模式且不得误标 complete
+    resetAiAnnotationForTest();
+    await openBook('book-retry-detail');
+    const ch1AfterRestart = (await listChapters('book-retry-detail'))[0];
+    expect(shouldRetryChapterDetailed(ch1AfterRestart, null)).toBe(true);
+
+    const retryPrompts: boolean[] = [];
+    await startAnnotateChapter({
+      bookId: 'book-retry-detail',
+      bookTitle: '精标重试测试',
+      chapterIndex: 0,
+      detailedDirecting: shouldRetryChapterDetailed(ch1AfterRestart, null),
+      deps: {
+        transport: async (req: HttpRequest): Promise<HttpResponse> => {
+          const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+          const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+          retryPrompts.push(
+            user.includes('可为关键情绪句补充 tag') || user.includes('以下精标台词/旁白行'),
+          );
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { content: '{"characters":[],"lines":[]}' } }],
+            }),
+          };
+        },
+      },
+    });
+    expect(retryPrompts.length).toBeGreaterThanOrEqual(2);
+    expect(retryPrompts.every(Boolean)).toBe(true);
+    const ch1StillPartial = (await listChapters('book-retry-detail'))[0];
+    expect(ch1StillPartial.aiAnnotated).toBe(false);
+    expect(ch1StillPartial.aiAnnotationStatus).toBe('partial');
+    expect(ch1StillPartial.aiOmittedDetailed).toBe(2);
+    // 未完成时第 1 章仍保留在重跑待办中
+    expect(await getBookPendingReparse('book-retry-detail')).toMatchObject({
+      remainingChapterIds: ['book-retry-detail:0'],
+      detailedDirecting: true,
+    });
+
+    // 3) 再次点「重试精标」并成功返回两句：章节转 complete 且同步清掉重跑待办
+    await startAnnotateChapter({
+      bookId: 'book-retry-detail',
+      bookTitle: '精标重试测试',
+      chapterIndex: 0,
+      detailedDirecting: shouldRetryChapterDetailed(ch1StillPartial, null),
+      deps: {
+        transport: async (): Promise<HttpResponse> => ({
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    characters: [],
+                    lines: [
+                      { i: 0, speaker: '旁白', tag: '(最终0)' },
+                      { i: 1, speaker: '旁白', tag: '(最终1)' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        }),
+      },
+    });
+    const ch1Done = (await listChapters('book-retry-detail'))[0];
+    expect(ch1Done.aiAnnotated).toBe(true);
+    expect(ch1Done.aiAnnotationStatus).toBe('complete');
+    expect(ch1Done.aiOmittedDetailed).toBe(0);
+    expect(await getBookPendingReparse('book-retry-detail')).toBeNull();
   });
 });

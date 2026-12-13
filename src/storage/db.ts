@@ -239,16 +239,56 @@ export async function commitChapterAnnotationIfBookExists(
   return nextBook;
 }
 
+/**
+ * 在单一 readwrite 事务内读取最新 Book 并仅更新播放进度字段，
+ * 避免与并发的 AI 标注提交 / 重跑断点更新互相覆盖。
+ */
 export async function updateReadingProgress(
   bookId: string,
   chapterIndex: number,
   lineIndex: number,
 ): Promise<void> {
-  const book = await getBook(bookId);
-  if (!book) return;
-  book.lastChapterIndex = chapterIndex;
-  book.lastLineIndex = lineIndex;
-  await putBook(book);
+  const db = await openDb();
+  const tx = db.transaction('books', 'readwrite');
+  const booksStore = tx.objectStore('books');
+  const existingBook = await wrapRequest<Book | undefined>(
+    booksStore.get(bookId) as IDBRequest<Book | undefined>,
+  );
+  if (!existingBook) {
+    await wrapTransaction(tx);
+    return;
+  }
+  const nextBook: Book = {
+    ...existingBook,
+    lastChapterIndex: chapterIndex,
+    lastLineIndex: lineIndex,
+  };
+  booksStore.put(nextBook);
+  await wrapTransaction(tx);
+}
+
+/**
+ * 在单一 readwrite 事务内读取最新 Book 并仅更新配音模式（castMode），
+ * 避免内存中旧 Book 快照回写覆盖并发更新的 aiParsedChapters 或 pendingReparse。
+ */
+export async function updateBookCastMode(
+  bookId: string,
+  castMode: 'multi' | 'single',
+): Promise<Book | null> {
+  const db = await openDb();
+  const tx = db.transaction('books', 'readwrite');
+  const booksStore = tx.objectStore('books');
+  const existingBook = await wrapRequest<Book | undefined>(
+    booksStore.get(bookId) as IDBRequest<Book | undefined>,
+  );
+  if (!existingBook) {
+    await wrapTransaction(tx);
+    return null;
+  }
+  const nextBook: Book = { ...existingBook, castMode };
+  booksStore.put(nextBook);
+  await wrapTransaction(tx);
+  return nextBook;
 }
 
 /** 级联删除：书籍、章节、角色、音频缓存、AI 历史 */
