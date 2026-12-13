@@ -980,4 +980,102 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
     expect(ch1Done.aiOmittedDetailed).toBe(0);
     expect(await getBookPendingReparse('book-retry-detail')).toBeNull();
   });
+
+  it('P2：首次全书精标漏旁白 → 重启（精标开关归默认关闭）→ 从全书续跑入口继续，空回包仍保持 partial', async () => {
+    const narratorChapter: Chapter = {
+      id: 'book-first-detailed:0',
+      bookId: 'book-first-detailed',
+      index: 0,
+      title: '纯旁白第一章',
+      charCount: 16,
+      lines: [
+        {
+          id: 'book-first-detailed:0:0',
+          index: 0,
+          text: '长街暮色四合。',
+          isDialogue: false,
+          speakerId: 'narrator',
+          styleTag: '(旧0)',
+        },
+        {
+          id: 'book-first-detailed:0:1',
+          index: 1,
+          text: '灯影摇曳不定。',
+          isDialogue: false,
+          speakerId: 'narrator',
+          styleTag: '(旧1)',
+        },
+      ],
+    };
+    await saveBookWithChapters(makeBook('book-first-detailed', '首次精标续跑测试', 1), [narratorChapter]);
+    await putCharacter(makeNarratorCharacter('book-first-detailed'));
+    await openBook('book-first-detailed');
+
+    // 1) 首次全书精标（无重跑断点）：只返回第 0 句，漏第 1 句 → 标 partial 且 aiOmittedDetailed: 1
+    await startAnnotateBook({
+      bookId: 'book-first-detailed',
+      bookTitle: '首次精标续跑测试',
+      detailedDirecting: true,
+      deps: {
+        transport: async (): Promise<HttpResponse> => ({
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    characters: [],
+                    lines: [{ i: 0, speaker: '旁白', tag: '(轻缓)' }],
+                  }),
+                },
+              },
+            ],
+          }),
+        }),
+      },
+    });
+    expect(await getBookPendingReparse('book-first-detailed')).toBeNull();
+    const afterFirst = (await listChapters('book-first-detailed'))[0];
+    expect(afterFirst.aiAnnotated).toBe(false);
+    expect(afterFirst.aiAnnotationStatus).toBe('partial');
+    expect(afterFirst.aiOmittedDetailed).toBe(1);
+
+    // 2) 模拟重启（精标开关归默认关闭 false），走无断点的「继续解析」全书入口，收到 {"lines":[]}
+    resetAiAnnotationForTest();
+    expect(aiDetailedDirectingStore.get()).toBe(false);
+    await openBook('book-first-detailed');
+
+    const sentDetailedFlags: boolean[] = [];
+    await startAnnotateBook({
+      bookId: 'book-first-detailed',
+      bookTitle: '首次精标续跑测试',
+      detailedDirecting: false,
+      deps: {
+        transport: async (req: HttpRequest): Promise<HttpResponse> => {
+          const body = JSON.parse(req.body ?? '{}') as { messages: Array<{ role: string; content: string }> };
+          const user = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+          sentDetailedFlags.push(
+            user.includes('可为关键情绪句补充 tag') || user.includes('以下精标台词/旁白行'),
+          );
+          return {
+            status: 200,
+            headers: {},
+            text: JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { content: '{"characters":[],"lines":[]}' } }],
+            }),
+          };
+        },
+      },
+    });
+
+    // 必须自动复用精标模式发请求，空回包后仍保持 partial（绝不被普通模式误标 complete）
+    expect(sentDetailedFlags.length).toBeGreaterThanOrEqual(2);
+    expect(sentDetailedFlags.every(Boolean)).toBe(true);
+    const afterResume = (await listChapters('book-first-detailed'))[0];
+    expect(afterResume.aiAnnotated).toBe(false);
+    expect(afterResume.aiAnnotationStatus).toBe('partial');
+    expect(afterResume.aiOmittedDetailed).toBe(2);
+  });
 });

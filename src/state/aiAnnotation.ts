@@ -559,6 +559,11 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
 
         currentChapterNumber = chIdx + 1;
         currentChapterTitle = chapter.title;
+        // 非重跑全书续跑时，对上次精标漏行的章节自动复用精标模式，
+        // 避免重启后精标框默认关闭导致普通模式空回包把漏标章误记为 complete。
+        const chapterDetailed = isReparse
+          ? detailedDirecting
+          : detailedDirecting || shouldRetryChapterDetailed(chapter);
         const skipNote =
           !isReparse && skippedChapters > 0
             ? `（已跳过 ${skippedChapters} 章已完成）`
@@ -570,7 +575,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           mode: 'book',
           bookId: options.bookId,
           bookTitle: options.bookTitle,
-          detailedDirecting,
+          detailedDirecting: chapterDetailed,
           isReparse,
           totalChapters: totalTargets,
           completedChapters: completed,
@@ -602,7 +607,7 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           options.bookId,
           chapter,
           boundLlm,
-          detailedDirecting,
+          chapterDetailed,
           controller.signal,
           options.deps,
           reparseCommit,
