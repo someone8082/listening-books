@@ -1,6 +1,7 @@
 package cn.qinggu.tts.idlecache;
 
 import android.content.Context;
+import android.util.AtomicFile;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.io.ByteArrayOutputStream;
@@ -127,9 +128,10 @@ public final class NativeAudioCacheStore {
         if (indexCache != null) {
             return indexCache;
         }
-        if (indexFile.exists() && indexFile.isFile()) {
+        File indexBackup = new File(indexFile.getPath() + ".bak");
+        if ((indexFile.exists() && indexFile.isFile()) || indexBackup.exists()) {
             try {
-                byte[] raw = readAllBytes(indexFile);
+                byte[] raw = atomicRead(indexFile);
                 indexCache = new JSONObject(new String(raw, StandardCharsets.UTF_8));
                 return indexCache;
             } catch (Exception ignored) {
@@ -142,7 +144,16 @@ public final class NativeAudioCacheStore {
 
     private void saveIndexLocked(JSONObject index) throws IOException {
         ensureDir();
-        atomicWrite(indexFile, index.toString().getBytes(StandardCharsets.UTF_8));
+        try {
+            atomicWrite(indexFile, index.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException e) {
+            // 写盘失败：丢弃内存中的新索引，下次强制从磁盘（上一份有效索引）重载，避免内存与磁盘不一致
+            indexCache = null;
+            if (e instanceof IOException) {
+                throw (IOException) e;
+            }
+            throw new IOException("索引持久化失败", e);
+        }
     }
 
     private File fileFor(String key, String ext) {
@@ -345,35 +356,60 @@ public final class NativeAudioCacheStore {
         return out.toByteArray();
     }
 
+    /**
+     * 强原子写（P2 修复）：显式 fsync + 单步 rename。
+     * - 先写临时文件并 getFD().sync()（失败即抛，不触碰正式文件）；
+     * - Linux/Android 上对同目录已存在目标 rename 是原子替换，单步完成即可，
+     *   避免「.new→target 与删 .bak 之间被杀 → 旧 .bak 覆盖新文件」的丢新窗口；
+     * - rename 失败直接抛 IOException（旧正式文件保持原样，不丢失）。
+     * 读侧 atomicRead 仍兼容历史遗留的 `.bak`（AtomicFile.openRead 会恢复）。
+     */
     static void atomicWrite(File target, byte[] data) throws IOException {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists()) {
             //noinspection ResultOfMethodCallIgnored
             parent.mkdirs();
         }
-        File tmp = new File(parent, target.getName() + ".tmp");
+        File tmp = new File(target.getPath() + ".new");
         try (FileOutputStream fos = new FileOutputStream(tmp)) {
             fos.write(data);
             fos.flush();
-            try {
-                fos.getFD().sync();
-            } catch (IOException ignored) {
-                // 部分文件系统不支持 fsync，忽略
-            }
-        }
-        if (tmp.renameTo(target)) {
-            return;
-        }
-        if (target.exists() && target.delete() && tmp.renameTo(target)) {
-            return;
-        }
-        // 极端文件系统 rename 失败时兜底直接覆写并清临时文件
-        try (FileOutputStream fos = new FileOutputStream(target)) {
-            fos.write(data);
-            fos.flush();
-        } finally {
+            fos.getFD().sync();
+        } catch (IOException e) {
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
+            throw e;
+        }
+        if (!tmp.renameTo(target)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw new IOException("原子替换失败（已保留旧文件）: " + target);
+        }
+        // 清理历史遗留的 .bak，避免下次冷启动 atomicRead(AtomicFile.openRead) 反向用旧备份覆盖新文件
+        File legacyBackup = new File(target.getPath() + ".bak");
+        if (legacyBackup.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            legacyBackup.delete();
+        }
+    }
+
+    /**
+     * 原子读（P2 修复配套）：用 {@link AtomicFile#openRead()} 读取。
+     * 若上次写盘在「旧文件改名 → 新文件落盘」的间隙被系统杀进程，正式文件可能缺失/半截，
+     * 但 AtomicFile 会把 .bak 恢复为正式文件后返回，保证读到上一份完整有效状态，而非损坏的半截产物。
+     */
+    static byte[] atomicRead(File file) throws IOException {
+        AtomicFile atomicFile = new AtomicFile(file);
+        try (FileInputStream in = atomicFile.openRead()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(
+                (int) Math.min(Math.max(file.length(), 1024L), 1024 * 1024)
+            );
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
         }
     }
 }

@@ -2,6 +2,7 @@ package cn.qinggu.tts.idlecache;
 
 import android.app.Notification;
 import android.content.Context;
+import android.os.Build;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -56,6 +57,8 @@ public final class IdleCacheWorker extends Worker {
     private static final AtomicInteger KEY_POOL_CURSOR = new AtomicInteger(0);
 
     private static volatile HttpURLConnection activeConnection;
+    /** 当前正在合成的段级缓存键（供播放端交接，避免前后台对同一段重复合成）。 */
+    private static volatile String currentInFlightCacheKey = null;
 
     public IdleCacheWorker(@NonNull Context context, @NonNull WorkerParameters workerParams) {
         super(context, workerParams);
@@ -73,6 +76,12 @@ public final class IdleCacheWorker extends Worker {
         }
     }
 
+    /** 暴露当前在途合成的段级缓存键；无在途返回 null。 */
+    @Nullable
+    public static String getCurrentInFlightCacheKey() {
+        return currentInFlightCacheKey;
+    }
+
     @Override
     public void onStopped() {
         super.onStopped();
@@ -88,7 +97,8 @@ public final class IdleCacheWorker extends Worker {
 
         EXECUTOR_LOCK.lock();
         try {
-            if (isStopped() || store.isManualStopped() || store.isPausedForPlayback() || !store.hasPendingSegments()) {
+            if (isStopped() || store.isManualStopped() || store.isPausedForPlayback()
+                || store.isPendingEndpointDecision() || store.isUnrecoverableError() || !store.hasPendingSegments()) {
                 IdleCacheNotifier.cancel(appContext);
                 return Result.success();
             }
@@ -98,7 +108,8 @@ public final class IdleCacheWorker extends Worker {
             }
 
             while (!isStopped()) {
-                if (store.isManualStopped() || store.isPausedForPlayback()) {
+                if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()
+                    || store.isUnrecoverableError()) {
                     IdleCacheNotifier.cancel(appContext);
                     return Result.success();
                 }
@@ -111,14 +122,20 @@ public final class IdleCacheWorker extends Worker {
                 }
 
                 if (task == null) {
-                    if (store.isManualStopped() || store.isPausedForPlayback()) {
+                    if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()
+                        || store.isUnrecoverableError()) {
                         IdleCacheNotifier.cancel(appContext);
                         return Result.success();
                     }
+                    IdleCacheStore.FinishOutcome finish;
                     try {
-                        store.markDone();
-                    } catch (IOException ignored) {
-                        // ignore
+                        finish = store.finishIfDrained();
+                    } catch (IOException e) {
+                        return handleRecoverableFailure(appContext, store, "收尾写入缓存状态失败，已保留进度，可稍后继续");
+                    }
+                    if (!finish.finished) {
+                        // 收尾瞬间队列被并发追加了新章节：继续本轮循环处理，绝不把新章节误标完成
+                        continue;
                     }
                     IdleCacheNotifier.cancel(appContext);
                     return Result.success();
@@ -219,7 +236,7 @@ public final class IdleCacheWorker extends Worker {
         @NonNull IdleCacheStore store,
         @NonNull String message
     ) {
-        if (store.isManualStopped() || store.isPausedForPlayback()) {
+        if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()) {
             IdleCacheNotifier.cancel(appContext);
             return Result.success();
         }
@@ -235,10 +252,12 @@ public final class IdleCacheWorker extends Worker {
     @NonNull
     private Result handleStoppedExit(@NonNull Context appContext, @NonNull IdleCacheStore store) {
         IdleCacheNotifier.cancel(appContext);
-        if (store.isManualStopped() || store.isPausedForPlayback()) {
+        if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()) {
             return Result.success();
         }
-        int reason = getStopReason();
+        int reason = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            ? getStopReason()
+            : WorkInfo.STOP_REASON_UNKNOWN;
         if (reason == WorkInfo.STOP_REASON_FOREGROUND_SERVICE_TIMEOUT) {
             try {
                 store.markRetryWait(
@@ -298,11 +317,29 @@ public final class IdleCacheWorker extends Worker {
         @NonNull NativeAudioCacheStore audioStore,
         @NonNull IdleCacheStore.NextSegmentTask task
     ) {
+        // 在整个「请求 → 解码 → 写缓存」期间持有在途标记，落盘提交后才清除。
+        // 若在 HTTP 响应返回就清（旧实现），前台在解码/落盘窗口会误判无在途而重复合成（P2）。
+        currentInFlightCacheKey = task.cacheKey;
+        try {
+            return synthesizeAndPersistSegmentLocked(appContext, store, audioStore, task);
+        } finally {
+            currentInFlightCacheKey = null;
+        }
+    }
+
+    private SegmentOutcome synthesizeAndPersistSegmentLocked(
+        @NonNull Context appContext,
+        @NonNull IdleCacheStore store,
+        @NonNull NativeAudioCacheStore audioStore,
+        @NonNull IdleCacheStore.NextSegmentTask task
+    ) {
         List<String> keys = parseApiKeys(task.mimo.optString("apiKey", ""));
         if (keys.isEmpty()) {
             return SegmentOutcome.waitUserFix("缺少小米 MiMo API Key，请先在设置页填写后点击「重试继续」。");
         }
-        String baseUrl = task.mimo.optString("baseUrl", "https://api.xiaomimimo.com/v1");
+        String baseUrl = (task.endpoint != null && !task.endpoint.isEmpty())
+            ? task.endpoint
+            : task.mimo.optString("baseUrl", "https://api.xiaomimimo.com/v1");
         String endpoint = joinMimoEndpoint(baseUrl);
         String authHeader = task.mimo.optString("authHeader", "api-key");
         long baseMinInterval = Math.max(0L, task.mimo.optLong("minIntervalMs", 2000L));
@@ -339,10 +376,14 @@ public final class IdleCacheWorker extends Worker {
                 }
             }
 
-            if (shouldAbort(store)) {
+            if (shouldAbort(store) || store.isPendingEndpointDecision()) {
                 return SegmentOutcome.aborted();
             }
 
+            // P2：前台可能刚把同一段写好，发请求前再确认一次，避免前后台重复合成
+            if (audioStore.has(task.cacheKey)) {
+                return SegmentOutcome.success();
+            }
             HttpResult http;
             try {
                 http = executePost(endpoint, authHeader, selected.apiKey, payloadBytes);
@@ -445,7 +486,8 @@ public final class IdleCacheWorker extends Worker {
     }
 
     private boolean shouldAbort(@NonNull IdleCacheStore store) {
-        return isStopped() || store.isManualStopped() || store.isPausedForPlayback();
+        return isStopped() || store.isManualStopped() || store.isPausedForPlayback()
+            || store.isPendingEndpointDecision();
     }
 
     private boolean waitCooldownInterruptibly(

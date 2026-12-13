@@ -32,6 +32,7 @@ import {
   startIdleCacheAsync,
   stopIdleCache,
   syncIdleCacheFromNative,
+  voiceContentRef,
   type IdleCacheInput,
 } from '../src/state/idleCache';
 import {
@@ -41,6 +42,7 @@ import {
   playerEngine,
   setVoiceResolver,
   synthesizeSegmentAudio,
+  waitForNativeInFlightSegment,
 } from '../src/state/player';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Chapter, ClonedVoice } from '../src/types/models';
@@ -375,15 +377,17 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     expect(payload.chapters[0].segments[1]).toMatchObject({
       cacheKey: dialogueKey,
       mode: 'mimo_clone',
-      voiceRefId: clonedVoice.id,
+      voiceRefId: voiceContentRef(clonedVoice),
       lineCount: 2,
       preCached: false,
     });
-    // 克隆参考音频仅在 voices 字典放一份，段载荷不重复携带 base64
+    // 克隆参考音频仅在 voices 字典放一份（按录音内容摘要寻址），段载荷不重复携带 base64
     expect(payload.voices).toEqual({
-      [clonedVoice.id]: `data:${clonedVoice.mimeType};base64,${clonedVoice.base64Data}`,
+      [voiceContentRef(clonedVoice)]: `data:${clonedVoice.mimeType};base64,${clonedVoice.base64Data}`,
     });
     expect(JSON.stringify(payload.chapters)).not.toContain(clonedVoice.base64Data);
+    // 逐段绑定入队端点，供原生 Worker 按段使用，避免追加/恢复改写旧段端点
+    expect(payload.chapters[0].segments[1].endpoint).toBeTruthy();
 
     // 实际通过 startIdleCacheAsync 入队时会自动探测 IndexedDB 并标 preCached=true
     const res = await startIdleCacheAsync({ ...baseInput, chapters: [ch1] });
@@ -532,6 +536,162 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     expect(afterRestart).toBeNull();
     expect(idleCacheProgress.get()).toBeNull();
     expect(loadPersistedIdleQueue()).toBeNull();
+  });
+
+  it('克隆参考音频按内容摘要寻址：同一 voiceId 更换录音会产生不同引用与 voices 键，旧段样本不被覆盖', () => {
+    const reRecorded = {
+      ...clonedVoice,
+      base64Data: 'UklGRgQAAABXQVZF', // 同 id、不同录音内容
+      sizeBytes: 12,
+    };
+    // 同内容稳定、不同内容不同
+    expect(voiceContentRef(clonedVoice)).toBe(voiceContentRef({ ...clonedVoice }));
+    expect(voiceContentRef(clonedVoice)).not.toBe(voiceContentRef(reRecorded));
+
+    const payload = buildNativeEnqueuePayload({ ...baseInput, chapters: [ch1] });
+    const cloneSeg = payload.chapters[0].segments[1];
+    expect(cloneSeg.voiceRefId).toBe(voiceContentRef(clonedVoice));
+    expect(Object.keys(payload.voices)).toEqual([voiceContentRef(clonedVoice)]);
+  });
+
+  it('播放与后台缓存交接：原生正在合成同一段时等待其落盘，不重复提交合成请求', async () => {
+    const fake = makeFakeNativeBridge();
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) =>
+      resolveVoiceForLine({ ...baseInput, line }),
+    );
+    const key = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      async () => ({ cacheKey: key });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const synthSpy = vi.spyOn(mimoTtsClient, 'synthesize');
+
+    // 300ms 后原生完成落盘
+    setTimeout(() => {
+      fake.audioFiles.set(key, {
+        bookId,
+        bytes: new Uint8Array([0xff, 0xfb, 0x90, 0x64, 0x09]),
+        mimeType: 'audio/mpeg',
+      });
+    }, 300);
+
+    const hit = await waitForNativeInFlightSegment(key, new AbortController().signal, 5000);
+    expect(hit).toBeDefined();
+    expect(synthSpy).not.toHaveBeenCalled();
+  });
+
+  it('播放与后台缓存交接：无在途或不匹配时立即返回，不阻塞前台自行合成', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      async () => ({ cacheKey: 'some-other-key' });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const started = Date.now();
+    const result = await waitForNativeInFlightSegment('unmatched-key', new AbortController().signal, 5000);
+    expect(result).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('播放与后台缓存交接：原生中途被中止（在途清空）时立即让回前台合成，不白等超时', async () => {
+    const fake = makeFakeNativeBridge();
+    let calls = 0;
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      async () => {
+        calls += 1;
+        // 首次判定在途为该段，之后模拟 Pause 中止 → 在途清空
+        return { cacheKey: calls === 1 ? 'seg-key' : null };
+      };
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const started = Date.now();
+    const result = await waitForNativeInFlightSegment('seg-key', new AbortController().signal, 90_000);
+    expect(result).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('入队载荷把凭据与归一化端点绑定：不同端点各自携带自己的 apiKey 与 endpoint', () => {
+    const payloadA = buildNativeEnqueuePayload({
+      ...baseInput,
+      settings: {
+        ...baseInput.settings,
+        mimo: { ...baseInput.settings.mimo, baseUrl: 'https://api.xiaomimimo.com/v1', apiKey: 'key-A' },
+      },
+      chapters: [ch1],
+    });
+    const payloadB = buildNativeEnqueuePayload({
+      ...baseInput,
+      settings: {
+        ...baseInput.settings,
+        mimo: { ...baseInput.settings.mimo, baseUrl: 'https://relay.example.com/v1', apiKey: 'key-B' },
+      },
+      chapters: [ch1],
+    });
+    expect(payloadA.mimo.endpoint).toBe('https://api.xiaomimimo.com/v1');
+    expect(payloadB.mimo.endpoint).toBe('https://relay.example.com/v1');
+    expect(payloadA.mimo.apiKey).toBe('key-A');
+    expect(payloadB.mimo.apiKey).toBe('key-B');
+    expect(payloadA.chapters[0].segments.every((s) => s.endpoint === payloadA.mimo.endpoint)).toBe(true);
+    expect(payloadB.chapters[0].segments.every((s) => s.endpoint === payloadB.mimo.endpoint)).toBe(true);
+  });
+
+  it('前台等待：桥接查询本身卡住时也能按截止时间结束，不永久挂起', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      () => new Promise(() => {});
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const started = Date.now();
+    const result = await waitForNativeInFlightSegment('k', new AbortController().signal, 800);
+    expect(result).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('前台等待：查询在途期间取消会立即结束，不等该次查询超时', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      () => new Promise(() => {});
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const aborter = new AbortController();
+    setTimeout(() => aborter.abort(), 100);
+    const started = Date.now();
+    const result = await waitForNativeInFlightSegment('k', aborter.signal, 10_000);
+    expect(result).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('前台等待：原生读缓存一直不返回时也能按截止时间结束，不拖死前台', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      () => new Promise((resolve) => setTimeout(() => resolve({ cacheKey: 'k' }), 15));
+    (fake.bridge as { readCachedAudio?: unknown }).readCachedAudio = () => new Promise(() => {});
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const started = Date.now();
+    const result = await waitForNativeInFlightSegment('k', new AbortController().signal, 800);
+    expect(result).toBeUndefined();
+    // 读缓存挂起到超时后，仍应完成取消交接（pause 一次）
+    expect(fake.pauseCalls).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('前台等待：真正超时会执行取消交接并只暂停一次后台缓存', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      () => new Promise((resolve) => setTimeout(() => resolve({ cacheKey: 'k' }), 15));
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const started = Date.now();
+    const result = await waitForNativeInFlightSegment('k', new AbortController().signal, 400);
+    expect(result).toBeUndefined();
+    expect(fake.pauseCalls).toHaveLength(1);
+    expect(fake.pauseCalls[0].forPlayback).toBe(true);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('前台等待：用户取消（停止播放）时不打断后台缓存', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getInFlightCacheKey?: () => Promise<{ cacheKey: string | null }> }).getInFlightCacheKey =
+      async () => ({ cacheKey: 'k' });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const aborter = new AbortController();
+    setTimeout(() => aborter.abort(), 100);
+    const result = await waitForNativeInFlightSegment('k', aborter.signal, 5000);
+    expect(result).toBeUndefined();
+    expect(fake.pauseCalls).toHaveLength(0);
   });
 
   it('AndroidManifest.xml 声明符合最小权限与 dataSync 规范（不手动声明 WAKE_LOCK，关闭云备份）', () => {

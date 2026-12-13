@@ -9,7 +9,7 @@
  */
 
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
-import { getCachedAudio } from '../core/audioCache';
+import { getCachedAudio, hashKey } from '../core/audioCache';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
 import { logDiag } from '../core/diagnostics';
 import { isTimeoutError } from '../core/httpClient';
@@ -42,6 +42,18 @@ import {
 import { createStore } from './signal';
 
 const QUEUE_STORAGE_KEY = 'qinggu_idle_cache_queue_v1';
+
+/** 归一化端点：与 characterBinding 内保持一致的极简实现（去尾斜杠、主机小写），用于逐段绑定请求端点 */
+function normalizeMimoEndpoint(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
 
 export interface IdleCacheInput {
   book: Book;
@@ -285,6 +297,7 @@ function toNativeMimoConfig(settings: AppSettings['mimo']): NativeIdleCacheMimoC
   return {
     apiKey: settings.apiKey,
     baseUrl: settings.baseUrl,
+    endpoint: normalizeMimoEndpoint(settings.baseUrl),
     authHeader: settings.authHeader,
     outputFormat: settings.outputFormat === 'wav' ? 'wav' : 'mp3',
     minIntervalMs: settings.minIntervalMs,
@@ -293,11 +306,20 @@ function toNativeMimoConfig(settings: AppSettings['mimo']): NativeIdleCacheMimoC
   };
 }
 
+/**
+ * 克隆参考音频的内容寻址引用：以「录音内容摘要」而非可复用的 voiceId 作为落盘键，
+ * 避免同一 voiceId 更换录音后续跑旧段时命到新录音（P1 恢复/追加不得改写旧段样本）。
+ */
+export function voiceContentRef(voice: ClonedVoice): string {
+  if (voice.audioDigest) return `d:${voice.audioDigest}`;
+  return `v:${hashKey(`data:${voice.mimeType};base64,${voice.base64Data}`)}`;
+}
+
 function extractVoiceRefs(voices: readonly ClonedVoice[]): Record<string, string> {
   const map: Record<string, string> = {};
   for (const voice of voices) {
     if (voice.id && voice.base64Data) {
-      map[voice.id] = `data:${voice.mimeType};base64,${voice.base64Data}`;
+      map[voiceContentRef(voice)] = `data:${voice.mimeType};base64,${voice.base64Data}`;
     }
   }
   return map;
@@ -314,6 +336,8 @@ export function buildNativeEnqueuePayload(
 ): NativeIdleCacheEnqueuePayload {
   const usedVoices: Record<string, string> = {};
   const chapters: NativeIdleCacheChapterPayload[] = [];
+  // 逐段绑定入队时的端点，追加/恢复绝不把旧段发往新端点（P1）
+  const endpoint = normalizeMimoEndpoint(input.settings.mimo.baseUrl);
 
   for (const chapter of input.chapters) {
     const { segments, plans } = planChapterSegments(chapter.lines, (line) =>
@@ -355,7 +379,7 @@ export function buildNativeEnqueuePayload(
       const cacheKey = computeSegmentCacheKey(plan, segment);
       let voiceRefId: string | undefined;
       if (req.mode === 'mimo_clone' && plan.clonedVoice?.id && plan.clonedVoice.base64Data) {
-        voiceRefId = plan.clonedVoice.id;
+        voiceRefId = voiceContentRef(plan.clonedVoice);
         if (!usedVoices[voiceRefId]) {
           usedVoices[voiceRefId] = `data:${plan.clonedVoice.mimeType};base64,${plan.clonedVoice.base64Data}`;
         }
@@ -368,6 +392,7 @@ export function buildNativeEnqueuePayload(
         mode: req.mode,
         model: mimoPayload.model,
         format: mimoPayload.audio.format,
+        endpoint: endpoint || undefined,
         presetVoice: req.mode === 'mimo_preset' ? mimoPayload.audio.voice : undefined,
         voiceRefId,
         messages: mimoPayload.messages,

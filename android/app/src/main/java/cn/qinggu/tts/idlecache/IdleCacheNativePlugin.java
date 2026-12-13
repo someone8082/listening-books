@@ -51,7 +51,8 @@ public final class IdleCacheNativePlugin extends Plugin {
             }
             notifyListeners("stateChange", payload);
         };
-        IdleCacheStore.getInstance(getContext()).addListener(stateListener);
+        // 延后到后台单线程再触盘/建目录，避免在 load()（主线程）构造 Store 时同步 mkdirs 触发 StrictMode/ANR
+        ioExecutor.execute(() -> IdleCacheStore.getInstance(getContext()).addListener(stateListener));
     }
 
     @Override
@@ -188,6 +189,14 @@ public final class IdleCacheNativePlugin extends Plugin {
             JSONObject snap = IdleCacheController.reconcileAndGetSnapshot(getContext());
             resolveWithState(call, snap);
         });
+    }
+
+    @PluginMethod
+    public void getInFlightCacheKey(PluginCall call) {
+        JSObject ret = new JSObject();
+        String key = IdleCacheController.getInFlightCacheKey();
+        ret.put("cacheKey", key != null ? key : JSONObject.NULL);
+        call.resolve(ret);
     }
 
     @PluginMethod

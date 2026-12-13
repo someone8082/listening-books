@@ -19,6 +19,8 @@ export interface NativeIdleCacheSegmentPayload {
   mode: 'mimo_clone' | 'mimo_design' | 'mimo_preset';
   model: string;
   format: 'mp3' | 'wav';
+  /** 入队时该段使用的端点（Base URL）。逐段绑定，追加/恢复绝不改写旧段发往的端点。 */
+  endpoint?: string;
   presetVoice?: string;
   voiceRefId?: string;
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -38,6 +40,8 @@ export interface NativeIdleCacheChapterPayload {
 export interface NativeIdleCacheMimoConfig {
   apiKey: string;
   baseUrl: string;
+  /** 归一化端点：凭据绑定的键，缺省时原生回退 baseUrl。 */
+  endpoint?: string;
   authHeader: 'api-key' | 'bearer';
   outputFormat: 'mp3' | 'wav';
   minIntervalMs: number;
@@ -129,6 +133,8 @@ export interface NativeIdleCacheBridge {
   clearBookCache(bookId: string): Promise<void>;
   clearAllCache(): Promise<void>;
   getCacheStats(bookId?: string): Promise<NativeAudioStatsResult>;
+  /** 查询原生后台 Worker 当前正在合成的段级缓存键（用于播放与后台缓存交接、避免重复合成）。 */
+  getInFlightCacheKey?(): Promise<{ cacheKey: string | null }>;
 }
 
 interface CapacitorIdleCachePlugin {
@@ -158,6 +164,7 @@ interface CapacitorIdleCachePlugin {
   clearBookCache(options: { bookId: string }): Promise<void>;
   clearAllCache(): Promise<void>;
   getCacheStats(options: { bookId?: string }): Promise<NativeAudioStatsResult>;
+  getInFlightCacheKey(): Promise<{ cacheKey: string | null }>;
 }
 
 interface CapacitorAndroidGlobal {
@@ -212,6 +219,7 @@ function createAndroidBridge(): NativeIdleCacheBridge {
     clearBookCache: (bookId) => holder.plugin.clearBookCache({ bookId }),
     clearAllCache: () => holder.plugin.clearAllCache(),
     getCacheStats: (bookId) => holder.plugin.getCacheStats(bookId ? { bookId } : {}),
+    getInFlightCacheKey: () => holder.plugin.getInFlightCacheKey(),
   };
 }
 

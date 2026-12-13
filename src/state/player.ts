@@ -8,6 +8,7 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import type {
+  AudioCacheEntry,
   Chapter,
   CloneSceneMode,
   ClonedVoice,
@@ -27,6 +28,7 @@ import { audioBackend } from '../core/audioBackend';
 import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
+import { getNativeIdleCacheBridge } from '../core/nativeIdleCache';
 import {
   coalesceLines,
   lineAtRatio,
@@ -381,6 +383,117 @@ export function computeSegmentCacheKey(plan: VoicePlan, segment: LineSegment): s
     : cacheKeyFor(plan, segment.lines[0]);
 }
 
+/**
+ * 后台缓存与播放交接（P2 并发去重 / 交接超时与取消）：
+ * 若 Android 原生 Worker 正在合成同一段，等待其落盘而不是再发一次请求。
+ * 在途查询、读缓存、末次补查**全部**受同一个可取消截止时间约束（单次操作另有上限，防桥接卡死）；
+ * 超时/取消时若原生仍持有该段，先做取消交接（暂停后台缓存接管该段），再把控制权交回前台自行合成。
+ */
+export async function waitForNativeInFlightSegment(
+  key: string,
+  signal?: AbortSignal,
+  timeoutMs = 30_000,
+): Promise<AudioCacheEntry | undefined> {
+  const bridge = getNativeIdleCacheBridge();
+  const getInFlight = bridge?.getInFlightCacheKey?.bind(bridge);
+  if (!getInFlight) return undefined;
+  const deadline = Date.now() + timeoutMs;
+  // 单次操作守卫：超时取「本次预算」与「硬截止」较小者，并可被 signal 立即取消
+  const withBudget = <T>(task: Promise<T>, budgetMs: number, hardDeadline: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = (): void => finish(() => reject(new Error('aborted')));
+      const budget = Math.max(0, Math.min(budgetMs, hardDeadline - Date.now()));
+      const timer = setTimeout(() => finish(() => reject(new Error('timeout'))), budget);
+      if (signal) {
+        if (signal.aborted) {
+          finish(() => reject(new Error('aborted')));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      task.then(
+        (value) => finish(() => resolve(value)),
+        (error) => finish(() => reject(error)),
+      );
+    });
+  const readInFlightResult = async (
+    hardDeadline: number,
+  ): Promise<{ timedOut: boolean; value: string | null }> => {
+    try {
+      const res = await withBudget(getInFlight(), 5000, hardDeadline);
+      return { timedOut: false, value: res?.cacheKey ?? null };
+    } catch {
+      // 超时/取消/异常：无法判定原生是否仍在途 → 标记 timedOut，进 teardown 交接而非误判“已结束”
+      return { timedOut: true, value: null };
+    }
+  };
+  const readCache = async (hardDeadline: number, capMs = 3000): Promise<AudioCacheEntry | undefined> => {
+    try {
+      return await withBudget(getCachedAudio(key), capMs, hardDeadline);
+    } catch {
+      return undefined;
+    }
+  };
+  const sleepInterruptible = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      const onAbort = (): void => finish();
+      if (signal) {
+        if (signal.aborted) {
+          finish();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  const first = await readInFlightResult(deadline);
+  if (first.timedOut || first.value !== key) return undefined;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) break;
+    const hit = await readCache(deadline);
+    if (hit) return hit;
+    // 命中不到缓存且已接近/到达截止或已取消：直接进 teardown，避免在循环内误判“原生已结束”而漏掉 pause
+    if (signal?.aborted || Date.now() >= deadline) break;
+    const state = await readInFlightResult(deadline);
+    if (state.timedOut) break; // 无法判定原生是否仍在途 → 进 teardown 交接
+    if (state.value !== key) return await readCache(deadline, 2000);
+    await sleepInterruptible(150);
+  }
+  // 用户取消（停止播放）：不打断后台缓存，直接交回前台
+  if (signal?.aborted) return undefined;
+  // 真正超时：用「独立短预算」（不复用已过期的 deadline）做取消交接，确保 pause 真能执行
+  const teardownDeadline = Date.now() + 1500;
+  const teardown = await readInFlightResult(teardownDeadline);
+  if (!teardown.timedOut && teardown.value === key && bridge?.pause) {
+    try {
+      await withBudget(
+        bridge.pause({ forPlayback: true, reason: '前台播放优先，暂停后台缓存以接管该段' }),
+        1500,
+        teardownDeadline,
+      );
+    } catch {
+      // 交接取消失败不阻断前台合成
+    }
+  }
+  return await readCache(teardownDeadline, 2000);
+}
+
 /** 构造与前台实时播放 100% 一致的段级 MiMo 合成请求（供原生后台 Worker 复用） */
 export function buildSegmentMimoRequest(
   plan: VoicePlan,
@@ -469,6 +582,10 @@ async function playSegmentWithAudio(
   const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
 
   let entry = await getCachedAudio(key);
+  if (!entry) {
+    // 后台原生 Worker 可能正在合成同一段：等待其落盘，避免并发送两份请求
+    entry = await waitForNativeInFlightSegment(key, aborter.signal);
+  }
   const cached = Boolean(entry);
   if (!entry) {
     const result = await requestSegmentSynthesis(key, plan, segment, aborter.signal, {
@@ -640,6 +757,10 @@ export async function cacheSegmentAudio(
   const hit = await getCachedAudio(key);
   signal.throwIfAborted();
   if (hit) return { entry: hit, cached: true as const };
+
+  // 若原生后台 Worker 正在合成同一段，等待其结果而非重复提交（P2 并发去重）
+  const inFlight = await waitForNativeInFlightSegment(key, signal);
+  if (inFlight) return { entry: inFlight, cached: true as const };
 
   const result = await requestSegmentSynthesis(key, plan, segment, signal, {
     ...options,

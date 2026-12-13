@@ -184,22 +184,52 @@ jobs:
                 exit 1
               fi
             done
-            if ! echo "$MANIFEST" | grep -q "androidx.work.impl.foreground.SystemForegroundService"; then
+            # 按组件精确核验（P2 修复）：把 xmltree 以「E: 」拆分为每个元素记录，
+            # 只在 SystemForegroundService / IdleCacheActionReceiver 自己的属性块里断言，
+            # 避免「任意 service 带 foregroundServiceType」或「任意节点带 exported=false」蒙混过关。
+            SVC_BLOCK=$(printf '%s\n' "$MANIFEST" | perl -0ne 'for $r (split /E: /) { if ($r =~ /SystemForegroundService/) { print "E: $r"; last } }')
+            RCV_BLOCK=$(printf '%s\n' "$MANIFEST" | perl -0ne 'for $r (split /E: /) { if ($r =~ /IdleCacheActionReceiver/) { print "E: $r"; last } }')
+            if [ -z "$SVC_BLOCK" ]; then
               echo "::error::合并清单缺少 WorkManager SystemForegroundService 声明"
               exit 1
             fi
-            if ! echo "$MANIFEST" | grep -q "foregroundServiceType"; then
-              echo "::error::SystemForegroundService 缺少 foregroundServiceType=dataSync 声明"
+            if ! echo "$SVC_BLOCK" | grep -q "foregroundServiceType"; then
+              echo "::error::SystemForegroundService 未声明 foregroundServiceType"
               exit 1
             fi
-            if ! echo "$MANIFEST" | grep -q "IdleCacheActionReceiver"; then
+            # 只取 foregroundServiceType 这一行的值，要求 dataSync（枚举文本或 0x1），
+            # 避免同块别的属性恰好为 0x1 时误判通过（P2）
+            FGS_LINE=$(printf '%s\n' "$SVC_BLOCK" | grep -m1 'foregroundServiceType')
+            if [ -z "$FGS_LINE" ]; then
+              echo "::error::SystemForegroundService 缺少 foregroundServiceType 属性"
+              exit 1
+            fi
+            if ! echo "$FGS_LINE" | grep -Eqi 'dataSync|(=|\))(0x0*1|1)[[:space:]]*$'; then
+              echo "::error::SystemForegroundService 的 foregroundServiceType 不是 dataSync"
+              exit 1
+            fi
+            if [ -z "$RCV_BLOCK" ]; then
               echo "::error::合并清单缺少通知栏停止接收器 IdleCacheActionReceiver"
+              exit 1
+            fi
+            if ! echo "$RCV_BLOCK" | grep -q "exported"; then
+              echo "::error::IdleCacheActionReceiver 未声明 android:exported"
+              exit 1
+            fi
+            # 只取 exported 这一行的值，必须明确 false(0x0/false)，拒绝 0x1 / 0xffffffff / true（P2）
+            EXP_LINE=$(printf '%s\n' "$RCV_BLOCK" | grep -m1 'android:exported')
+            if [ -z "$EXP_LINE" ]; then
+              echo "::error::IdleCacheActionReceiver 缺少 android:exported 属性"
+              exit 1
+            fi
+            if ! echo "$EXP_LINE" | grep -Eqi '(=|\))(0x0|false)[[:space:]]*$'; then
+              echo "::error::IdleCacheActionReceiver 必须 exported=false（当前不是明确的 false）"
               exit 1
             fi
             echo "--- 备份相关属性 ---"
             echo "$MANIFEST" | grep -E "allowBackup|fullBackupContent|dataExtractionRules"
-            if echo "$MANIFEST" | grep -qE "allowBackup.*=true"; then
-              echo "::error::allowBackup 必须为 false（密钥与书稿仅存本机）"
+            if ! echo "$MANIFEST" | grep -qE "allowBackup.*(=|\))(0x0|false)[[:space:]]*$"; then
+              echo "::error::allowBackup 必须显式为 false（密钥与书稿仅存本机）"
               exit 1
             fi
             CERTS=$("$APKSIGNER" verify --print-certs "$APK")

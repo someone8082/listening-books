@@ -77,9 +77,15 @@ public final class IdleCacheController {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
             .build();
 
-        ExistingWorkPolicy policy = (replaceIfIdle && !isWorkerRunning(context))
-            ? ExistingWorkPolicy.REPLACE
-            : ExistingWorkPolicy.KEEP;
+        ExistingWorkPolicy policy;
+        if (!replaceIfIdle) {
+            policy = ExistingWorkPolicy.KEEP;
+        } else if (isWorkerRunning(context)) {
+            // 运行中追加：不打断当前段，同时保证旧 Worker 收尾后由后继任务接手新待办（P1 交接）
+            policy = ExistingWorkPolicy.APPEND_OR_REPLACE;
+        } else {
+            policy = ExistingWorkPolicy.REPLACE;
+        }
 
         WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request);
     }
@@ -88,6 +94,12 @@ public final class IdleCacheController {
         WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME);
         IdleCacheWorker.abortActiveConnection();
         IdleCacheNotifier.cancel(context);
+    }
+
+    /** 当前原生 Worker 正在合成的段级缓存键（无则 null），供播放端交接去重。 */
+    @Nullable
+    public static String getInFlightCacheKey() {
+        return IdleCacheWorker.getCurrentInFlightCacheKey();
     }
 
     public static IdleCacheStore.EnqueueOutcome enqueueChapters(
@@ -100,6 +112,11 @@ public final class IdleCacheController {
     ) throws IOException, JSONException {
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         IdleCacheStore.EnqueueOutcome outcome = store.enqueueChapters(bookId, bookTitle, chapters, mimo, voices);
+        if (store.isPendingEndpointDecision()) {
+            // 端点变更被置为等待确认：立即中止正在运行的旧 Worker 连接，避免它继续把旧待办发往新端点
+            cancelWork(context);
+            return outcome;
+        }
         if (outcome.shouldScheduleWorker) {
             scheduleWork(context, true);
         }
