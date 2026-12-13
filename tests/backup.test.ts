@@ -1,10 +1,12 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  BackupSettingsRestoreError,
   createLocalBackup,
   inspectBackupFile,
   parseBackupFile,
   restoreLocalBackup,
+  retryRestoreSettings,
 } from '../src/core/backup';
 import {
   clearAllStores,
@@ -179,6 +181,47 @@ describe('本机备份与加密恢复', () => {
     expect(loadSettings().theme).toBe('light');
     expect(loadSettings().globalDefaultPresetVoice).toBe('冰糖');
     expect(loadSettings().mimo.apiKey).toBe('sk-current-intact');
+  });
+
+  it('localStorage 配额不足导致设置写入失败时明确抛出 BackupSettingsRestoreError 且支持单独重试', async () => {
+    await seedData();
+    const raw = await createLocalBackup({ includeApiKeys: true, passphrase: 'my-strong-passphrase' });
+
+    await clearAllStores();
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      theme: 'light',
+      mimo: { ...DEFAULT_SETTINGS.mimo, apiKey: 'sk-old-before-restore' },
+    });
+
+    // 模拟真实 localStorage.setItem 抛 QuotaExceededError（不覆盖 deps.saveNextSettings）
+    const originalSetItem = globalThis.localStorage.setItem;
+    let failWrites = true;
+    globalThis.localStorage.setItem = (key: string, value: string) => {
+      if (failWrites) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      originalSetItem(key, value);
+    };
+
+    let caught: unknown;
+    try {
+      await restoreLocalBackup(raw, 'my-strong-passphrase');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(BackupSettingsRestoreError);
+    const partialErr = caught as BackupSettingsRestoreError;
+    expect(partialErr.dbRestored).toBe(true);
+    expect(partialErr.settingsRestored).toBe(false);
+    // 书库已导入，但设置仍停在旧值（没有静默报成功）
+    expect((await listBooks()).map((b) => b.title)).toEqual(['灯下长街']);
+    expect(loadSettings().mimo.apiKey).toBe('sk-old-before-restore');
+
+    // 清理空间后单独重试恢复设置
+    failWrites = false;
+    retryRestoreSettings(partialErr.nextSettings);
+    expect(loadSettings().mimo.apiKey).toBe('sk-mimo-secret-value');
+    expect(loadSettings().globalDefaultPresetVoice).toBe('白桦');
   });
 
   it('包含 API Key 时强制要求至少 6 位加密口令，密文不含明文 Key，口令错误拒绝恢复', async () => {

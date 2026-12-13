@@ -14,7 +14,7 @@ import {
   importBackupDbSnapshot,
   type BackupDbSnapshot,
 } from '../storage/db';
-import { loadSettings, saveSettings } from '../storage/settings';
+import { loadSettings, saveSettingsStrict } from '../storage/settings';
 import { base64ToBytes, bytesToBase64 } from './voiceRecorder';
 
 export const BACKUP_FORMAT = 'qinggu-tts-backup';
@@ -80,6 +80,33 @@ export interface RestoreBackupDeps {
   importDb?: (snapshot: BackupDbSnapshot) => Promise<void>;
   loadCurrentSettings?: () => AppSettings;
   saveNextSettings?: (settings: AppSettings) => void;
+}
+
+/**
+ * 数据库已恢复成功、但设置写入（如 localStorage 配额不足）失败时抛出。
+ * 携带待写入的 `nextSettings` 与已导入统计，方便界面明确告知「书库已导入，设置未恢复」并允许单独重试。
+ */
+export class BackupSettingsRestoreError extends Error {
+  readonly dbRestored = true;
+  readonly settingsRestored = false;
+  readonly nextSettings: AppSettings;
+  readonly summary: RestoreBackupSummary;
+
+  constructor(cause: unknown, nextSettings: AppSettings, summary: RestoreBackupSummary) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`书库与音色已导入，但设置未恢复（${detail}），请清理空间后点击「重试恢复设置」`);
+    this.name = 'BackupSettingsRestoreError';
+    this.nextSettings = nextSettings;
+    this.summary = summary;
+  }
+}
+
+/** 单独重试写入上次恢复失败的设置对象 */
+export function retryRestoreSettings(
+  nextSettings: AppSettings,
+  writer: (settings: AppSettings) => void = saveSettingsStrict,
+): void {
+  writer(nextSettings);
 }
 
 /** 提取端点源（协议 + 小写主机 + 端口）；非法或空 URL 返回 null */
@@ -314,7 +341,7 @@ export async function restoreLocalBackup(
 ): Promise<RestoreBackupSummary> {
   const payload = await parseBackupFile(rawText, passphrase);
   const readSettings = deps.loadCurrentSettings ?? loadSettings;
-  const writeSettings = deps.saveNextSettings ?? saveSettings;
+  const writeSettings = deps.saveNextSettings ?? saveSettingsStrict;
   const writeDb = deps.importDb ?? importBackupDbSnapshot;
 
   const current = readSettings();
@@ -356,11 +383,7 @@ export async function restoreLocalBackup(
     };
   }
 
-  // 先写数据库，成功后再覆盖本地设置，保证失败时原设置仍完整可用
-  await writeDb(payload.db);
-  writeSettings(nextSettings);
-
-  return {
+  const summary: RestoreBackupSummary = {
     books: payload.db.books.length,
     chapters: payload.db.chapters.length,
     characters: payload.db.characters.length,
@@ -368,4 +391,14 @@ export async function restoreLocalBackup(
     restoredApiKeys: payload.includesApiKeys,
     clearedCrossOriginKeys,
   };
+
+  // 先写数据库，成功后再严格覆盖本地设置；若设置写入失败必须显式抛出，绝不报成功
+  await writeDb(payload.db);
+  try {
+    writeSettings(nextSettings);
+  } catch (error) {
+    throw new BackupSettingsRestoreError(error, nextSettings, summary);
+  }
+
+  return summary;
 }

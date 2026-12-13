@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { CloneSceneMode, ClonedVoice } from '../types/models';
+import type { AppSettings, CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
 import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics';
 import { shareTextFile } from '../core/nativeExport';
@@ -40,10 +40,13 @@ import {
   useAppStore,
 } from '../state/store';
 import {
+  BackupSettingsRestoreError,
   MIN_PASSPHRASE_LENGTH,
   createLocalBackup,
   inspectBackupFile,
   restoreLocalBackup,
+  retryRestoreSettings,
+  type RestoreBackupSummary,
 } from '../core/backup';
 import { ConfirmDialog } from '../components/Overlay';
 import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
@@ -132,6 +135,10 @@ export function SettingsPage() {
   const [backupBusy, setBackupBusy] = useState(false);
   const [pendingRestoreRaw, setPendingRestoreRaw] = useState<string | null>(null);
   const [restorePassphrase, setRestorePassphrase] = useState('');
+  const [pendingSettingsRetry, setPendingSettingsRetry] = useState<{
+    settings: AppSettings;
+    summary: RestoreBackupSummary;
+  } | null>(null);
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
@@ -237,6 +244,7 @@ export function SettingsPage() {
       await loadStats();
       setPendingRestoreRaw(null);
       setRestorePassphrase('');
+      setPendingSettingsRetry(null);
       const crossTip =
         summary.clearedCrossOriginKeys.length > 0
           ? `；检测到端点变化（${summary.clearedCrossOriginKeys.join('/')}），对应 API Key 已清空请重填`
@@ -248,9 +256,30 @@ export function SettingsPage() {
         'success',
       );
     } catch (error) {
-      showToast(error instanceof Error ? error.message : '恢复备份失败', 'error');
+      if (error instanceof BackupSettingsRestoreError) {
+        await initApp();
+        await loadStats();
+        setPendingRestoreRaw(null);
+        setRestorePassphrase('');
+        setPendingSettingsRetry({ settings: error.nextSettings, summary: error.summary });
+        showToast(error.message, 'error');
+      } else {
+        showToast(error instanceof Error ? error.message : '恢复备份失败', 'error');
+      }
     } finally {
       setBackupBusy(false);
+    }
+  };
+
+  const handleRetryRestoreSettings = async (): Promise<void> => {
+    if (!pendingSettingsRetry) return;
+    try {
+      retryRestoreSettings(pendingSettingsRetry.settings);
+      await initApp();
+      setPendingSettingsRetry(null);
+      showToast('设置已单独恢复成功', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '重试恢复设置失败', 'error');
     }
   };
 
@@ -1347,6 +1376,23 @@ export function SettingsPage() {
                 />
               </label>
             </div>
+
+            {pendingSettingsRetry ? (
+              <div class="cooldown-banner" role="alert">
+                <span>
+                  书库（{pendingSettingsRetry.summary.books} 本书、
+                  {pendingSettingsRetry.summary.clonedVoices} 个音色）已导入，但设置
+                  {pendingSettingsRetry.summary.restoredApiKeys ? '（含 Key）' : ''}未能写入本机存储。
+                </span>
+                <button
+                  type="button"
+                  class="btn btn--primary btn--sm"
+                  onClick={() => void handleRetryRestoreSettings()}
+                >
+                  重试恢复设置
+                </button>
+              </div>
+            ) : null}
 
             {pendingRestoreRaw ? (
               <div class="stack" style={{ gap: '8px' }}>

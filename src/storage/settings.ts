@@ -181,6 +181,19 @@ export function saveSettings(settings: AppSettings): void {
   }
 }
 
+/** 严格写入设置（供备份恢复使用）：不可用或配额不足时抛出可读异常，绝不静默吞错 */
+export function saveSettingsStrict(settings: AppSettings): void {
+  if (!hasStorage()) {
+    throw new Error('当前环境无法写入本地设置（localStorage 不可用）');
+  }
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`写入本地设置失败（可能是存储空间不足）：${detail}`);
+  }
+}
+
 /** 端点身份：协议 + 主机 + 端口；非法 URL 返回 null */
 function endpointOrigin(baseUrl: string): string | null {
   const raw = baseUrl.trim();
