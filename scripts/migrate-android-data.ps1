@@ -98,6 +98,13 @@ if [ ! -d "app_webview/Default" ] && [ -d "app_webview/.restore_prev" ]; then
   echo "RECOVERED_INTERRUPTED_MIGRATION: 已从 .restore_prev 恢复原有 Default"
 fi
 
+# 0.5) 若 Default 与 .restore_prev 同时存在，说明上次恢复尚未验收处理：
+# 严禁覆盖最初的回滚点，必须先由用户 rollback 或 cleanup-prev 后才允许下一次恢复
+if [ -d "app_webview/Default" ] && [ -d "app_webview/.restore_prev" ]; then
+  echo "RESTORE_BLOCKED_UNACCEPTED_PREV: 检测到上一次恢复保留的旧副本 app_webview/.restore_prev 尚未验收处理，已阻止本次恢复以免覆盖最初回滚点。请先运行 -Action rollback 回滚原数据，或验收确认无误后运行 -Action cleanup-prev 清理旧副本，再重新恢复。" >&2
+  exit 11
+fi
+
 # 1) 仅清理临时解包区（绝不触碰 .restore_prev 或 Default）
 rm -rf app_webview/.restore_stage
 mkdir -p app_webview/.restore_stage
@@ -112,12 +119,8 @@ if [ ! -d "app_webview/.restore_stage/app_webview/Default/Local Storage" ] || [ 
   exit 2
 fi
 
-# 2) 若本次恢复前已有未清理的旧副本，先保留到 .restore_prev_older 直到切换成功再清
-rm -rf app_webview/.restore_prev_older
+# 2) 备份当前 Default 到 .restore_prev（步骤 0.5 已保证 .restore_prev 不存在，绝不覆盖最初回滚点）
 if [ -d "app_webview/Default" ]; then
-  if [ -d "app_webview/.restore_prev" ]; then
-    mv app_webview/.restore_prev app_webview/.restore_prev_older
-  fi
   mv app_webview/Default app_webview/.restore_prev
 fi
 
@@ -137,11 +140,32 @@ if ! mv app_webview/.restore_stage/app_webview/Default app_webview/Default; then
   exit 5
 fi
 
-# 4) 仅清理临时解包区与更早一轮副本；保留本次旧副本 app_webview/.restore_prev 待用户验收
-rm -rf app_webview/.restore_stage app_webview/.restore_prev_older
+# 4) 仅清理临时解包区；保留本次旧副本 app_webview/.restore_prev 待用户验收后手动 cleanup-prev
+rm -rf app_webview/.restore_stage
 echo "RESTORE_OK_PREV_PRESERVED"
 '@
   return ($tpl -replace '__REMOTE__', $RemoteTarPath -replace "`r`n", "`n")
+}
+
+# 生成严格回滚脚本（与 -Action rollback 和 self-test 共用同一份实现）
+function Build-RollbackShellScript {
+  return (@'
+set -e
+if [ ! -d "app_webview/.restore_prev" ]; then
+  echo "NO_PREV_BACKUP: 未找到 app_webview/.restore_prev，无法回滚" >&2
+  exit 2
+fi
+rm -rf app_webview/.rollback_failed_new
+if [ -d "app_webview/Default" ]; then
+  mv app_webview/Default app_webview/.rollback_failed_new
+fi
+if ! mv app_webview/.restore_prev app_webview/Default; then
+  echo "CRITICAL_ROLLBACK_FAILED: 无法将 .restore_prev 移回 Default，请手动排查" >&2
+  exit 4
+fi
+rm -rf app_webview/.rollback_failed_new
+echo "ROLLBACK_OK"
+'@ -replace "`r`n", "`n")
 }
 
 # 统一通过 stdin 把 POSIX 脚本送给 sh/bash，彻底避开 PowerShell 5.1 多行参数引号转义缺陷
@@ -226,7 +250,41 @@ if ($Action -eq 'self-test') {
     if (-not $newMarker.StartsWith('NEW_SETTINGS_')) { throw "自测 1b 失败：新数据未生效" }
     if ($prevOld.Trim() -ne 'UNIQUE_OLD_DATA') { throw "自测 1b 失败：旧副本未保留在 .restore_prev" }
 
-    Write-Host "SELF_TEST_PASSED: 中断恢复（损坏归档不删旧数据）与正常切换（保留 .restore_prev 旧副本）均通过。"
+    # 场景 2：连续恢复两次（验收前再次 restore），必须阻止覆盖最初回滚点 A，且 rollback 可找回最初的 A
+    $srcDirC = Join-Path $root 'src_c'
+    New-Item -ItemType Directory -Force -Path (Join-Path $srcDirC 'app_webview\Default\Local Storage') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $srcDirC 'app_webview\Default\IndexedDB') | Out-Null
+    ('THIRD_SETTINGS_' + ('c' * 1200)) | Set-Content (Join-Path $srcDirC 'app_webview\Default\Local Storage\marker.txt') -Encoding UTF8
+    ('THIRD_BOOKS_' + ('d' * 1200)) | Set-Content (Join-Path $srcDirC 'app_webview\Default\IndexedDB\marker.txt') -Encoding UTF8
+    $thirdTar = Join-Path $root 'third.tar'
+    & tar -cf $thirdTar -C $srcDirC app_webview/Default
+    Assert-ValidBackupArchive $thirdTar | Out-Null
+
+    $work2 = Join-Path $root 'case_double_restore'
+    New-Item -ItemType Directory -Force -Path (Join-Path $work2 'app_webview\Default\Local Storage') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $work2 'app_webview\Default\IndexedDB') | Out-Null
+    'ORIGINAL_DATA_A' | Set-Content (Join-Path $work2 'app_webview\Default\Local Storage\orig.txt') -Encoding UTF8
+
+    # 2a) 第一次恢复 A -> B 成功，A 保留在 .restore_prev
+    $res2a = Invoke-ShellScript $gitBash @('-s') (Build-SafeRestoreShellScript '../good.tar') $work2
+    if ($res2a.ExitCode -ne 0) { throw "自测 2a 失败：期望退出码 0，实际 $($res2a.ExitCode) ($($res2a.Stderr))" }
+
+    # 2b) 未执行 rollback/cleanup-prev 前再次恢复 B -> C，必须被拒绝（exit 11），绝不覆写最初的 A
+    $res2b = Invoke-ShellScript $gitBash @('-s') (Build-SafeRestoreShellScript '../third.tar') $work2
+    if ($res2b.ExitCode -ne 11) { throw "自测 2b 失败：期望退出码 11（阻止重复恢复），实际 $($res2b.ExitCode) ($($res2b.Stdout) $($res2b.Stderr))" }
+    if ($res2b.Stderr -notmatch 'RESTORE_BLOCKED_UNACCEPTED_PREV') { throw "自测 2b 失败：缺少预期阻断提示：$($res2b.Stderr)" }
+    $stillB = Get-Content (Join-Path $work2 'app_webview\Default\Local Storage\marker.txt') -Raw
+    $stillA = Get-Content (Join-Path $work2 'app_webview\.restore_prev\Local Storage\orig.txt') -Raw
+    if (-not $stillB.StartsWith('NEW_SETTINGS_')) { throw "自测 2b 失败：Default 数据 B 被意外改动" }
+    if ($stillA.Trim() -ne 'ORIGINAL_DATA_A') { throw "自测 2b 失败：最初回滚点 A 被覆写或丢失！" }
+
+    # 2c) 执行 rollback，必须找回最初的 A
+    $res2c = Invoke-ShellScript $gitBash @('-s') (Build-RollbackShellScript) $work2
+    if ($res2c.ExitCode -ne 0) { throw "自测 2c 失败：回滚失败 exit=$($res2c.ExitCode) ($($res2c.Stderr))" }
+    $rolledBackA = Get-Content (Join-Path $work2 'app_webview\Default\Local Storage\orig.txt') -Raw
+    if ($rolledBackA.Trim() -ne 'ORIGINAL_DATA_A') { throw "自测 2c 失败：回滚后未找回最初数据 A" }
+
+    Write-Host "SELF_TEST_PASSED: 中断恢复、连续两次恢复保护最初回滚点 A 与严格回滚均通过。"
   } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root
   }
@@ -351,23 +409,7 @@ if ($Action -eq 'restore') {
 if ($Action -eq 'rollback') {
   Write-Host "停止 $Package 并从 app_webview/.restore_prev 严格回滚..."
   & $adb shell am force-stop $Package
-  $rollbackCmd = @'
-set -e
-if [ ! -d "app_webview/.restore_prev" ]; then
-  echo "NO_PREV_BACKUP: 未找到 app_webview/.restore_prev，无法回滚" >&2
-  exit 2
-fi
-rm -rf app_webview/.rollback_failed_new
-if [ -d "app_webview/Default" ]; then
-  mv app_webview/Default app_webview/.rollback_failed_new
-fi
-if ! mv app_webview/.restore_prev app_webview/Default; then
-  echo "CRITICAL_ROLLBACK_FAILED: 无法将 .restore_prev 移回 Default，请手动排查" >&2
-  exit 4
-fi
-rm -rf app_webview/.rollback_failed_new
-echo "ROLLBACK_OK"
-'@ -replace "`r`n", "`n"
+  $rollbackCmd = Build-RollbackShellScript
   $res = Invoke-ShellScript $adb @('shell', "run-as $Package sh") $rollbackCmd
   if ($res.Stdout) { Write-Host $res.Stdout.TrimEnd() }
   if ($res.Stderr) { Write-Host $res.Stderr.TrimEnd() }
@@ -387,7 +429,7 @@ if [ ! -d "app_webview/Default/Local Storage" ] || [ ! -d "app_webview/Default/I
   echo "REFUSE_CLEANUP: 当前 app_webview/Default 不完整，拒绝删除 .restore_prev" >&2
   exit 2
 fi
-rm -rf app_webview/.restore_prev app_webview/.restore_stage app_webview/.restore_prev_older
+rm -rf app_webview/.restore_prev app_webview/.restore_stage
 echo "CLEANUP_OK"
 '@ -replace "`r`n", "`n"
   $res = Invoke-ShellScript $adb @('shell', "run-as $Package sh") $cleanupCmd
