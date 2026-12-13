@@ -25,8 +25,10 @@ import { bytesToBase64 } from '../src/core/voiceRecorder';
 import {
   buildNativeEnqueuePayload,
   idleCacheNotificationDeniedStore,
+  idleCacheNotificationPermissionStore,
   idleCacheProgress,
   loadPersistedIdleQueue,
+  requestIdleCacheNotificationPermission,
   resetIdleCacheForTest,
   resumeIdleCacheAsync,
   startIdleCacheAsync,
@@ -131,6 +133,8 @@ function makeFakeNativeBridge(options?: {
   const clearBookCalls: string[] = [];
   let clearAllCount = 0;
   let permRequests = 0;
+  const permissionListeners = new Set<(state: NotificationPermissionState) => void>();
+  let openSettingsCalls = 0;
 
   const emit = (state: NativeIdleCacheStateSnapshot | null): void => {
     currentState = state;
@@ -305,6 +309,15 @@ function makeFakeNativeBridge(options?: {
       }
       return { count, sizeBytes };
     },
+    async openAppNotificationSettings() {
+      openSettingsCalls += 1;
+    },
+    async addNotificationPermissionListener(listener) {
+      permissionListeners.add(listener);
+      return () => {
+        permissionListeners.delete(listener);
+      };
+    },
   };
 
   return {
@@ -317,6 +330,11 @@ function makeFakeNativeBridge(options?: {
     clearBookCalls,
     getClearAllCount: () => clearAllCount,
     getPermRequests: () => permRequests,
+    getOpenSettingsCalls: () => openSettingsCalls,
+    emitPermission: (state: NotificationPermissionState) => {
+      permState = state;
+      for (const listener of permissionListeners) listener(state);
+    },
     emit,
   };
 }
@@ -427,6 +445,31 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
       manualStopped: true,
       recoverable: false,
     });
+  });
+
+  it('通知四态：rationale 不自动弹系统框，仅用户显式请求才申请；授权后提示消失', async () => {
+    const fake = makeFakeNativeBridge({ initialPerm: 'rationale', requestPermResult: 'granted' });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    await syncIdleCacheFromNative();
+    expect(idleCacheNotificationPermissionStore.get()).toBe('rationale');
+    expect(idleCacheNotificationDeniedStore.get()).toBe(true);
+    await startIdleCacheAsync({ ...baseInput, chapters: [ch1] });
+    expect(fake.getPermRequests()).toBe(0); // rationale 不自动请求，避免打成永久拒绝
+    await requestIdleCacheNotificationPermission();
+    expect(fake.getPermRequests()).toBe(1);
+    expect(idleCacheNotificationPermissionStore.get()).toBe('granted');
+    expect(idleCacheNotificationDeniedStore.get()).toBe(false);
+  });
+
+  it('通知四态：permanently_denied 时从系统设置返回并推送 granted 后提示消失', async () => {
+    const fake = makeFakeNativeBridge({ initialPerm: 'permanently_denied' });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    await syncIdleCacheFromNative();
+    expect(idleCacheNotificationPermissionStore.get()).toBe('permanently_denied');
+    expect(idleCacheNotificationDeniedStore.get()).toBe(true);
+    fake.emitPermission('granted');
+    expect(idleCacheNotificationPermissionStore.get()).toBe('granted');
+    expect(idleCacheNotificationDeniedStore.get()).toBe(false);
   });
 
   it('原生后台缓存的旁白与对白在断网（零网络请求）下直接被播放器与导出链路命中，按书清理同步删除原生文件', async () => {

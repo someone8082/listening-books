@@ -25,6 +25,7 @@ import {
   getNativeIdleCacheBridge,
   hasNativeCachedAudioBatch,
   isNativeIdleCacheAvailable,
+  type NotificationPermissionState,
   type NativeIdleCacheChapterPayload,
   type NativeIdleCacheEnqueuePayload,
   type NativeIdleCacheMimoConfig,
@@ -141,6 +142,13 @@ export interface PersistedIdleQueue {
 export const idleCacheProgress = createStore<IdleCacheProgress | null>(null);
 /** Android 13+ 通知权限被用户拒绝时置为 true（前台服务仍正常运行，界面提示保留应用内停止入口） */
 export const idleCacheNotificationDeniedStore = createStore<boolean>(false);
+export const idleCacheNotificationPermissionStore = createStore<NotificationPermissionState>('prompt');
+
+/** 统一记录实际权限态，并派生 denied（非 granted/prompt 即视为未开，含 rationale）。 */
+function setNotificationPermissionState(state: NotificationPermissionState): void {
+  idleCacheNotificationPermissionStore.set(state);
+  idleCacheNotificationDeniedStore.set(state !== 'granted' && state !== 'prompt');
+}
 
 function hasStorage(): boolean {
   try {
@@ -461,7 +469,7 @@ async function ensureNativeListeners(): Promise<void> {
   if (!nativePermissionCleanup && bridge.addNotificationPermissionListener) {
     try {
       nativePermissionCleanup = await bridge.addNotificationPermissionListener((state) => {
-        idleCacheNotificationDeniedStore.set(state === 'denied' || state === 'permanently_denied');
+        setNotificationPermissionState(state);
       });
     } catch {
       nativePermissionCleanup = null;
@@ -496,7 +504,7 @@ export async function syncIdleCacheFromNative(): Promise<IdleCacheProgress | nul
       bridge.getState(),
       bridge.getNotificationPermissionStatus().catch(() => ({ state: 'granted' as const })),
     ]);
-    idleCacheNotificationDeniedStore.set(perm.state === 'denied' || perm.state === 'permanently_denied');
+    setNotificationPermissionState(perm.state);
     return applyNativeSnapshot(state, { fromInit: isFirstInit });
   } catch {
     return idleCacheProgress.get();
@@ -511,6 +519,18 @@ export async function openIdleCacheNotificationSettings(): Promise<void> {
     await bridge.openAppNotificationSettings();
   } catch {
     // 打不开系统设置时忽略，不影响缓存运行
+  }
+}
+
+/** 用户显式点击「开启通知权限」时申请（rationale 场景）；结果刷新四态 store。 */
+export async function requestIdleCacheNotificationPermission(): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return;
+  try {
+    const requested = await bridge.requestNotificationPermission();
+    setNotificationPermissionState(requested.state);
+  } catch {
+    // 申请异常不阻断缓存
   }
 }
 
@@ -1074,15 +1094,11 @@ export async function startIdleCacheAsync(input: IdleCacheInput): Promise<Append
   // Android 13+ 首次开启后台缓存时按需申请 POST_NOTIFICATIONS；即使被拒绝，服务仍可启动且应用内保留停止入口
   try {
     const perm = await bridge.getNotificationPermissionStatus();
-    if (perm.state === 'granted') {
-      idleCacheNotificationDeniedStore.set(false);
-    } else if (perm.state === 'prompt' || perm.state === 'rationale') {
-      // 仅在可询问时请求一次；结果非 granted 即视为未开（不阻断缓存，应用内仍可停止）
+    setNotificationPermissionState(perm.state);
+    // 仅在从未询问过（prompt）时自动请求一次；rationale/denied/permanently_denied 一律不自动弹系统框，避免循环/直接打成永久拒绝
+    if (perm.state === 'prompt') {
       const requested = await bridge.requestNotificationPermission();
-      idleCacheNotificationDeniedStore.set(requested.state !== 'granted');
-    } else {
-      // denied / permanently_denied：不再请求，避免循环弹窗；用户可通过「去系统设置」恢复
-      idleCacheNotificationDeniedStore.set(true);
+      setNotificationPermissionState(requested.state);
     }
   } catch {
     // 通知权限查询/申请异常不阻断启动后台缓存服务
@@ -1150,7 +1166,7 @@ export function resetIdleCacheForTest(): void {
     nativePermissionCleanup = null;
   }
   nativeBridgeInitialized = false;
-  idleCacheNotificationDeniedStore.set(false);
+  setNotificationPermissionState('prompt');
   savePersistedIdleQueue(null);
   idleCacheProgress.set(null);
 }

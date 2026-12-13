@@ -3,6 +3,7 @@ package cn.qinggu.tts.idlecache;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -41,8 +42,8 @@ import org.json.JSONObject;
 public final class IdleCacheNativePlugin extends Plugin {
 
     private ExecutorService ioExecutor;
-    private IdleCacheStore store;
-    private IdleCacheStore.StateListener stateListener;
+    private volatile IdleCacheStore store;
+    private volatile IdleCacheStore.StateListener stateListener;
 
     @Override
     public void load() {
@@ -64,6 +65,8 @@ public final class IdleCacheNativePlugin extends Plugin {
         // 延后到后台单线程再触盘/建目录，避免 load()（主线程）构造 Store 时同步 mkdirs 触发 StrictMode/ANR；
         // 若极速 handleOnDestroy 已把监听置空/替换，则不再注册，避免注册 null/已销毁监听
         ioExecutor.execute(() -> {
+            // 预热 SharedPreferences，避免首次 onResume 主线程阻塞读盘（StrictMode）
+            prefs();
             if (stateListener != listener) {
                 return;
             }
@@ -86,8 +89,9 @@ public final class IdleCacheNativePlugin extends Plugin {
         }
         ioExecutor.execute(() -> {
             JSONObject snapshot = IdleCacheController.reconcileAndGetSnapshot(getContext());
-            if (snapshot != null && stateListener != null) {
-                stateListener.onStateChanged(snapshot);
+            final IdleCacheStore.StateListener listener = stateListener;
+            if (snapshot != null && listener != null) {
+                listener.onStateChanged(snapshot);
             }
         });
     }
@@ -137,18 +141,29 @@ public final class IdleCacheNativePlugin extends Plugin {
     /** 主动打开系统通知设置（优先应用通知设置，低于 O 回退应用详情），供「拒绝后恢复入口」使用。 */
     @PluginMethod
     public void openAppNotificationSettings(PluginCall call) {
-        String pkg = getContext().getPackageName();
-        Intent intent;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-            intent.putExtra(Settings.EXTRA_APP_PACKAGE, pkg);
-        } else {
-            intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-            intent.setData(Uri.fromParts("package", pkg, null));
+        try {
+            String pkg = getContext().getPackageName();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    Intent appNotif = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                    appNotif.putExtra(Settings.EXTRA_APP_PACKAGE, pkg);
+                    appNotif.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(appNotif);
+                    call.resolve();
+                    return;
+                } catch (ActivityNotFoundException notFound) {
+                    // 部分设备未提供应用通知设置页，回退到应用详情
+                }
+            }
+            Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            details.setData(Uri.fromParts("package", pkg, null));
+            details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(details);
+            call.resolve();
+        } catch (RuntimeException e) {
+            // 绝不让设置跳转的未捕获异常经 Capacitor Bridge 崩掉进程
+            call.reject(e.getMessage() != null ? e.getMessage() : "无法打开系统通知设置", e);
         }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(intent);
-        call.resolve();
     }
 
     private static final String PREFS = "qinggu_idle_cache";

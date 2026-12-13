@@ -544,7 +544,7 @@ public final class IdleCacheStore {
                 if (chapterId.isEmpty()) {
                     continue;
                 }
-                JSONObject normalized = normalizeIncomingChapterLocked(rawCh);
+                JSONObject normalized = normalizeIncomingChapterLocked(rawCh, endpointKey);
                 int existingIdx = findChapterIndexLocked(chapters, chapterId);
                 if (existingIdx >= 0) {
                     JSONObject existingCh = chapters.optJSONObject(existingIdx);
@@ -666,7 +666,7 @@ public final class IdleCacheStore {
         return outcome;
     }
 
-    private JSONObject normalizeIncomingChapterLocked(JSONObject rawCh) throws JSONException {
+    private JSONObject normalizeIncomingChapterLocked(JSONObject rawCh, String endpointKey) throws JSONException {
         JSONObject ch = new JSONObject();
         ch.put("chapterId", rawCh.optString("chapterId", ""));
         ch.put("chapterIndex", rawCh.optInt("chapterIndex", 0));
@@ -692,8 +692,12 @@ public final class IdleCacheStore {
                 seg.put("mode", rawSeg.optString("mode", "mimo_preset"));
                 seg.put("model", rawSeg.optString("model", "mimo-v2.5-tts"));
                 seg.put("format", rawSeg.optString("format", "mp3"));
-                // P1：逐段绑定入队端点，追加/恢复绝不把旧段改发往新端点
-                seg.put("endpoint", rawSeg.optString("endpoint", ""));
+                // P1：逐段绑定入队端点并归一化；缺省时回退本批端点，避免 Worker 查 configs 落空误判损坏
+                String normalizedEndpoint = normalizeEndpointKey(rawSeg.optString("endpoint", ""));
+                if (normalizedEndpoint.isEmpty()) {
+                    normalizedEndpoint = endpointKey == null ? "" : endpointKey;
+                }
+                seg.put("endpoint", normalizedEndpoint);
                 seg.put("presetVoice", rawSeg.optString("presetVoice", ""));
                 seg.put("voiceRefId", rawSeg.optString("voiceRefId", ""));
                 JSONArray msgs = rawSeg.optJSONArray("messages");

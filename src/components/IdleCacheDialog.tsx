@@ -7,10 +7,12 @@ import {
 import {
   analyzeIdleCacheChapters,
   idleCacheNotificationDeniedStore,
+  idleCacheNotificationPermissionStore,
   idleCacheProgress,
   loadPersistedIdleQueue,
   openIdleCacheNotificationSettings,
   pauseIdleCache,
+  requestIdleCacheNotificationPermission,
   resumeIdleCacheAsync,
   startIdleCacheAsync,
   stopIdleCache,
@@ -58,6 +60,7 @@ function defaultNarratorChoice(input: IdleCacheInput): string {
 export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDialogProps) {
   const [progress, setProgress] = useState(idleCacheProgress.get);
   const [notificationDenied, setNotificationDenied] = useState(idleCacheNotificationDeniedStore.get);
+  const [notifPermission, setNotifPermission] = useState(idleCacheNotificationPermissionStore.get);
   const [showResult, setShowResult] = useState(
     () =>
       progress?.status === 'running' ||
@@ -81,10 +84,14 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     const syncNotif = (): void => setNotificationDenied(idleCacheNotificationDeniedStore.get());
     const unsubNotif = idleCacheNotificationDeniedStore.subscribe(syncNotif);
     syncNotif();
+    const syncPerm = (): void => setNotifPermission(idleCacheNotificationPermissionStore.get());
+    const unsubPerm = idleCacheNotificationPermissionStore.subscribe(syncPerm);
+    syncPerm();
     void syncIdleCacheFromNative();
     return () => {
       unsubscribe();
       unsubNotif();
+      unsubPerm();
     };
   }, []);
 
@@ -357,14 +364,20 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
             ) : null}
             {notificationDenied && (result.nativeBackground || isNativeIdleCacheAvailable()) ? (
               <div class="field__hint" role="status">
-                <span>未开启通知权限，后台缓存仍可运行；如需停止任务，请直接点击下方「停止缓存」。</span>
-                <button
-                  type="button"
-                  class="btn btn--ghost btn--sm"
-                  onClick={() => void openIdleCacheNotificationSettings()}
-                >
-                  去系统设置开启通知
-                </button>
+                <span>
+                  {notifPermission === 'rationale'
+                    ? '未开启通知权限，后台缓存仍可运行；可点「开启通知权限」授权，或在应用内直接「停止缓存」。'
+                    : '未开启通知权限，后台缓存仍可运行；如需停止任务，请直接点击下方「停止缓存」。'}
+                </span>
+                {notifPermission === 'rationale' ? (
+                  <button type="button" class="btn btn--ghost btn--sm" onClick={() => void requestIdleCacheNotificationPermission()}>
+                    开启通知权限
+                  </button>
+                ) : (
+                  <button type="button" class="btn btn--ghost btn--sm" onClick={() => void openIdleCacheNotificationSettings()}>
+                    去系统设置开启通知
+                  </button>
+                )}
               </div>
             ) : null}
             {result.message ? <p role="status">{result.message}</p> : null}
@@ -406,13 +419,15 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
             {notificationDenied && isNativeIdleCacheAvailable() ? (
               <div class="field__hint" role="status">
                 <span>未开启通知权限，开始后仍会后台缓存且可随时停止。</span>
-                <button
-                  type="button"
-                  class="btn btn--ghost btn--sm"
-                  onClick={() => void openIdleCacheNotificationSettings()}
-                >
-                  去系统设置开启通知
-                </button>
+                {notifPermission === 'rationale' ? (
+                  <button type="button" class="btn btn--ghost btn--sm" onClick={() => void requestIdleCacheNotificationPermission()}>
+                    开启通知权限
+                  </button>
+                ) : (
+                  <button type="button" class="btn btn--ghost btn--sm" onClick={() => void openIdleCacheNotificationSettings()}>
+                    去系统设置开启通知
+                  </button>
+                )}
               </div>
             ) : null}
             {recoverableChapters.length > 0 ? (

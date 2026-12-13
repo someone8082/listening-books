@@ -3,6 +3,7 @@ package cn.qinggu.tts.idlecache;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
@@ -13,6 +14,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -21,10 +24,9 @@ import org.robolectric.annotation.Config;
 
 /**
  * 原生空闲缓存队列的 JVM(Robolectric) 单测：
- * 1) legacy 旧队列跨端点追加时按【旧端点】迁移，绝不把旧段改标为新端点；
- * 2) 双端点各用各的凭据（旧段解析到旧端点 Key）；
- * 3) 写盘被打断后，读侧从 .bak 恢复上一份有效队列；
- * 4) 收尾瞬间追加新章节时 finishIfDrained 仍保持“未完成”，不误标完成。
+ * 1) legacy 旧队列跨端点追加时按【旧端点】迁移；2) 双端点各用各的 Key（真实 resume，A→完成→B）；
+ * 3) 写盘被打断后从 .bak 恢复；4) 收尾并发追加保持未完成；5) manualStop 清 Key/删样本/拒恢复；
+ * 6) reconcile 把 running 降级 retry_wait 并保留已完成段；7) 写盘失败不删参考音频。
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
@@ -35,39 +37,49 @@ public class IdleCacheStoreRobolectricTest {
     private static final String ENDPOINT_B = "https://b.example.com/v1";
 
     private Context context;
+    private File cacheDir;
     private File stateFile;
     private File stateBackup;
+    private File voicesDir;
 
     @Before
     public void setUp() {
         context = ApplicationProvider.getApplicationContext();
-        File dir = new File(context.getFilesDir(), "idle_cache");
-        deleteRecursively(dir);
+        cacheDir = new File(context.getFilesDir(), "idle_cache");
+        deleteRecursively(cacheDir);
         IdleCacheStore.resetSingletonForTest();
         NativeAudioCacheStore.resetSingletonForTest();
-        stateFile = new File(dir, "state.json");
-        stateBackup = new File(dir, "state.json.bak");
+        stateFile = new File(cacheDir, "state.json");
+        stateBackup = new File(cacheDir, "state.json.bak");
+        voicesDir = new File(cacheDir, "voices");
+    }
+
+    @After
+    public void tearDown() {
+        // 防御：确保目录可写回
+        if (cacheDir != null) {
+            //noinspection ResultOfMethodCallIgnored
+            cacheDir.setWritable(true, false);
+        }
     }
 
     @Test
     public void legacyQueueMigratesToOldEndpointOnCrossEndpointAppend() throws Exception {
         writeState(legacyState(BOOK_ID, ENDPOINT_A, "key-A"));
         IdleCacheStore store = IdleCacheStore.getInstance(context);
-
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false));
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, "")); // endpoint 缺省，应回退本批 B
         store.enqueueChapters(BOOK_ID, "测试书", chapters, mimo(ENDPOINT_B, "key-B"), null);
 
         JSONObject state = readState();
         JSONObject configs = state.getJSONObject("configs");
-        assertTrue("旧端点配置应存在", configs.has(ENDPOINT_A));
         assertEquals("key-A", configs.getJSONObject(ENDPOINT_A).getString("apiKey"));
-        assertTrue("新端点配置应存在", configs.has(ENDPOINT_B));
         assertEquals("key-B", configs.getJSONObject(ENDPOINT_B).getString("apiKey"));
-        assertEquals("跨端点追加应暂停等待确认", "paused", state.getString("status"));
-        // 旧段必须仍绑定旧端点 A（绝不改标为新端点 B）
+        assertEquals("paused", state.getString("status"));
         JSONObject oldSeg = state.getJSONArray("chapters").getJSONObject(0).getJSONArray("segments").getJSONObject(0);
-        assertEquals(ENDPOINT_A, oldSeg.getString("endpoint"));
+        assertEquals("旧段必须仍绑定旧端点 A", ENDPOINT_A, oldSeg.getString("endpoint"));
+        JSONObject newSeg = state.getJSONArray("chapters").getJSONObject(1).getJSONArray("segments").getJSONObject(0);
+        assertEquals("缺省 endpoint 的新段应回退为 B", ENDPOINT_B, newSeg.getString("endpoint"));
     }
 
     @Test
@@ -75,22 +87,23 @@ public class IdleCacheStoreRobolectricTest {
         writeState(legacyState(BOOK_ID, ENDPOINT_A, "key-A"));
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false));
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, ""));
         store.enqueueChapters(BOOK_ID, "测试书", chapters, mimo(ENDPOINT_B, "key-B"), null);
 
-        // 解除“等待确认”并允许 Worker 领取（模拟用户点继续），旧段应解析到端点 A 的 Key
-        JSONObject state = readState();
-        state.put("pendingEndpointDecision", false);
-        state.put("status", "running");
-        state.put("pausedForPlayback", false);
-        writeState(state);
-        IdleCacheStore.resetSingletonForTest();
+        // 真实 resume（不手改磁盘）解除等待态并允许领取
+        store.resume(mimo(ENDPOINT_B, "key-B"), null);
 
-        IdleCacheStore reopened = IdleCacheStore.getInstance(context);
-        IdleCacheStore.NextSegmentTask task = reopened.claimNextPendingSegment();
-        assertNotNull("应能领取旧段任务", task);
-        assertEquals("旧段必须用旧端点 A 的 Key", "key-A", task.mimo.optString("apiKey", ""));
-        assertTrue("旧段请求端点应为 A", task.endpoint != null && task.endpoint.contains("a.example.com"));
+        IdleCacheStore.NextSegmentTask first = store.claimNextPendingSegment();
+        assertNotNull("应能领取旧段 A", first);
+        assertEquals("key-A", first.mimo.optString("apiKey", ""));
+        assertTrue(first.endpoint != null && first.endpoint.contains("a.example.com"));
+
+        store.markSegmentCompleted("c1", "k1", false);
+
+        IdleCacheStore.NextSegmentTask second = store.claimNextPendingSegment();
+        assertNotNull("完成 A 后应领取新段 B", second);
+        assertEquals("key-B", second.mimo.optString("apiKey", ""));
+        assertTrue(second.endpoint != null && second.endpoint.contains("b.example.com"));
     }
 
     @Test
@@ -108,16 +121,76 @@ public class IdleCacheStoreRobolectricTest {
 
     @Test
     public void finishIfDrainedStaysPendingWhenNewChapterAppended() throws Exception {
-        writeState(runningStateWithSingleDoneChapter(BOOK_ID, ENDPOINT_A, "key-A"));
+        writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", true));
         IdleCacheStore store = IdleCacheStore.getInstance(context);
-
-        // 模拟旧 Worker 即将退出时并发追加一个新章节（未完成）
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false));
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, ""));
         store.enqueueChapters(BOOK_ID, "测试书", chapters, mimo(ENDPOINT_A, "key-A"), null);
 
         IdleCacheStore.FinishOutcome outcome = store.finishIfDrained();
-        assertFalse("追加后仍应保持未完成，绝不误标 done", outcome.finished);
+        assertFalse("追加后仍应保持未完成", outcome.finished);
+    }
+
+    @Test
+    public void manualStopStripsKeysDeletesRefsAndRejectsResume() throws Exception {
+        writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", false));
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        //noinspection ResultOfMethodCallIgnored
+        voicesDir.mkdirs();
+        File ref = new File(voicesDir, "sample.ref");
+        writeText(ref, "voice-bytes");
+
+        store.manualStop(null);
+
+        JSONObject state = readState();
+        assertFalse("终态应剥离 mimo.apiKey", state.getJSONObject("mimo").has("apiKey"));
+        File[] left = voicesDir.listFiles();
+        assertTrue("终态应删除参考音频", left == null || left.length == 0);
+        assertThrows(IllegalStateException.class, () -> store.resume(mimo(ENDPOINT_A, "key-A"), null));
+    }
+
+    @Test
+    public void reconcileDegradesRunningToRetryWaitPreservingDone() throws Exception {
+        // running 队列：c1 已完成、c2 未完成
+        JSONObject state = runningState(BOOK_ID, ENDPOINT_A, "key-A", true);
+        JSONArray chapters = state.getJSONArray("chapters");
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, ""));
+        writeState(state);
+
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        JSONObject snapshot = store.reconcileWithWorkerState(false);
+        assertNotNull(snapshot);
+        assertEquals("error", snapshot.getString("status"));
+        assertEquals("retry_wait", snapshot.getString("phase"));
+        assertTrue(snapshot.getBoolean("recoverable"));
+        // 已完成段保留（ready>0）
+        assertTrue(snapshot.getInt("ready") >= 1);
+    }
+
+    @Test
+    public void writeFailureKeepsVoiceRefs() throws Exception {
+        writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", true));
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        //noinspection ResultOfMethodCallIgnored
+        voicesDir.mkdirs();
+        File ref = new File(voicesDir, "sample.ref");
+        writeText(ref, "voice-bytes");
+
+        boolean locked = cacheDir.setWritable(false, false) && !cacheDir.canWrite();
+        Assume.assumeTrue("需可写目录权限控制（Linux CI）", locked);
+        try {
+            boolean threw = false;
+            try {
+                store.finishIfDrained();
+            } catch (Exception e) {
+                threw = true;
+            }
+            assertTrue("写盘失败应抛异常", threw);
+            assertTrue("写盘失败不得删除参考音频", ref.exists());
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            cacheDir.setWritable(true, false);
+        }
     }
 
     // ---- helpers ----
@@ -134,8 +207,9 @@ public class IdleCacheStoreRobolectricTest {
         return m;
     }
 
-    private JSONObject chapterJson(String id, String title, int index, int lineCount, String cacheKey, boolean done)
-        throws Exception {
+    private JSONObject chapterJson(
+        String id, String title, int index, int lineCount, String cacheKey, boolean done, String endpoint
+    ) throws Exception {
         JSONObject ch = new JSONObject();
         ch.put("chapterId", id);
         ch.put("chapterIndex", index);
@@ -150,6 +224,9 @@ public class IdleCacheStoreRobolectricTest {
         seg.put("mode", "mimo_preset");
         seg.put("model", "mimo-v2.5-tts");
         seg.put("format", "mp3");
+        if (endpoint != null && !endpoint.isEmpty()) {
+            seg.put("endpoint", endpoint);
+        }
         seg.put("presetVoice", "白桦");
         seg.put("voiceRefId", "");
         JSONArray msgs = new JSONArray();
@@ -176,19 +253,18 @@ public class IdleCacheStoreRobolectricTest {
         state.put("recoverable", true);
         state.put("mimo", mimo(baseUrl, apiKey));
         JSONArray chapters = new JSONArray();
-        JSONObject ch = chapterJson("c1", "第一章", 0, 1, "k1", false);
-        chapters.put(ch);
+        chapters.put(chapterJson("c1", "第一章", 0, 1, "k1", false, null));
         state.put("chapters", chapters);
         return state;
     }
 
-    private JSONObject runningStateWithSingleDoneChapter(String bookId, String baseUrl, String apiKey) throws Exception {
+    private JSONObject runningState(String bookId, String baseUrl, String apiKey, boolean firstDone) throws Exception {
         JSONObject state = legacyState(bookId, baseUrl, apiKey);
         state.put("status", "running");
         state.put("phase", "synthesizing");
         state.put("recoverable", false);
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c1", "第一章", 0, 1, "k1", true));
+        chapters.put(chapterJson("c1", "第一章", 0, 1, "k1", firstDone, null));
         state.put("chapters", chapters);
         return state;
     }
