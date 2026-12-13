@@ -53,6 +53,7 @@ import {
 } from './player';
 
 import { createStore, type WritableStore } from './signal';
+import { stopIdleCache } from './idleCache';
 
 export type { WritableStore };
 
@@ -195,6 +196,7 @@ export async function importSampleBook(): Promise<Book> {
 }
 
 export async function removeBook(bookId: string): Promise<void> {
+  await stopIdleCache(bookId);
   await deleteBookRecord(bookId);
   if (appStore.get().activeBookId === bookId) {
     clearActiveBook();
@@ -523,6 +525,7 @@ export async function applyAnnotation(
       ...line,
       speakerId,
       styleTag: ann.tag ?? line.styleTag,
+      inlineTag: ann.inlineTag ?? line.inlineTag,
       directingHint: ann.hint ?? line.directingHint,
       skip: ann.skip ?? line.skip,
     };
@@ -686,6 +689,7 @@ export function updateAppSettings(
 }
 
 export async function clearAllAudioCache(): Promise<void> {
+  await stopIdleCache();
   await clearAudioCacheDb();
   showToast('已清空全部音频缓存', 'success');
 }

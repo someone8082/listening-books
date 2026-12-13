@@ -107,6 +107,12 @@ function migrateSettings(settings: AppSettings): AppSettings {
   if (settings.mimo.globalStyle.trim() === LEGACY_GLOBAL_STYLE) {
     settings.mimo.globalStyle = '';
   }
+  // MiMo 官方端点下把旧预设模型 mimo-v2 精确迁移到 mimo-v2.6-flash（保留用户自定义模型名）
+  const officialMimo =
+    settings.llm.provider === 'mimo' || /xiaomimimo\.com/i.test(settings.llm.baseUrl);
+  if (officialMimo && settings.llm.model.trim() === 'mimo-v2') {
+    settings.llm.model = 'mimo-v2.6-flash';
+  }
   return settings;
 }
 

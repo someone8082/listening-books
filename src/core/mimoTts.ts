@@ -143,6 +143,8 @@ export interface MimoSynthesisRequest {
   text: string;
   /** 可选段首情绪/动作标签，如 '(温柔)' 或 '[轻叹]' */
   styleTag?: string;
+  /** 句内音频标签（如 '[轻叹]'），并入 assistant 朗读正文 */
+  inlineTag?: string;
   /** 角色专属声音/风格设定 */
   roleStyle?: string;
   /** 单句配音指导语 */
@@ -272,14 +274,19 @@ function buildMessages(
   return messages;
 }
 
-/** 拼装 assistant role 待朗读正文，支持保留段首情绪/动作标签 */
-export function composeAssistantContent(rawText: string, styleTag?: string): string {
+/** 拼装 assistant role 待朗读正文，支持保留段首情绪/句内音频标签 */
+export function composeAssistantContent(
+  rawText: string,
+  styleTag?: string,
+  inlineTag?: string,
+): string {
   const cleaned = cleanTextForTts(rawText);
-  const tag = styleTag?.trim();
   if (!cleaned) return '';
-  if (!tag) return cleaned;
-  if (cleaned.startsWith(tag)) return cleaned;
-  return `${tag}${cleaned}`;
+  // 段首 (风格) 与句内 [音频标签] 都属于 assistant 正文（MiMo 规范）
+  const prefix = [styleTag?.trim(), inlineTag?.trim()].filter(Boolean).join('');
+  if (!prefix) return cleaned;
+  if (cleaned.startsWith(prefix)) return cleaned;
+  return `${prefix}${cleaned}`;
 }
 
 /** 构造认证请求头（可显式指定本次使用的 Key，用于多 Key 轮询） */
@@ -307,7 +314,7 @@ export function buildMimoPayload(
   request: MimoSynthesisRequest,
   settings: MimoSettings,
 ): MimoPayload {
-  const assistantContent = composeAssistantContent(request.text, request.styleTag);
+  const assistantContent = composeAssistantContent(request.text, request.styleTag, request.inlineTag);
   if (!assistantContent) {
     throw new Error('待合成文本清洗后为空，跳过合成');
   }

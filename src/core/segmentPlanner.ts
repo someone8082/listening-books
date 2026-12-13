@@ -91,6 +91,7 @@ export function coalesceLines(
     const mergeable =
       rawKey.length > 0 &&
       !line.styleTag &&
+      !line.inlineTag &&
       !line.directingHint &&
       !line.skip &&
       line.text.trim().length > 0;

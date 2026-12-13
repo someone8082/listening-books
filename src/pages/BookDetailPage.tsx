@@ -7,6 +7,7 @@ import { useRef, useState } from 'preact/hooks';
 import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { CharacterSheet } from '../components/CharacterSheet';
+import { IdleCacheDialog } from '../components/IdleCacheDialog';
 import { speakerColorVar } from '../core/characterBinding';
 import { annotateChapter, matchVoicesToCharacters } from '../core/aiService';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } from '../components/icons';
@@ -58,6 +59,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
 
   const [view, setView] = useState<'chapters' | 'cast'>('chapters');
   const [previewChapter, setPreviewChapter] = useState<Chapter | null>(null);
+  const [idleCacheOpen, setIdleCacheOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
@@ -292,6 +294,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           <h2 class="section-head__title">章节目录</h2>
           <span class="section-head__meta">{chapters.length} 章</span>
         </div>
+
+        <button
+          type="button"
+          class="btn btn--ghost btn--block"
+          disabled={loading || chapters.length === 0}
+          onClick={() => setIdleCacheOpen(true)}
+        >
+          闲时缓存
+        </button>
 
         {loading && chapters.length === 0 ? <div class="skeleton" style={{ height: '220px' }} /> : null}
 
@@ -536,6 +547,18 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
       />
 
       <ChapterPreviewDialog chapter={previewChapter} onClose={() => setPreviewChapter(null)} />
+      {idleCacheOpen ? (
+        <IdleCacheDialog
+          key={book.id}
+          book={book}
+          chapters={chapters}
+          activeIndex={activeIndex}
+          characters={characters}
+          clonedVoices={clonedVoices}
+          settings={settings}
+          onClose={() => setIdleCacheOpen(false)}
+        />
+      ) : null}
     </>
   );
 }

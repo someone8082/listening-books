@@ -65,6 +65,8 @@ export interface ScriptLine {
   speakerId: string;
   /** 如 '(低沉)' 或 '[轻笑]' */
   styleTag?: string;
+  /** 句内音频标签（如 '[轻叹]'、'[叹气]'），按 MiMo 规范并入 assistant 朗读正文 */
+  inlineTag?: string;
   /** 可选单句配音指导语（拼入 MiMo user role） */
   directingHint?: string;
   /** 跳过标记：音效 / 纯标点 / 配音指导为「跳过」的行不送 TTS，仅淡色展示 */

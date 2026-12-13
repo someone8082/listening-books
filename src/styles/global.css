@@ -468,6 +468,8 @@ p {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  row-gap: 6px;
   gap: 8px;
   margin-top: 2px;
 }
@@ -1082,10 +1084,12 @@ p {
 
 .chapter-no {
   flex: 0 0 auto;
-  width: 18px;
+  min-width: 18px;
   font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
 }
 
 .chapter-item__text {
@@ -2323,7 +2327,7 @@ p {
   /* Toast 放宽，避免折孤字 */
   .toast {
     max-width: min(560px, calc(100vw - 48px));
-    left: calc(50% + 110px);
+    left: calc(50% + 124px);
     bottom: 24px;
   }
 
@@ -2333,7 +2337,7 @@ p {
 
   /* 播放甲板：对齐内容区、横向铺开 */
   .deck {
-    left: calc(50% + 110px);
+    left: calc(50% + 124px);
     bottom: 0;
     width: min(calc(100vw - 280px), 820px);
     background: var(--bg-surface);

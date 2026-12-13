@@ -36,6 +36,8 @@ export interface AnnotatedLine {
   i: number;
   speaker: string;
   tag?: string;
+  /** 句内音频标签，如 '[轻叹]'，最终并入 assistant 朗读正文 */
+  inlineTag?: string;
   hint?: string;
   skip?: boolean;
 }
@@ -141,7 +143,19 @@ export function normalizeAnnotation(
       // 未知角色名也接受（可能是新角色）；但保留「旁白」语义
       const line: AnnotatedLine = { i, speaker };
       if (typeof l.tag === 'string' && l.tag.trim()) line.tag = l.tag.trim();
-      if (typeof l.hint === 'string' && l.hint.trim()) line.hint = l.hint.trim();
+      // 句内音频标签：[inlinetag]/[inlineTag] 字段，或从 hint 中提取 [xxx] 并剥离
+      const rawHint = typeof l.hint === 'string' ? l.hint.trim() : '';
+      const directInline =
+        typeof l.inlinetag === 'string'
+          ? l.inlinetag.trim()
+          : typeof l.inlineTag === 'string'
+            ? l.inlineTag.trim()
+            : '';
+      const inlineFromHint = [...rawHint.matchAll(/\[[^\]]+\]/g)].map((m) => m[0]);
+      const inlineTag = [directInline, ...inlineFromHint].filter(Boolean).join(' ').trim();
+      if (inlineTag) line.inlineTag = inlineTag;
+      const cleanedHint = rawHint.replace(/\[[^\]]+\]/g, '').trim();
+      if (cleanedHint) line.hint = cleanedHint;
       if (l.skip === true) line.skip = true;
       byIndex.set(i, line);
     }
@@ -180,8 +194,8 @@ export function buildAnnotationMessages(input: {
     content:
       `已有角色：${known}\n\n请按行号对以下台词做归属标注：\n${numbered}\n\n` +
       `只返回形如 {"characters":[{"name":"顾念","aliases":["小念"],"gender":"female","ageGroup":"youth","voiceDescription":"清冷慵懒的年轻女声"}],` +
-      `"lines":[{"i":7,"speaker":"顾念","tag":"(哽咽)","hint":"[轻叹] 接电话，声音发颤","skip":false}]} 的 JSON；` +
-      `段首情绪用括号 (风格) 如 (慵懒)/(哽咽)，句中音频标签用方括号 [音频标签] 如 [叹气]/[轻笑]；` +
+      `"lines":[{"i":7,"speaker":"顾念","tag":"(哽咽)","inlinetag":"[轻叹]","hint":"接电话，声音发颤","skip":false}]} 的 JSON；` +
+      `tag 放段首情绪用括号 (风格) 如 (慵懒)/(哽咽)；inlinetag 放句中音频标签用方括号如 [叹气]/[轻笑]；hint 只放动作/语气（不要含标签）；` +
       `行号 i 必须来自上面列表；${directingRule}`,
   };
   return [system, user];

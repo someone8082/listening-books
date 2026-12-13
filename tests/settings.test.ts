@@ -159,3 +159,25 @@ describe('saveSettings', () => {
     expect(loadSettings().theme).toBe('light');
   });
 });
+
+describe('MiMo LLM 旧预设迁移', () => {
+  it('官方端点下旧模型 mimo-v2 迁移为 mimo-v2.6-flash', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: { provider: 'mimo', apiKey: 'x', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2' },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('mimo-v2.6-flash');
+  });
+
+  it('非官方自定义模型名保持不变', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: { provider: 'custom', apiKey: 'x', baseUrl: 'https://my-llm.example/v1', model: 'my-model' },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('my-model');
+  });
+});

@@ -11,6 +11,7 @@ import type {
   Chapter,
   CloneSceneMode,
   ClonedVoice,
+  MimoSettings,
   ScriptLine,
   TtsEngine,
 } from '../types/models';
@@ -276,7 +277,7 @@ function stopTicker(): void {
   ticker = null;
 }
 
-function engineToMode(engine: TtsEngine): MimoMode | null {
+export function engineToMode(engine: TtsEngine): MimoMode | null {
   if (engine === 'mimo_clone') return 'mimo_clone';
   if (engine === 'mimo_design') return 'mimo_design';
   if (engine === 'mimo_preset') return 'mimo_preset';
@@ -285,6 +286,7 @@ function engineToMode(engine: TtsEngine): MimoMode | null {
 
 interface SynthesizeOptions {
   priority?: 'realtime' | 'batch' | 'preview' | 'prefetch';
+  settings?: MimoSettings;
   onRateLimitCooldown?: (waitSec: number, attempt: number) => void;
 }
 
@@ -308,6 +310,7 @@ function synthesizeLine(
         mode,
         text: line.text,
         styleTag: line.styleTag,
+        inlineTag: line.inlineTag,
         roleStyle: plan.roleStyle,
         directingHint: plan.directingHint,
         clonedVoice: plan.clonedVoice,
@@ -318,7 +321,7 @@ function synthesizeLine(
         onRateLimitCooldown: options.onRateLimitCooldown,
         signal,
       },
-      loadSettings().mimo,
+      options.settings ?? loadSettings().mimo,
     )
     .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
 }
@@ -356,7 +359,7 @@ function synthesizeSegmentText(
         onRateLimitCooldown: options.onRateLimitCooldown,
         signal,
       },
-      loadSettings().mimo,
+      options.settings ?? loadSettings().mimo,
     )
     .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
 }
@@ -396,16 +399,18 @@ function requestSegmentSynthesis(
  * 把当前章节按「同说话人 + 同解析音色 + 无独立标签」合并成段，并返回每行解析出的配音计划。
  * 每次开播前重算（O(lines)），音色绑定变化后立即生效，无需重建解析结果。
  */
-function planChapterSegments(): { segments: LineSegment[]; plans: VoicePlan[] } {
-  const snapshot = playerEngine.getSnapshot();
-  const plans = snapshot.lines.map((l) => voiceResolver(l));
-  const keyOf = (_line: ScriptLine, i: number): string => {
+export function planChapterSegments(
+  lines: readonly ScriptLine[] = playerEngine.getSnapshot().lines,
+  resolveVoice: VoiceResolver = voiceResolver,
+): { segments: LineSegment[]; plans: VoicePlan[] } {
+  const plans = lines.map(resolveVoice);
+  const keyOf = (line: ScriptLine, i: number): string => {
     const plan = plans[i];
-    if (_line.skip) return ''; // 跳过行不参与合并
+    if (line.skip) return ''; // 跳过行不参与合并
     if (!engineToMode(plan.engine)) return ''; // 离线音色不合并
     return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
   };
-  const segments = coalesceLines(snapshot.lines, keyOf, { maxChars: SEGMENT_MAX_CHARS });
+  const segments = coalesceLines(lines, keyOf, { maxChars: SEGMENT_MAX_CHARS });
   return { segments, plans };
 }
 
@@ -558,14 +563,7 @@ function schedulePrefetch(fromLineIndex: number): void {
 
 /** 导出用：把章节按段规划（与播放一致的合并规则） */
 export function planChapterExportSegments(chapter: Chapter): LineSegment[] {
-  const plans = chapter.lines.map((l) => voiceResolver(l));
-  const keyOf = (_line: ScriptLine, i: number): string => {
-    const plan = plans[i];
-    if (_line.skip) return '';
-    if (!engineToMode(plan.engine)) return '';
-    return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
-  };
-  return coalesceLines(chapter.lines, keyOf, { maxChars: SEGMENT_MAX_CHARS });
+  return planChapterSegments(chapter.lines).segments;
 }
 
 /** 导出用：取一段音频（缓存优先，未命中现合成并回写），走 batch 冷却策略 */
@@ -579,26 +577,39 @@ export async function synthesizeSegmentAudio(
   if (!mode) {
     throw new Error('当前离线音色无法导出音频，请先为角色绑定 MiMo 克隆 / 预置音色');
   }
+  const result = await cacheSegmentAudio(plan, segment, signal, { onRateLimitCooldown });
+  if (!result.cached) return { ...result.audio, cached: false };
+  const bytes = new Uint8Array(await result.entry.blob.arrayBuffer());
+  return { bytes, mimeType: result.entry.mimeType as 'audio/mpeg' | 'audio/wav', cached: true };
+}
+
+/** 批量任务共用：已缓存时只取记录，只有导出才需读取音频字节。 */
+export async function cacheSegmentAudio(
+  plan: VoicePlan,
+  segment: LineSegment,
+  signal: AbortSignal,
+  options: Pick<SynthesizeOptions, 'onRateLimitCooldown' | 'settings'> = {},
+) {
   const multi = segment.lines.length > 1;
   const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
 
+  signal.throwIfAborted();
   const hit = await getCachedAudio(key);
-  if (hit) {
-    const bytes = new Uint8Array(await hit.blob.arrayBuffer());
-    return { bytes, mimeType: hit.mimeType as 'audio/mpeg' | 'audio/wav', cached: true };
-  }
+  signal.throwIfAborted();
+  if (hit) return { entry: hit, cached: true as const };
 
   const result = await requestSegmentSynthesis(key, plan, segment, signal, {
+    ...options,
     priority: 'batch',
-    onRateLimitCooldown,
   });
+  signal.throwIfAborted();
   await putCachedAudio({
     key,
     bookId: plan.bookId || 'unknown',
     bytes: result.bytes,
     mimeType: result.mimeType,
   });
-  return { ...result, cached: false };
+  return { audio: result, cached: false as const };
 }
 
 /** 句内进度跳转（仅音频模式，ratio ∈ [0,1]） */
