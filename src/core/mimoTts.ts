@@ -282,11 +282,21 @@ export function composeAssistantContent(
 ): string {
   const cleaned = cleanTextForTts(rawText);
   if (!cleaned) return '';
-  // 段首 (风格) 与句内 [音频标签] 都属于 assistant 正文（MiMo 规范）
-  const prefix = [styleTag?.trim(), inlineTag?.trim()].filter(Boolean).join('');
-  if (!prefix) return cleaned;
-  if (cleaned.startsWith(prefix)) return cleaned;
-  return `${prefix}${cleaned}`;
+
+  const style = styleTag?.trim() ?? '';
+  const inlineTags = (inlineTag?.match(/\[[^\]]+\]/g) ?? (inlineTag?.trim() ? [inlineTag.trim()] : []))
+    .filter((tag, index, all) => all.indexOf(tag) === index);
+
+  // 原文已自带段首风格时先剥掉，最后统一拼一份，避免 (哽咽)(哽咽)[轻叹] 这种重复
+  const body = style && cleaned.startsWith(style) ? cleaned.slice(style.length).trimStart() : cleaned;
+
+  // 正文里已有的标签不再重复插入（可能出现在段首或句中）
+  const prefix = [
+    style,
+    ...inlineTags.filter((tag) => !body.includes(tag) && !style.includes(tag)),
+  ].join('');
+
+  return prefix ? `${prefix}${body}` : body;
 }
 
 /** 构造认证请求头（可显式指定本次使用的 Key，用于多 Key 轮询） */

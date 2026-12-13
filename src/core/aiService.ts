@@ -42,6 +42,32 @@ export interface AnnotatedLine {
   skip?: boolean;
 }
 
+/**
+ * 归一化句内音频标签：拆分 `[xxx]` 并去重，保留出现顺序。
+ * 直接字段与 hint 里可能写着同一个标签，重复拼接会让 TTS 连读两次。
+ * 不含方括号的来源（AI 偶尔直接给「轻叹」）按单个标签原样保留，避免误清空。
+ */
+function collectInlineTags(sources: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  const push = (value: string): void => {
+    const tag = value.trim();
+    if (!tag || seen.has(tag)) return;
+    seen.add(tag);
+    tags.push(tag);
+  };
+
+  for (const source of sources) {
+    const trimmed = source.trim();
+    if (!trimmed) continue;
+    const bracketed = [...trimmed.matchAll(/\[[^\]]+\]/g)].map((match) => match[0]);
+    if (bracketed.length === 0) push(trimmed);
+    else bracketed.forEach(push);
+  }
+
+  return tags;
+}
+
 export interface AnnotatedCharacter {
   name: string;
   aliases?: string[];
@@ -151,8 +177,7 @@ export function normalizeAnnotation(
           : typeof l.inlineTag === 'string'
             ? l.inlineTag.trim()
             : '';
-      const inlineFromHint = [...rawHint.matchAll(/\[[^\]]+\]/g)].map((m) => m[0]);
-      const inlineTag = [directInline, ...inlineFromHint].filter(Boolean).join(' ').trim();
+      const inlineTag = collectInlineTags([directInline, rawHint]).join(' ');
       if (inlineTag) line.inlineTag = inlineTag;
       const cleanedHint = rawHint.replace(/\[[^\]]+\]/g, '').trim();
       if (cleanedHint) line.hint = cleanedHint;

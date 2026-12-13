@@ -237,6 +237,23 @@ describe('resolveVoiceForLine', () => {
     expect(hinted.styleKey).not.toBe(plain.styleKey);
   });
 
+  it('句内音频标签进入缓存键，无标签台词键保持不变', () => {
+    const base = {
+      book: makeBook(),
+      characters: [narrator, makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' })],
+      clonedVoices: voices,
+      settings: makeSettings(),
+    };
+    const plainLine = makeLine('c1');
+    const plain = resolveVoiceForLine({ ...base, line: plainLine });
+    // 无标签：与「根本没有 inlineTag 字段」完全同键，既有缓存继续命中
+    const explicitEmpty = resolveVoiceForLine({ ...base, line: { ...plainLine, inlineTag: '  ' } });
+    const tagged = resolveVoiceForLine({ ...base, line: { ...plainLine, inlineTag: '[轻叹]' } });
+
+    expect(explicitEmpty.styleKey).toBe(plain.styleKey);
+    expect(tagged.styleKey).not.toBe(plain.styleKey);
+  });
+
   it('音色默认场景 / 全局风格 / 输出格式变化都会让缓存键失效', () => {
     const character = makeCharacter({ id: 'c1', engine: 'mimo_clone', clonedVoiceId: 'v2' });
     const resolve = (settings: AppSettings, withScene = false) =>

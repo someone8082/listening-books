@@ -103,14 +103,32 @@ function hasStorage(): boolean {
  */
 const LEGACY_GLOBAL_STYLE = '自然、清晰地朗读';
 
+/**
+ * MiMo 官方端点主机名。
+ * 迁移只能命中官方地址：用户把 Base URL 改成第三方代理后，provider 仍可能是 'mimo'，
+ * 若按 provider 判断就会把别人的模型名改写掉。
+ */
+const OFFICIAL_MIMO_HOSTS = new Set(['api.xiaomimimo.com', 'token-plan-cn.xiaomimimo.com']);
+
+function isOfficialMimoEndpoint(baseUrl: string): boolean {
+  const raw = baseUrl.trim();
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    const protocolOk = url.protocol === 'https:' || url.protocol === 'http:';
+    return protocolOk && OFFICIAL_MIMO_HOSTS.has(url.hostname.toLowerCase());
+  } catch {
+    // 非法 URL / 相对路径一律视为自定义端点
+    return false;
+  }
+}
+
 function migrateSettings(settings: AppSettings): AppSettings {
   if (settings.mimo.globalStyle.trim() === LEGACY_GLOBAL_STYLE) {
     settings.mimo.globalStyle = '';
   }
-  // MiMo 官方端点下把旧预设模型 mimo-v2 精确迁移到 mimo-v2.6-flash（保留用户自定义模型名）
-  const officialMimo =
-    settings.llm.provider === 'mimo' || /xiaomimimo\.com/i.test(settings.llm.baseUrl);
-  if (officialMimo && settings.llm.model.trim() === 'mimo-v2') {
+  // 仅官方端点下把旧预设 mimo-v2 精确迁移到 mimo-v2.6-flash（自定义模型名与第三方地址保持原样）
+  if (isOfficialMimoEndpoint(settings.llm.baseUrl) && settings.llm.model.trim() === 'mimo-v2') {
     settings.llm.model = 'mimo-v2.6-flash';
   }
   return settings;

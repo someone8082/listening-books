@@ -127,7 +127,7 @@ function buildStyleKey(input: {
   line: ScriptLine;
 }): string {
   const { sceneMode, character, voice, settings, line } = input;
-  return [
+  const parts = [
     sceneMode ?? voice?.styleMode ?? 'inherit',
     voice?.defaultStyle ?? '',
     character?.voiceDescription ?? '',
@@ -136,7 +136,12 @@ function buildStyleKey(input: {
     line.directingHint ?? '',
     settings.mimo.globalStyle ?? '',
     settings.mimo.outputFormat ?? '',
-  ].join('|');
+  ];
+  // 句内音频标签会改变音频字节，必须进缓存键；
+  // 但只在非空时追加，否则无标签台词的既有缓存会全部失效。
+  const inlineTag = line.inlineTag?.trim();
+  if (inlineTag) parts.push(inlineTag);
+  return parts.join('|');
 }
 
 /** 参考音频指纹：替换录音后缓存键必须变化，否则会命中旧音色的音频 */

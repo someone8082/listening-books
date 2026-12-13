@@ -180,4 +180,39 @@ describe('MiMo LLM 旧预设迁移', () => {
     );
     expect(loadSettings().llm.model).toBe('my-model');
   });
+
+  it('provider 仍是 mimo 但地址改成第三方时，不改写模型名', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: { provider: 'mimo', apiKey: 'x', baseUrl: 'https://my-proxy.example/v1', model: 'mimo-v2' },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('mimo-v2');
+  });
+
+  it('Token Plan 官方端点同样迁移', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: {
+          provider: 'mimo',
+          apiKey: 'x',
+          baseUrl: 'https://token-plan-cn.xiaomimimo.com/v1',
+          model: 'mimo-v2',
+        },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('mimo-v2.6-flash');
+  });
+
+  it('伪造的相似域名（xiaomimimo.com.evil.com）不迁移', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: { provider: 'mimo', apiKey: 'x', baseUrl: 'https://xiaomimimo.com.evil.com/v1', model: 'mimo-v2' },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('mimo-v2');
+  });
 });
