@@ -94,6 +94,7 @@ public final class IdleCacheController {
         WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME);
         IdleCacheWorker.abortActiveConnection();
         IdleCacheNotifier.cancel(context);
+        IdleCacheForegroundService.stop(context);
     }
 
     /** 当前原生 Worker 正在合成的段级缓存键（无则 null），供播放端交接去重。 */
@@ -119,6 +120,8 @@ public final class IdleCacheController {
         }
         if (outcome.shouldScheduleWorker) {
             scheduleWork(context, true);
+            // 前台点「开始 / 继续」：直启前台服务持有 dataSync 前台资格，避免后台 setForegroundAsync 被系统限制
+            IdleCacheForegroundService.start(context);
         }
         return outcome;
     }
@@ -144,6 +147,7 @@ public final class IdleCacheController {
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONObject snapshot = store.resume(optionalMimo, optionalVoices);
         scheduleWork(context, true);
+        IdleCacheForegroundService.start(context);
         return snapshot;
     }
 
@@ -154,6 +158,7 @@ public final class IdleCacheController {
     ) throws IOException {
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONObject snapshot = store.manualStop(optionalBookId);
+        IdleCacheDiagnostics.record(context, "manual_stop", optionalBookId);
         if (optionalBookId == null || optionalBookId.isEmpty() || snapshot == null || snapshot.optBoolean("manualStopped", false)) {
             cancelWork(context);
         }

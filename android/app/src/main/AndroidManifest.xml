@@ -48,6 +48,13 @@
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
 
+        <!-- 第二批 P0：前景直启的闲时缓存前台服务（持有 dataSync 前台资格，避免后台 setForegroundAsync 被限制） -->
+        <service
+            android:name=".idlecache.IdleCacheForegroundService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- 通知栏「停止缓存」动作接收器（仅应用内部可见，与应用内停止共享同一持久状态） -->
         <receiver
             android:name=".idlecache.IdleCacheActionReceiver"

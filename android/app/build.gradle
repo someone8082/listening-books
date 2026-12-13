@@ -63,6 +63,11 @@ android {
         unitTests {
             includeAndroidResources = true
             returnDefaultValues = true
+            all {
+                testLogging {
+                    events "passed", "skipped", "failed"
+                }
+            }
         }
     }
 }

@@ -112,6 +112,13 @@ export interface NativeAudioStatsResult {
   sizeBytes: number;
 }
 
+export interface NativeIdleCacheDiagnostics {
+  events: Array<{ at: number; event: string; detail?: string }>;
+  state: NativeIdleCacheStateSnapshot | null;
+  batteryOptimizationIgnored: boolean;
+  notificationPermission: NotificationPermissionState;
+}
+
 export interface NativeIdleCacheBridge {
   getNotificationPermissionStatus(): Promise<{ state: NotificationPermissionState }>;
   requestNotificationPermission(): Promise<{ state: NotificationPermissionState }>;
@@ -146,6 +153,13 @@ export interface NativeIdleCacheBridge {
   addNotificationPermissionListener?(
     listener: (state: NotificationPermissionState) => void,
   ): Promise<() => Promise<void> | void>;
+  /** 原生诊断（脱敏事件环 + state 摘要 + 电池优化态 + 通知权限态）。 */
+  getDiagnostics?(): Promise<NativeIdleCacheDiagnostics>;
+  getBatteryOptimizationStatus?(): Promise<{ ignoring: boolean }>;
+  /** 打开应用详情设置（引导改省电策略）。 */
+  openAppSettings?(): Promise<void>;
+  /** 消费一次「点通知打开缓存面板」动作。 */
+  consumePendingOpenAction?(): Promise<{ open: boolean; bookId: string | null }>;
 }
 
 interface CapacitorIdleCachePlugin {
@@ -181,6 +195,10 @@ interface CapacitorIdleCachePlugin {
   getCacheStats(options: { bookId?: string }): Promise<NativeAudioStatsResult>;
   getInFlightCacheKey(): Promise<{ cacheKey: string | null }>;
   openAppNotificationSettings(): Promise<void>;
+  getDiagnostics(): Promise<NativeIdleCacheDiagnostics>;
+  getBatteryOptimizationStatus(): Promise<{ ignoring: boolean }>;
+  openAppSettings(): Promise<void>;
+  consumePendingOpenAction(): Promise<{ open: boolean; bookId: string | null }>;
 }
 
 interface CapacitorAndroidGlobal {
@@ -243,6 +261,10 @@ function createAndroidBridge(): NativeIdleCacheBridge {
       });
       return () => handle.remove();
     },
+    getDiagnostics: () => holder.plugin.getDiagnostics(),
+    getBatteryOptimizationStatus: () => holder.plugin.getBatteryOptimizationStatus(),
+    openAppSettings: () => holder.plugin.openAppSettings(),
+    consumePendingOpenAction: () => holder.plugin.consumePendingOpenAction(),
   };
 }
 

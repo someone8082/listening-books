@@ -107,6 +107,25 @@ jobs:
           chmod +x ./gradlew
           ./gradlew testDebugUnitTest --no-daemon --stacktrace
 
+      - name: Assert Android unit test counts
+        working-directory: android
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET, sys
+          files = glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
+          total = failures = errors = skipped = 0
+          for f in files:
+              r = ET.parse(f).getroot()
+              total += int(r.get('tests', 0))
+              failures += int(r.get('failures', 0))
+              errors += int(r.get('errors', 0))
+              skipped += int(r.get('skipped', 0))
+          print(f"robolectric tests={total} failures={failures} errors={errors} skipped={skipped} files={len(files)}")
+          if len(files) == 0 or total < 7 or skipped != 0 or failures != 0 or errors != 0:
+              print("::error::Android 单测不足 7 条或存在跳过/失败")
+              sys.exit(1)
+          PY
+
       - name: Build debug and side-by-side preview APKs
         working-directory: android
         env:
@@ -230,6 +249,27 @@ jobs:
             fi
             if ! echo "$EXP_LINE" | grep -Eqi '(=|\))(0x0|false)[[:space:]]*$'; then
               echo "::error::IdleCacheActionReceiver 必须 exported=false（当前不是明确的 false）"
+              exit 1
+            fi
+            # 第二批 P0：前景直启的缓存前台服务必须 exported=false / stopWithTask=false / dataSync
+            FGS_SVC=$(printf '%s\n' "$MANIFEST" | perl -0ne 'for $r (split /E: /) { if ($r =~ /IdleCacheForegroundService/) { print "E: $r"; last } }')
+            if [ -z "$FGS_SVC" ]; then
+              echo "::error::合并清单缺少 IdleCacheForegroundService"
+              exit 1
+            fi
+            if ! echo "$FGS_SVC" | grep -q "foregroundServiceType" \
+               || ! echo "$FGS_SVC" | grep -Eqi 'dataSync|(=|\))(0x0*1|1)[[:space:]]*$'; then
+              echo "::error::IdleCacheForegroundService foregroundServiceType 必须为 dataSync"
+              exit 1
+            fi
+            FGS_EXP_LINE=$(printf '%s\n' "$FGS_SVC" | grep -m1 'android:exported')
+            if [ -z "$FGS_EXP_LINE" ] || ! echo "$FGS_EXP_LINE" | grep -Eqi '(=|\))(0x0|false)[[:space:]]*$'; then
+              echo "::error::IdleCacheForegroundService 必须 exported=false"
+              exit 1
+            fi
+            FGS_SWT_LINE=$(printf '%s\n' "$FGS_SVC" | grep -m1 'android:stopWithTask')
+            if [ -z "$FGS_SWT_LINE" ] || ! echo "$FGS_SWT_LINE" | grep -Eqi '(=|\))(0x0|false)[[:space:]]*$'; then
+              echo "::error::IdleCacheForegroundService 必须 stopWithTask=false"
               exit 1
             fi
             echo "--- 备份相关属性 ---"

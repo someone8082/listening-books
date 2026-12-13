@@ -173,6 +173,7 @@ public final class IdleCacheWorker extends Worker {
                 }
 
                 // 不可自动重试的配置/鉴权错误：落盘 retry_wait 等待用户修正设置后手动点「重试继续」
+                IdleCacheDiagnostics.record(appContext, "segment.err", outcome.message);
                 try {
                     store.markRetryWait(outcome.message);
                 } catch (IOException ignored) {
@@ -199,9 +200,12 @@ public final class IdleCacheWorker extends Worker {
             return false;
         } catch (ExecutionException | RuntimeException e) {
             Throwable root = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
-            String msg = isForegroundServiceRestriction(root)
-                ? "受系统后台前台服务限制，已保存当前进度；打开应用点击「重试继续」即可只补缺段。"
-                : "无法启动前台缓存服务，已保存当前进度；打开应用点击「重试继续」即可只补缺段。";
+            if (isForegroundServiceRestriction(root)) {
+                // P0：后台无法启动 FGS 时不再 Result.success() 杀死队列，降级为无 FGS 在系统允许窗口内继续补段
+                IdleCacheDiagnostics.record(appContext, "worker.fgs_fallback", "degraded_no_fgs");
+                return true;
+            }
+            String msg = "无法启动前台缓存服务，已保存当前进度；打开应用点击「重试继续」即可只补缺段。";
             try {
                 store.markRetryWait(msg);
             } catch (IOException ignored) {
@@ -258,6 +262,7 @@ public final class IdleCacheWorker extends Worker {
         int reason = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             ? getStopReason()
             : WorkInfo.STOP_REASON_UNKNOWN;
+        IdleCacheDiagnostics.record(appContext, "worker.stop", "reason=" + reason);
         if (reason == WorkInfo.STOP_REASON_FOREGROUND_SERVICE_TIMEOUT) {
             try {
                 store.markRetryWait(

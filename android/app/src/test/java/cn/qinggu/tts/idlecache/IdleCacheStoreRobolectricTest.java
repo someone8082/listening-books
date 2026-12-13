@@ -193,6 +193,16 @@ public class IdleCacheStoreRobolectricTest {
         }
     }
 
+    @Test
+    public void diagnosticsRingKeepsAtMostForty() {
+        for (int i = 0; i < 45; i++) {
+            IdleCacheDiagnostics.record(context, "evt" + i, "detail-" + i);
+        }
+        JSONArray arr = IdleCacheDiagnostics.snapshot(context);
+        assertTrue("诊断环应最多保留 40 条", arr.length() <= 40);
+        assertTrue("诊断事件应被记录", arr.length() >= 1);
+    }
+
     // ---- helpers ----
 
     private JSONObject mimo(String baseUrl, String apiKey) throws Exception {

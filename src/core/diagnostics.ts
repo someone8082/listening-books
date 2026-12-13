@@ -8,6 +8,7 @@
  */
 
 import { formatAppBuildLabel } from './buildInfo';
+import { getNativeIdleCacheBridge } from './nativeIdleCache';
 
 export type DiagLevel = 'info' | 'warn' | 'error';
 
@@ -139,6 +140,35 @@ export function formatDiagnostics(): string {
     lines.push(`[${stamp(entry.at)}] ${entry.level.toUpperCase()} ${maskPatterns(entry.event)}${detail}`);
   }
   return maskPatterns(`${lines.join('\n')}\n`);
+}
+
+/**
+ * 异步版：在 Web 诊断文本后附加**原生脱敏诊断段**（事件环 + state 摘要 + 电池优化态 + 通知权限态），
+ * 让重启后导出不再为空。原生不可用时退回纯 Web 诊断。
+ */
+export async function formatDiagnosticsAsync(): Promise<string> {
+  const base = formatDiagnostics();
+  try {
+    const bridge = getNativeIdleCacheBridge();
+    const native = bridge?.getDiagnostics ? await bridge.getDiagnostics() : null;
+    if (!native) return base;
+    const nativeLines = [
+      '',
+      '# 原生诊断（已脱敏）',
+      `电池优化放行：${native.batteryOptimizationIgnored ? '是' : '否'}`,
+      `通知权限：${native.notificationPermission}`,
+      '原生事件（最近最多 40 条）：',
+    ];
+    for (const ev of native.events ?? []) {
+      nativeLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
+    }
+    if (native.state) {
+      nativeLines.push(`state 摘要：${maskPatterns(JSON.stringify(native.state))}`);
+    }
+    return maskPatterns(`${base}${nativeLines.join('\n')}\n`);
+  } catch {
+    return base;
+  }
 }
 
 let installed = false;

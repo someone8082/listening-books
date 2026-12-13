@@ -534,6 +534,39 @@ export async function requestIdleCacheNotificationPermission(): Promise<void> {
   }
 }
 
+/** 是否已把本应用加入电池优化白名单（小米/HyperOS 建议设为「无限制」，否则划掉最近任务易被强杀）。 */
+export async function getIdleCacheBatteryOptimizationIgnored(): Promise<boolean> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.getBatteryOptimizationStatus) return true;
+  try {
+    return (await bridge.getBatteryOptimizationStatus()).ignoring;
+  } catch {
+    return true;
+  }
+}
+
+/** 打开应用详情设置（引导改省电策略；不申请忽略电池优化权限）。 */
+export async function openIdleCacheAppSettings(): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.openAppSettings) return;
+  try {
+    await bridge.openAppSettings();
+  } catch {
+    // 打不开设置时忽略
+  }
+}
+
+/** 消费一次「点通知打开缓存面板」动作（含目标 bookId）。 */
+export async function consumeIdleCacheOpenAction(): Promise<{ open: boolean; bookId: string | null }> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.consumePendingOpenAction) return { open: false, bookId: null };
+  try {
+    return await bridge.consumePendingOpenAction();
+  } catch {
+    return { open: false, bookId: null };
+  }
+}
+
 async function collectPreCachedKeys(input: IdleCacheInput): Promise<Set<string>> {
   const allKeys = new Set<string>();
   for (const chapter of input.chapters) {

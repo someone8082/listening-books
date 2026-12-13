@@ -24,6 +24,7 @@ import {
 import { bytesToBase64 } from '../src/core/voiceRecorder';
 import {
   buildNativeEnqueuePayload,
+  consumeIdleCacheOpenAction,
   idleCacheNotificationDeniedStore,
   idleCacheNotificationPermissionStore,
   idleCacheProgress,
@@ -37,6 +38,7 @@ import {
   voiceContentRef,
   type IdleCacheInput,
 } from '../src/state/idleCache';
+import { formatDiagnosticsAsync } from '../src/core/diagnostics';
 import {
   computeSegmentCacheKey,
   planChapterExportSegments,
@@ -470,6 +472,29 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     fake.emitPermission('granted');
     expect(idleCacheNotificationPermissionStore.get()).toBe('granted');
     expect(idleCacheNotificationDeniedStore.get()).toBe(false);
+  });
+
+  it('原生诊断导出含事件且脱敏；点通知打开动作可消费', async () => {
+    const fake = makeFakeNativeBridge();
+    (fake.bridge as { getDiagnostics?: unknown }).getDiagnostics = async () => ({
+      events: [{ at: 1, event: 'service.start', detail: 'apiKey=SECRET-ABC-123' }],
+      state: null,
+      batteryOptimizationIgnored: false,
+      notificationPermission: 'rationale' as const,
+    });
+    (fake.bridge as { consumePendingOpenAction?: unknown }).consumePendingOpenAction = async () => ({
+      open: true,
+      bookId: 'book-x',
+    });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+
+    const action = await consumeIdleCacheOpenAction();
+    expect(action).toEqual({ open: true, bookId: 'book-x' });
+
+    const text = await formatDiagnosticsAsync();
+    expect(text).toContain('原生诊断');
+    expect(text).toContain('service.start');
+    expect(text).not.toContain('SECRET-ABC-123'); // apiKey 值必须被脱敏
   });
 
   it('原生后台缓存的旁白与对白在断网（零网络请求）下直接被播放器与导出链路命中，按书清理同步删除原生文件', async () => {

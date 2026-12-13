@@ -9,7 +9,9 @@ import {
   idleCacheNotificationDeniedStore,
   idleCacheNotificationPermissionStore,
   idleCacheProgress,
+  getIdleCacheBatteryOptimizationIgnored,
   loadPersistedIdleQueue,
+  openIdleCacheAppSettings,
   openIdleCacheNotificationSettings,
   pauseIdleCache,
   requestIdleCacheNotificationPermission,
@@ -61,6 +63,7 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
   const [progress, setProgress] = useState(idleCacheProgress.get);
   const [notificationDenied, setNotificationDenied] = useState(idleCacheNotificationDeniedStore.get);
   const [notifPermission, setNotifPermission] = useState(idleCacheNotificationPermissionStore.get);
+  const [batteryIgnored, setBatteryIgnored] = useState(true);
   const [showResult, setShowResult] = useState(
     () =>
       progress?.status === 'running' ||
@@ -87,6 +90,9 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     const syncPerm = (): void => setNotifPermission(idleCacheNotificationPermissionStore.get());
     const unsubPerm = idleCacheNotificationPermissionStore.subscribe(syncPerm);
     syncPerm();
+    if (isNativeIdleCacheAvailable()) {
+      void getIdleCacheBatteryOptimizationIgnored().then(setBatteryIgnored);
+    }
     void syncIdleCacheFromNative();
     return () => {
       unsubscribe();
@@ -428,6 +434,14 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
                     去系统设置开启通知
                   </button>
                 )}
+              </div>
+            ) : null}
+            {batteryIgnored === false && isNativeIdleCacheAvailable() ? (
+              <div class="field__hint" role="status">
+                <span>小米/HyperOS 建议把本应用「省电策略」设为「无限制」，否则划掉最近任务可能被系统强杀、缓存中断。</span>
+                <button type="button" class="btn btn--ghost btn--sm" onClick={() => void openIdleCacheAppSettings()}>
+                  去应用设置
+                </button>
               </div>
             ) : null}
             {recoverableChapters.length > 0 ? (

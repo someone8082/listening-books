@@ -8,10 +8,12 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Base64;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationManagerCompat;
+import cn.qinggu.tts.MainActivity;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -195,6 +197,66 @@ public final class IdleCacheNativePlugin extends Plugin {
             return "rationale";
         }
         return asked ? "permanently_denied" : "prompt";
+    }
+
+    /** 原生诊断：脱敏事件环（最近 40 条）+ 当前 state 脱敏摘要 + 电池优化放行态 + 通知权限态。 */
+    @PluginMethod
+    public void getDiagnostics(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("events", IdleCacheDiagnostics.snapshot(getContext()));
+        try {
+            JSONObject snap = IdleCacheStore.getInstance(getContext()).getSnapshot();
+            ret.put("state", snap != null ? JSObject.fromJSONObject(snap) : JSONObject.NULL);
+        } catch (Exception e) {
+            ret.put("state", JSONObject.NULL);
+        }
+        ret.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizations());
+        ret.put("notificationPermission", computeNotificationPermissionState());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getBatteryOptimizationStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ignoring", isIgnoringBatteryOptimizations());
+        call.resolve(ret);
+    }
+
+    /** 打开应用详情设置（只读引导用户改省电策略；不申请任何忽略电池优化权限）。 */
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.fromParts("package", getContext().getPackageName(), null));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            call.resolve();
+        } catch (RuntimeException e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "无法打开应用设置", e);
+        }
+    }
+
+    /** 前端消费一次「点通知打开缓存面板」动作。 */
+    @PluginMethod
+    public void consumePendingOpenAction(PluginCall call) {
+        JSObject ret = new JSObject();
+        boolean open = MainActivity.consumePendingOpenIdleCache();
+        String bookId = MainActivity.consumePendingIdleCacheBookId();
+        ret.put("open", open);
+        ret.put("bookId", bookId != null ? bookId : JSONObject.NULL);
+        call.resolve(ret);
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+                return pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+        return true;
     }
 
     @PluginMethod

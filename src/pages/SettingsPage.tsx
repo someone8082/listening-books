@@ -11,7 +11,7 @@ import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
 import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
 import { formatAppBuildLabel } from '../core/buildInfo';
-import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics';
+import { formatDiagnosticsAsync, getDiagnostics, logDiag } from '../core/diagnostics';
 import { shareTextFile } from '../core/nativeExport';
 import { joinEndpoint } from '../core/httpClient';
 import { testLlmConnection } from '../core/aiService';
@@ -321,7 +321,7 @@ export function SettingsPage() {
 
   /** 导出诊断日志（已脱敏）：原生端拉起分享面板，Web 端直接下载 */
   const exportDiagnostics = async (): Promise<void> => {
-    const text = formatDiagnostics();
+    const text = await formatDiagnosticsAsync();
     const now = new Date();
     const pad = (n: number): string => String(n).padStart(2, '0');
     const stampText =
