@@ -290,7 +290,7 @@ let session: ActiveSession | null = null;
 let nativeListenerCleanup: (() => Promise<void> | void) | null = null;
 let nativePlayerWatcherCleanup: (() => void) | null = null;
 let nativeListenerBound = false;
-let notificationPromptedOnce = false;
+let nativePermissionCleanup: (() => Promise<void> | void) | null = null;
 let nativeBridgeInitialized = false;
 
 function toNativeMimoConfig(settings: AppSettings['mimo']): NativeIdleCacheMimoConfig {
@@ -458,6 +458,15 @@ async function ensureNativeListeners(): Promise<void> {
       nativeListenerBound = false;
     }
   }
+  if (!nativePermissionCleanup && bridge.addNotificationPermissionListener) {
+    try {
+      nativePermissionCleanup = await bridge.addNotificationPermissionListener((state) => {
+        idleCacheNotificationDeniedStore.set(state === 'denied' || state === 'permanently_denied');
+      });
+    } catch {
+      nativePermissionCleanup = null;
+    }
+  }
   if (!nativePlayerWatcherCleanup) {
     nativePlayerWatcherCleanup = playerEngine.subscribe((snap) => {
       const current = idleCacheProgress.get();
@@ -487,10 +496,21 @@ export async function syncIdleCacheFromNative(): Promise<IdleCacheProgress | nul
       bridge.getState(),
       bridge.getNotificationPermissionStatus().catch(() => ({ state: 'granted' as const })),
     ]);
-    idleCacheNotificationDeniedStore.set(perm.state === 'denied');
+    idleCacheNotificationDeniedStore.set(perm.state === 'denied' || perm.state === 'permanently_denied');
     return applyNativeSnapshot(state, { fromInit: isFirstInit });
   } catch {
     return idleCacheProgress.get();
+  }
+}
+
+/** 打开系统通知设置（拒绝后的恢复入口）；非原生/不支持时安全 no-op。 */
+export async function openIdleCacheNotificationSettings(): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.openAppNotificationSettings) return;
+  try {
+    await bridge.openAppNotificationSettings();
+  } catch {
+    // 打不开系统设置时忽略，不影响缓存运行
   }
 }
 
@@ -1054,12 +1074,15 @@ export async function startIdleCacheAsync(input: IdleCacheInput): Promise<Append
   // Android 13+ 首次开启后台缓存时按需申请 POST_NOTIFICATIONS；即使被拒绝，服务仍可启动且应用内保留停止入口
   try {
     const perm = await bridge.getNotificationPermissionStatus();
-    if (perm.state === 'prompt' && !notificationPromptedOnce) {
-      notificationPromptedOnce = true;
+    if (perm.state === 'granted') {
+      idleCacheNotificationDeniedStore.set(false);
+    } else if (perm.state === 'prompt' || perm.state === 'rationale') {
+      // 仅在可询问时请求一次；结果非 granted 即视为未开（不阻断缓存，应用内仍可停止）
       const requested = await bridge.requestNotificationPermission();
-      idleCacheNotificationDeniedStore.set(requested.state === 'denied');
+      idleCacheNotificationDeniedStore.set(requested.state !== 'granted');
     } else {
-      idleCacheNotificationDeniedStore.set(perm.state === 'denied');
+      // denied / permanently_denied：不再请求，避免循环弹窗；用户可通过「去系统设置」恢复
+      idleCacheNotificationDeniedStore.set(true);
     }
   } catch {
     // 通知权限查询/申请异常不阻断启动后台缓存服务
@@ -1122,7 +1145,10 @@ export function resetIdleCacheForTest(): void {
     nativePlayerWatcherCleanup = null;
   }
   nativeListenerBound = false;
-  notificationPromptedOnce = false;
+  if (nativePermissionCleanup) {
+    void nativePermissionCleanup();
+    nativePermissionCleanup = null;
+  }
   nativeBridgeInitialized = false;
   idleCacheNotificationDeniedStore.set(false);
   savePersistedIdleQueue(null);

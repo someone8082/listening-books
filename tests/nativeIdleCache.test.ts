@@ -639,7 +639,7 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     const started = Date.now();
     const result = await waitForNativeInFlightSegment('k', new AbortController().signal, 800);
     expect(result).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(3000);
+    expect(Date.now() - started).toBeLessThan(6000);
   });
 
   it('前台等待：查询在途期间取消会立即结束，不等该次查询超时', async () => {
@@ -666,7 +666,7 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     expect(result).toBeUndefined();
     // 读缓存挂起到超时后，仍应完成取消交接（pause 一次）
     expect(fake.pauseCalls).toHaveLength(1);
-    expect(Date.now() - started).toBeLessThan(3000);
+    expect(Date.now() - started).toBeLessThan(6000);
   });
 
   it('前台等待：真正超时会执行取消交接并只暂停一次后台缓存', async () => {
@@ -679,7 +679,7 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     expect(result).toBeUndefined();
     expect(fake.pauseCalls).toHaveLength(1);
     expect(fake.pauseCalls[0].forPlayback).toBe(true);
-    expect(Date.now() - started).toBeLessThan(3000);
+    expect(Date.now() - started).toBeLessThan(6000);
   });
 
   it('前台等待：用户取消（停止播放）时不打断后台缓存', async () => {

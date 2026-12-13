@@ -9,6 +9,7 @@ import {
   idleCacheNotificationDeniedStore,
   idleCacheProgress,
   loadPersistedIdleQueue,
+  openIdleCacheNotificationSettings,
   pauseIdleCache,
   resumeIdleCacheAsync,
   startIdleCacheAsync,
@@ -355,9 +356,16 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
               </p>
             ) : null}
             {notificationDenied && (result.nativeBackground || isNativeIdleCacheAvailable()) ? (
-              <p class="field__hint" role="status">
-                未开启通知权限，后台缓存仍可运行；如需停止任务，请直接点击下方「停止缓存」。
-              </p>
+              <div class="field__hint" role="status">
+                <span>未开启通知权限，后台缓存仍可运行；如需停止任务，请直接点击下方「停止缓存」。</span>
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  onClick={() => void openIdleCacheNotificationSettings()}
+                >
+                  去系统设置开启通知
+                </button>
+              </div>
             ) : null}
             {result.message ? <p role="status">{result.message}</p> : null}
 
@@ -395,6 +403,18 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
                 ? '按当前配音配置通过 Android 后台服务串行合成 MiMo 音频并逐段落盘。划掉最近任务后系统允许时继续；中途可随时追加章节，手动停止后保持停止。'
                 : '按当前配音配置串行合成 MiMo 音频并持久化队列。缓存途中可随时追加章节；试听已缓存段时自动暂停并保留待办。'}
             </p>
+            {notificationDenied && isNativeIdleCacheAvailable() ? (
+              <div class="field__hint" role="status">
+                <span>未开启通知权限，开始后仍会后台缓存且可随时停止。</span>
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  onClick={() => void openIdleCacheNotificationSettings()}
+                >
+                  去系统设置开启通知
+                </button>
+              </div>
+            ) : null}
             {recoverableChapters.length > 0 ? (
               <div class="cooldown-banner" role="status">
                 <span>检测到上次未完成的队列（剩余 {recoverableChapters.length} 章）</span>

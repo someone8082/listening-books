@@ -131,6 +131,13 @@ public final class IdleCacheStore {
         return instance;
     }
 
+    /** 测试用：重置单例，配合清空 files/idle_cache 后重建，从真实磁盘状态重新加载。 */
+    static void resetSingletonForTest() {
+        synchronized (IdleCacheStore.class) {
+            instance = null;
+        }
+    }
+
     private IdleCacheStore(@NonNull Context appContext) {
         this.baseDir = new File(appContext.getFilesDir(), DIR_NAME);
         this.voicesDir = new File(this.baseDir, VOICES_DIR_NAME);
@@ -456,9 +463,9 @@ public final class IdleCacheStore {
             saveVoiceRefsLocked(voices);
 
             // 逐端点绑定凭据（P1）：同一端点下允许 Key 轮换/间隔更新；换端点时旧待办必须沿用其原端点凭据
-            String endpointKey = mimo.optString("endpoint", "");
+            String endpointKey = normalizeEndpointKey(mimo.optString("endpoint", ""));
             if (endpointKey.isEmpty()) {
-                endpointKey = mimo.optString("baseUrl", "");
+                endpointKey = normalizeEndpointKey(mimo.optString("baseUrl", ""));
             }
 
             JSONObject state = appendToSameBook ? existing : new JSONObject();
@@ -475,7 +482,7 @@ public final class IdleCacheStore {
                 : "";
             if (appendToSameBook && existing != null && prevPrimaryEndpoint.isEmpty()) {
                 JSONObject legacyMimo = existing.optJSONObject("mimo");
-                String legacyEndpoint = legacyMimo != null ? legacyMimo.optString("baseUrl", "") : "";
+                String legacyEndpoint = legacyMimo != null ? normalizeEndpointKey(legacyMimo.optString("baseUrl", "")) : "";
                 if (!legacyEndpoint.isEmpty()) {
                     JSONObject legacyCfg = new JSONObject();
                     legacyCfg.put("baseUrl", legacyMimo.optString("baseUrl", ""));
@@ -809,7 +816,10 @@ public final class IdleCacheStore {
                     } catch (JSONException ignored) {
                         // ignore
                     }
+                    // 与其它终态一致：先清内存明文 Key 再落盘，落盘成功后再清理参考音频
+                    stripCredentialsLocked(state);
                     saveStateLocked(state);
+                    deleteVoiceFilesBestEffort();
                     snapshotToEmit = buildSanitizedSnapshotLocked(state);
                     task = null;
                     break;
@@ -1036,6 +1046,37 @@ public final class IdleCacheStore {
         return outcome;
     }
 
+    /**
+     * 端点归一化（去首尾空白/尾斜杠、scheme 与 host 小写、保留端口与路径），
+     * 与前端 normalizeMimoEndpoint 对齐，避免历史库 baseUrl 带尾 `/` 时多触发一次无谓的暂停确认。
+     */
+    static String normalizeEndpointKey(@Nullable String url) {
+        String trimmed = url == null ? "" : url.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        try {
+            java.net.URI uri = new java.net.URI(trimmed);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            String path = uri.getPath() == null ? "" : uri.getPath();
+            if (scheme != null && host != null) {
+                while (path.endsWith("/")) {
+                    path = path.substring(0, path.length() - 1);
+                }
+                int port = uri.getPort();
+                String hostPort = host.toLowerCase() + (port > 0 ? ":" + port : "");
+                return scheme.toLowerCase() + "://" + hostPort + path;
+            }
+        } catch (Exception ignored) {
+            // fall through to simple trim
+        }
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
+    }
+
     /** 升级兼容：把缺少 endpoint 的段回填为指定端点（旧版队列只有单一端点，回填后可按端点查凭据）。 */
     private static void backfillSegmentEndpointsLocked(@Nullable JSONObject state, @NonNull String endpoint) {
         if (state == null || endpoint.isEmpty()) {
@@ -1191,12 +1232,12 @@ public final class IdleCacheStore {
             saveVoiceRefsLocked(optionalVoices);
             String primaryEndpoint = state.optString("primaryEndpoint", "");
             String resumeEndpoint = optionalMimo != null
-                ? optionalMimo.optString("endpoint", optionalMimo.optString("baseUrl", ""))
+                ? normalizeEndpointKey(optionalMimo.optString("endpoint", optionalMimo.optString("baseUrl", "")))
                 : "";
             // 旧格式迁移：primaryEndpoint 为空且有旧 mimo → 先按【旧端点】补录配置并回填旧段，绝不使用 resumeEndpoint
             if (primaryEndpoint.isEmpty() && state.optJSONObject("mimo") != null) {
                 JSONObject legacyMimo = state.optJSONObject("mimo");
-                String legacyEndpoint = legacyMimo.optString("baseUrl", "");
+                String legacyEndpoint = normalizeEndpointKey(legacyMimo.optString("baseUrl", ""));
                 if (!legacyEndpoint.isEmpty()) {
                     try {
                         JSONObject legacyConfigs = state.optJSONObject("configs");

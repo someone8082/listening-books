@@ -101,6 +101,12 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Run Android JVM unit tests (Robolectric)
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build debug and side-by-side preview APKs
         working-directory: android
         env:

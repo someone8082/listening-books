@@ -1,8 +1,16 @@
 package cn.qinggu.tts.idlecache;
 
 import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
 import android.util.Base64;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationManagerCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -33,12 +41,13 @@ import org.json.JSONObject;
 public final class IdleCacheNativePlugin extends Plugin {
 
     private ExecutorService ioExecutor;
+    private IdleCacheStore store;
     private IdleCacheStore.StateListener stateListener;
 
     @Override
     public void load() {
         ioExecutor = Executors.newSingleThreadExecutor();
-        stateListener = snapshot -> {
+        final IdleCacheStore.StateListener listener = snapshot -> {
             JSObject payload = new JSObject();
             if (snapshot != null) {
                 try {
@@ -51,13 +60,27 @@ public final class IdleCacheNativePlugin extends Plugin {
             }
             notifyListeners("stateChange", payload);
         };
-        // 延后到后台单线程再触盘/建目录，避免在 load()（主线程）构造 Store 时同步 mkdirs 触发 StrictMode/ANR
-        ioExecutor.execute(() -> IdleCacheStore.getInstance(getContext()).addListener(stateListener));
+        this.stateListener = listener;
+        // 延后到后台单线程再触盘/建目录，避免 load()（主线程）构造 Store 时同步 mkdirs 触发 StrictMode/ANR；
+        // 若极速 handleOnDestroy 已把监听置空/替换，则不再注册，避免注册 null/已销毁监听
+        ioExecutor.execute(() -> {
+            if (stateListener != listener) {
+                return;
+            }
+            IdleCacheStore s = IdleCacheStore.getInstance(getContext());
+            store = s;
+            s.addListener(listener);
+        });
     }
 
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        // 权限状态在主线程读取（涉及 Activity 查询），从系统设置返回后即时刷新并推送给前端
+        final String permState = computeNotificationPermissionState();
+        JSObject perm = new JSObject();
+        perm.put("state", permState);
+        notifyListeners("notificationPermissionChange", perm);
         if (ioExecutor == null || ioExecutor.isShutdown()) {
             return;
         }
@@ -71,10 +94,11 @@ public final class IdleCacheNativePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        if (stateListener != null) {
-            IdleCacheStore.getInstance(getContext()).removeListener(stateListener);
-            stateListener = null;
+        if (stateListener != null && store != null) {
+            store.removeListener(stateListener);
         }
+        stateListener = null;
+        store = null;
         if (ioExecutor != null) {
             ioExecutor.shutdownNow();
             ioExecutor = null;
@@ -85,39 +109,77 @@ public final class IdleCacheNativePlugin extends Plugin {
     @PluginMethod
     public void getNotificationPermissionStatus(PluginCall call) {
         JSObject ret = new JSObject();
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            ret.put("state", "granted");
-            call.resolve(ret);
-            return;
-        }
-        boolean granted = IdleCacheNotifier.hasPostNotificationPermission(getContext());
-        ret.put("state", granted ? "granted" : "prompt");
+        ret.put("state", computeNotificationPermissionState());
         call.resolve(ret);
     }
 
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            || IdleCacheNotifier.hasPostNotificationPermission(getContext())) {
             JSObject ret = new JSObject();
-            ret.put("state", "granted");
+            ret.put("state", computeNotificationPermissionState());
             call.resolve(ret);
             return;
         }
-        if (IdleCacheNotifier.hasPostNotificationPermission(getContext())) {
-            JSObject ret = new JSObject();
-            ret.put("state", "granted");
-            call.resolve(ret);
-            return;
-        }
+        // 仅记录「是否已询问过」（不缓存授权结果）；系统弹窗本身不会重复打扰
+        prefs().edit().putBoolean(PREF_NOTIF_ASKED, true).apply();
         requestPermissionForAlias("notifications", call, "notificationPermissionCallback");
     }
 
     @PermissionCallback
     private void notificationPermissionCallback(PluginCall call) {
         JSObject ret = new JSObject();
-        boolean granted = IdleCacheNotifier.hasPostNotificationPermission(getContext());
-        ret.put("state", granted ? "granted" : "denied");
+        ret.put("state", computeNotificationPermissionState());
         call.resolve(ret);
+    }
+
+    /** 主动打开系统通知设置（优先应用通知设置，低于 O 回退应用详情），供「拒绝后恢复入口」使用。 */
+    @PluginMethod
+    public void openAppNotificationSettings(PluginCall call) {
+        String pkg = getContext().getPackageName();
+        Intent intent;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            intent.putExtra(Settings.EXTRA_APP_PACKAGE, pkg);
+        } else {
+            intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.fromParts("package", pkg, null));
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(intent);
+        call.resolve();
+    }
+
+    private static final String PREFS = "qinggu_idle_cache";
+    private static final String PREF_NOTIF_ASKED = "notif_asked_once";
+
+    private SharedPreferences prefs() {
+        return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /**
+     * 通知权限四态：granted / prompt / rationale / permanently_denied。
+     * 综合 checkSelfPermission、areNotificationsEnabled（通知被关也视为未开）、
+     * shouldShowRequestPermissionRationale 与「是否询问过」的持久化偏好；不缓存授权结果。
+     */
+    private String computeNotificationPermissionState() {
+        boolean enabled = NotificationManagerCompat.from(getContext()).areNotificationsEnabled();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return enabled ? "granted" : "denied";
+        }
+        boolean granted = IdleCacheNotifier.hasPostNotificationPermission(getContext());
+        if (granted) {
+            return enabled ? "granted" : "denied";
+        }
+        boolean asked = prefs().getBoolean(PREF_NOTIF_ASKED, false);
+        Activity activity = getActivity();
+        boolean rationale = activity != null
+            && ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS);
+        if (rationale) {
+            return "rationale";
+        }
+        return asked ? "permanently_denied" : "prompt";
     }
 
     @PluginMethod

@@ -33,6 +33,13 @@ public final class NativeAudioCacheStore {
 
     private static volatile NativeAudioCacheStore instance;
 
+    /** 测试用：重置单例。 */
+    static void resetSingletonForTest() {
+        synchronized (NativeAudioCacheStore.class) {
+            instance = null;
+        }
+    }
+
     private final File cacheDir;
     private final File indexFile;
     private final Object lock = new Object();

@@ -11,7 +11,12 @@ import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import type { AudioCacheEntry, AudioMimeType } from '../types/models';
 import { base64ToBytes, createAudioBlob } from './voiceRecorder';
 
-export type NotificationPermissionState = 'granted' | 'denied' | 'prompt';
+export type NotificationPermissionState =
+  | 'granted'
+  | 'denied'
+  | 'prompt'
+  | 'rationale'
+  | 'permanently_denied';
 
 export interface NativeIdleCacheSegmentPayload {
   cacheKey: string;
@@ -135,6 +140,12 @@ export interface NativeIdleCacheBridge {
   getCacheStats(bookId?: string): Promise<NativeAudioStatsResult>;
   /** 查询原生后台 Worker 当前正在合成的段级缓存键（用于播放与后台缓存交接、避免重复合成）。 */
   getInFlightCacheKey?(): Promise<{ cacheKey: string | null }>;
+  /** 打开系统通知设置（拒绝后的恢复入口）。 */
+  openAppNotificationSettings?(): Promise<void>;
+  /** 订阅系统通知权限变化（从设置返回后 handleOnResume 主动推送）。 */
+  addNotificationPermissionListener?(
+    listener: (state: NotificationPermissionState) => void,
+  ): Promise<() => Promise<void> | void>;
 }
 
 interface CapacitorIdleCachePlugin {
@@ -158,6 +169,10 @@ interface CapacitorIdleCachePlugin {
     eventName: 'stateChange',
     listenerFunc: (event: { state: NativeIdleCacheStateSnapshot | null }) => void,
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'notificationPermissionChange',
+    listenerFunc: (event: { state: NotificationPermissionState }) => void,
+  ): Promise<PluginListenerHandle>;
   hasCachedAudioBatch(options: { keys: string[] }): Promise<{ existingKeys: string[] }>;
   readCachedAudio(options: { key: string }): Promise<NativeReadAudioResult>;
   deleteCachedAudio(options: { key: string }): Promise<void>;
@@ -165,6 +180,7 @@ interface CapacitorIdleCachePlugin {
   clearAllCache(): Promise<void>;
   getCacheStats(options: { bookId?: string }): Promise<NativeAudioStatsResult>;
   getInFlightCacheKey(): Promise<{ cacheKey: string | null }>;
+  openAppNotificationSettings(): Promise<void>;
 }
 
 interface CapacitorAndroidGlobal {
@@ -220,6 +236,13 @@ function createAndroidBridge(): NativeIdleCacheBridge {
     clearAllCache: () => holder.plugin.clearAllCache(),
     getCacheStats: (bookId) => holder.plugin.getCacheStats(bookId ? { bookId } : {}),
     getInFlightCacheKey: () => holder.plugin.getInFlightCacheKey(),
+    openAppNotificationSettings: () => holder.plugin.openAppNotificationSettings(),
+    addNotificationPermissionListener: async (listener) => {
+      const handle = await holder.plugin.addListener('notificationPermissionChange', (event) => {
+        listener(event?.state ?? 'prompt');
+      });
+      return () => handle.remove();
+    },
   };
 }
 
