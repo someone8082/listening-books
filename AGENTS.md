@@ -33,6 +33,8 @@
 - **Node.js / npm**：`v22.22.2` / `10.9.7`（用于 Vite + Preact + Vitest + Capacitor 前端研发与同步）。
 - **Java**：`25.0.2`（`JAVA_HOME=E:\jdevelop\java`，注意 Android Gradle 8.x 通常要求 JDK 17/21）。
 - **Android SDK**：当前本机未检测到 `ANDROID_HOME`。**已确认方案（A）**：本机不安装 Android SDK、不改动本地 JDK，通过 Capacitor 维护 `android/` 工程并由 GitHub Actions（Ubuntu + JDK 21 + 预装 Android SDK）自动编译产出 `.apk`。
+- **Capacitor**：`8.7.1`（core / cli / android / filesystem / share）。**Capacitor 9 要求 Node ≥ 24，与本机 Node 22 基线不兼容，故锁定 8.x**；升级 Capacitor 前必须同步升级并核验 Node 运行时。
+- **Android 工程**：`android/` 由 Capacitor 生成并纳入版本库；`app/src/main/assets/public`、`capacitor.config.json`、`build/`、`*.apk` 由 `android/.gitignore` 排除，禁止提交。
 
 ---
 

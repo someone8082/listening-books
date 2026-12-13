@@ -5,7 +5,9 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Chapter } from '../types/models';
+import { logDiag } from '../core/diagnostics';
 import { buildExportAudio, buildExportFileName } from '../core/mp3Exporter';
+import { shareAudioFile } from '../core/nativeExport';
 import { planChapterExportSegments, synthesizeSegmentAudio } from '../state/player';
 
 interface ExportDialogProps {
@@ -80,15 +82,21 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
         if (aborter.signal.aborted) return;
 
         const result = buildExportAudio(chunks);
-        const blob = new Blob([new Uint8Array(result.bytes)], { type: result.mimeType });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = buildExportFileName(bookTitle, chapter.title, result.extension);
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        const fileName = buildExportFileName(bookTitle, chapter.title, result.extension);
+
+        // Android WebView 里 a[download] 不会落盘：原生端写缓存目录并拉起分享面板
+        const shared = await shareAudioFile(fileName, result.bytes);
+        if (!shared) {
+          const blob = new Blob([new Uint8Array(result.bytes)], { type: result.mimeType });
+          const url = URL.createObjectURL(blob);
+          const anchor = document.createElement('a');
+          anchor.href = url;
+          anchor.download = fileName;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        }
 
         setStatus('done');
         setMessage(
@@ -96,8 +104,10 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
         );
       } catch (error) {
         if (aborter.signal.aborted) return;
+        const message = error instanceof Error ? error.message : '导出失败';
+        logDiag('error', 'export.failed', { message, chapter: chapter.title });
         setStatus('error');
-        setMessage(error instanceof Error ? error.message : '导出失败');
+        setMessage(message);
       } finally {
         if (aborterRef.current === aborter) aborterRef.current = null;
       }

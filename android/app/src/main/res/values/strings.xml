@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">轻咕听书</string>
+    <string name="title_activity_main">轻咕听书</string>
+    <string name="package_name">app.qinggu.tts</string>
+    <string name="custom_url_scheme">app.qinggu.tts</string>
+</resources>

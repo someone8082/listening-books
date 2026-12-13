@@ -25,6 +25,7 @@ import {
 } from '../core/playerEngine';
 import { audioBackend } from '../core/audioBackend';
 import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
+import { logDiag } from '../core/diagnostics';
 import { mimoTtsClient, type MimoMode } from '../core/mimoTts';
 import {
   coalesceLines,
@@ -736,7 +737,9 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     stopRealtimeCooldown();
     playerEngine.pause();
     releaseWakeLock();
-    notify(error instanceof Error ? error.message : '语音合成失败，请重试', 'error');
+    const message = error instanceof Error ? error.message : '语音合成失败，请重试';
+    logDiag('error', 'player.speak.failed', { message, engine: plan.engine, lineIndex: snapshot.lineIndex });
+    notify(message, 'error');
   } finally {
     if (controller === aborter) {
       controller = null;

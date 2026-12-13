@@ -529,4 +529,9 @@ e:\AI_Pro\one\tts\
    - 开放「本书 → 角色与音色」（多人/单音色切换、克隆/`voicedesign`/预置三层配音绑定与试听）及书架默认克隆音色条联动；
    - 实现 `mp3Exporter.ts` 整章 ID3 剥离帧拼接导出。
 5. **阶段 3（AI 角色解析与「AI 阅读」）**：`aiService.ts` 分批角色提取、别名合并、一键智能匹配音色、当章语气补全、全书 RAG 问答与模糊人物消歧。
-6. **阶段 4（Android `.apk` 工程与交付收口）**：初始化 Capacitor `android/`（`https` scheme、`INTERNET`/`RECORD_AUDIO` 最小权限、`CapacitorHttp`、`Filesystem + Share`）、配置 `.github/workflows/build-android-apk.yml`、补齐设置页存储统计清理与脱敏运行日志。
+6. **阶段 4（Android `.apk` 工程与交付收口，工程已落地 · 待云端构建与真机验收）**：
+   - **Capacitor 8.7.1**（Node 22 基线；Capacitor 9 要求 Node ≥ 24，本机未升级运行时，故锁定 8.x）：`capacitor.config.ts`（`appId=app.qinggu.tts`、`webDir=dist`、`androidScheme=https`、`allowMixedContent=false`、`CapacitorHttp` 开启）+ `android/` 原生工程（`namespace/applicationId=app.qinggu.tts`、Manifest 仅 `INTERNET` + `RECORD_AUDIO`）。
+   - **原生导出**：`src/core/nativeExport.ts` 用 `Filesystem.writeFile(Directory.Cache)` + `Share.share()` 落盘分享；Web 端仍走 `a[download]`，插件走动态 `import()`，不进入首屏包。
+   - **CI**：`.github/workflows/build-android-apk.yml`（Node 22 + JDK 21 + Android SDK 36，`npm ci → typecheck → test → build → cap sync → gradlew assembleDebug`，产物上传 artifact）。
+   - **可观测性**：`src/core/diagnostics.ts` 环形缓冲（200 条）、设置页「导出诊断日志」，写入与导出均掩码 `apiKey`/`Authorization`/`Bearer` 并截断内联 base64 音频。
+   - **验证边界（如实注明）**：本机无 Android SDK（AGENTS 决策 A），`gradlew assembleDebug` 未在本地执行；APK 需由 GitHub Actions 首次运行产出，Android WebView 的真机行为（Filesystem/Share、麦克风权限弹窗、音频焦点）待真机验收。

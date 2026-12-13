@@ -1,0 +1,119 @@
+/**
+ * 运行诊断日志（本地环形缓冲，导出前强制脱敏）
+ *
+ * 约束（AGENTS §6.4）：
+ * - 任何 Key / Authorization / Token 字段在写入与导出时都掩码
+ * - 内联 base64 音频（data:audio/...;base64,...）截断，避免日志膨胀
+ * - 只保留本机内存中的最近 N 条，不上传、不落盘
+ */
+
+export type DiagLevel = 'info' | 'warn' | 'error';
+
+export interface DiagEntry {
+  at: number;
+  level: DiagLevel;
+  event: string;
+  detail?: unknown;
+}
+
+const MAX_ENTRIES = 200;
+const MAX_TEXT_LENGTH = 800;
+
+const SECRET_KEY = /^(api[-_]?key|authorization|auth|token|access[-_]?token|refresh[-_]?token|secret|password)$/i;
+const SECRET_VALUE = /\b(?:sk|tp)-[A-Za-z0-9._-]{4,}\b/g;
+const BEARER_VALUE = /Bearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
+const BASE64_AUDIO = /(data:audio\/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=]{16,}/gi;
+
+const entries: DiagEntry[] = [];
+
+/** 文本脱敏：Key 值、Bearer、内联 base64 音频 */
+export function maskSecrets(text: string): string {
+  const masked = text
+    .replace(BASE64_AUDIO, '$1***')
+    .replace(BEARER_VALUE, 'Bearer ***')
+    .replace(SECRET_VALUE, '***');
+  return masked.length > MAX_TEXT_LENGTH ? `${masked.slice(0, MAX_TEXT_LENGTH)}…` : masked;
+}
+
+/** 结构化脱敏：敏感键整体替换，字符串值做模式掩码 */
+export function sanitizeDetail(value: unknown, depth = 0): unknown {
+  if (depth > 5) return '[depth-limit]';
+  if (typeof value === 'string') return maskSecrets(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || value == null) return value;
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => sanitizeDetail(item, depth + 1));
+  if (typeof value === 'object') {
+    const source = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(source)) {
+      out[key] = SECRET_KEY.test(key) ? '***' : sanitizeDetail(item, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+export function logDiag(level: DiagLevel, event: string, detail?: unknown): void {
+  entries.push({
+    at: Date.now(),
+    level,
+    event: maskSecrets(event),
+    detail: detail === undefined ? undefined : sanitizeDetail(detail),
+  });
+  if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
+}
+
+export function getDiagnostics(): readonly DiagEntry[] {
+  return entries;
+}
+
+export function clearDiagnostics(): void {
+  entries.length = 0;
+}
+
+function pad(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function stamp(at: number): string {
+  const d = new Date(at);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
+    d.getMinutes(),
+  )}:${pad(d.getSeconds())}`;
+}
+
+/** 生成可分享的诊断文本（已脱敏） */
+export function formatDiagnostics(): string {
+  const lines = [
+    '# 轻咕听书 · 诊断日志（已脱敏，可安全分享）',
+    `生成时间：${stamp(Date.now())}`,
+    `平台：${typeof navigator === 'undefined' ? 'unknown' : navigator.userAgent}`,
+    `条目数：${entries.length}`,
+    '',
+  ];
+  for (const entry of entries) {
+    const detail = entry.detail === undefined ? '' : ` ${JSON.stringify(entry.detail)}`;
+    lines.push(`[${stamp(entry.at)}] ${entry.level.toUpperCase()} ${entry.event}${detail}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+let installed = false;
+
+/** 捕获未处理异常（重复调用安全），避免崩溃现场没有日志可查 */
+export function installGlobalDiagnostics(target: Window | undefined = typeof window === 'undefined' ? undefined : window): void {
+  if (installed || !target) return;
+  installed = true;
+  target.addEventListener('error', (event) => {
+    const err = (event as ErrorEvent).error;
+    logDiag('error', 'window.error', {
+      message: (event as ErrorEvent).message,
+      stack: err instanceof Error ? err.stack?.split('\n').slice(0, 3).join('\n') : undefined,
+    });
+  });
+  target.addEventListener('unhandledrejection', (event) => {
+    const reason = (event as PromiseRejectionEvent).reason;
+    logDiag('error', 'unhandledrejection', {
+      message: reason instanceof Error ? reason.message : String(reason),
+    });
+  });
+}

@@ -9,6 +9,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
+import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics';
+import { shareTextFile } from '../core/nativeExport';
 import { joinEndpoint } from '../core/httpClient';
 import { testLlmConnection } from '../core/aiService';
 import {
@@ -172,6 +174,38 @@ export function SettingsPage() {
   useEffect(() => {
     void loadStats();
   }, [clonedVoices.length]);
+
+  /** 导出诊断日志（已脱敏）：原生端拉起分享面板，Web 端直接下载 */
+  const exportDiagnostics = async (): Promise<void> => {
+    const text = formatDiagnostics();
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const stampText =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+      `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const fileName = `qinggu-tts-diagnostics-${stampText}.log`;
+    try {
+      if (await shareTextFile(fileName, text)) {
+        showToast('已打开系统分享面板', 'success');
+        return;
+      }
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      showToast('诊断日志已导出（已脱敏）', 'success');
+    } catch (error) {
+      logDiag('warn', 'diagnostics.export.failed', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      showToast('导出诊断日志失败', 'error');
+    }
+  };
 
   const stopAudioPreview = (): void => {
     abortRef.current?.abort();
@@ -1031,6 +1065,24 @@ export function SettingsPage() {
           >
             清空全部音频缓存
           </button>
+        </section>
+
+        {/* 5. 诊断与日志 */}
+        <section class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">诊断与日志</h2>
+              <p class="settings-card__sub">
+                仅保存在本机内存，导出时自动掩码 API Key / Authorization 与内联音频
+              </p>
+            </div>
+          </div>
+          <div class="input-with-btn">
+            <span class="field__hint">当前缓存 {getDiagnostics().length} 条运行记录</span>
+            <button type="button" class="btn btn--ghost btn--sm" onClick={() => void exportDiagnostics()}>
+              导出诊断日志
+            </button>
+          </div>
         </section>
       </div>
 
