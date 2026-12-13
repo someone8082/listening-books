@@ -1,0 +1,554 @@
+import 'fake-indexeddb/auto';
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearBookAudioCache,
+  getBookCacheStat,
+  getCachedAudio,
+  putCachedAudio,
+} from '../src/core/audioCache';
+import {
+  makeCharacterProfile,
+  makeNarratorCharacter,
+  resolveVoiceForLine,
+} from '../src/core/characterBinding';
+import { clearDiagnostics } from '../src/core/diagnostics';
+import { mimoTtsClient } from '../src/core/mimoTts';
+import {
+  registerNativeIdleCacheBridgeForTest,
+  type NativeIdleCacheBridge,
+  type NativeIdleCacheEnqueuePayload,
+  type NativeIdleCacheStateSnapshot,
+  type NotificationPermissionState,
+} from '../src/core/nativeIdleCache';
+import { bytesToBase64 } from '../src/core/voiceRecorder';
+import {
+  buildNativeEnqueuePayload,
+  idleCacheNotificationDeniedStore,
+  idleCacheProgress,
+  loadPersistedIdleQueue,
+  resetIdleCacheForTest,
+  resumeIdleCacheAsync,
+  startIdleCacheAsync,
+  stopIdleCache,
+  syncIdleCacheFromNative,
+  type IdleCacheInput,
+} from '../src/state/idleCache';
+import {
+  computeSegmentCacheKey,
+  planChapterExportSegments,
+  planChapterSegments,
+  playerEngine,
+  setVoiceResolver,
+  synthesizeSegmentAudio,
+} from '../src/state/player';
+import { DEFAULT_SETTINGS } from '../src/storage/settings';
+import type { Chapter, ClonedVoice } from '../src/types/models';
+
+const bookId = 'native-idle-book';
+const clonedVoice: ClonedVoice = {
+  id: 'clone-hero',
+  name: '主角克隆音',
+  gender: 'male',
+  ageGroup: 'youth',
+  tags: ['主角'],
+  defaultStyle: '',
+  mimeType: 'audio/wav',
+  base64Data: 'UklGRg==',
+  durationSec: 10,
+  sizeBytes: 4,
+  createdAt: 1,
+};
+
+const narrator = makeNarratorCharacter(bookId, { presetVoice: '白桦' });
+const hero = {
+  ...makeCharacterProfile(bookId, '乔南', 1),
+  engine: 'mimo_clone' as const,
+  clonedVoiceId: clonedVoice.id,
+};
+
+const ch1: Chapter = {
+  id: `${bookId}:0`,
+  bookId,
+  index: 0,
+  title: '第一章',
+  charCount: 22,
+  lines: [
+    { id: 'n1', index: 0, text: '暮色四合。', speakerId: narrator.id, isDialogue: false },
+    { id: 'n2', index: 1, text: '长街无声。', speakerId: narrator.id, isDialogue: false },
+    { id: 'd1', index: 2, text: '「我们出发吧。」', speakerId: hero.id, isDialogue: true },
+    { id: 'd2', index: 3, text: '「别回头。」', speakerId: hero.id, isDialogue: true },
+    { id: 's1', index: 4, text: '……', speakerId: narrator.id, isDialogue: false, skip: true },
+  ],
+};
+
+const ch2: Chapter = {
+  id: `${bookId}:1`,
+  bookId,
+  index: 1,
+  title: '第二章',
+  charCount: 10,
+  lines: [
+    { id: 'n3', index: 0, text: '夜风微凉。', speakerId: narrator.id, isDialogue: false },
+  ],
+};
+
+const baseInput: IdleCacheInput = {
+  book: {
+    id: bookId,
+    title: '原生后台缓存测试书',
+    castMode: 'multi',
+    chapterCount: 2,
+    importedAt: 0,
+    totalChars: 32,
+    lastChapterIndex: 0,
+    lastLineIndex: 0,
+    aiParsedChapters: 2,
+  },
+  chapters: [ch1, ch2],
+  characters: [narrator, hero],
+  clonedVoices: [clonedVoice],
+  settings: {
+    ...DEFAULT_SETTINGS,
+    mimo: { ...DEFAULT_SETTINGS.mimo, apiKey: 'test-key-pool-1,test-key-pool-2' },
+  },
+};
+
+function makeFakeNativeBridge(options?: {
+  initialPerm?: NotificationPermissionState;
+  requestPermResult?: NotificationPermissionState;
+}) {
+  let permState: NotificationPermissionState = options?.initialPerm ?? 'granted';
+  let currentState: NativeIdleCacheStateSnapshot | null = null;
+  const listeners = new Set<(state: NativeIdleCacheStateSnapshot | null) => void>();
+  const audioFiles = new Map<string, { bookId: string; bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav' }>();
+  const enqueuedPayloads: NativeIdleCacheEnqueuePayload[] = [];
+  const pauseCalls: Array<{ forPlayback?: boolean; reason?: string }> = [];
+  const resumeCalls: number[] = [];
+  const stopCalls: Array<{ bookId?: string }> = [];
+  const clearBookCalls: string[] = [];
+  let clearAllCount = 0;
+  let permRequests = 0;
+
+  const emit = (state: NativeIdleCacheStateSnapshot | null): void => {
+    currentState = state;
+    for (const listener of listeners) listener(state);
+  };
+
+  const bridge: NativeIdleCacheBridge = {
+    async getNotificationPermissionStatus() {
+      return { state: permState };
+    },
+    async requestNotificationPermission() {
+      permRequests += 1;
+      permState = options?.requestPermResult ?? 'granted';
+      return { state: permState };
+    },
+    async enqueueChapters(payload) {
+      enqueuedPayloads.push(payload);
+      const isSameBook =
+        currentState &&
+        currentState.bookId === payload.bookId &&
+        (currentState.status === 'running' ||
+          currentState.status === 'paused' ||
+          (currentState.status === 'error' && Boolean(currentState.recoverable)));
+
+      const chapters = isSameBook ? [...currentState!.chapters] : [];
+      let addedCount = 0;
+      let skippedDuplicates = 0;
+
+      for (const ch of payload.chapters) {
+        const idx = chapters.findIndex((c) => c.chapterId === ch.chapterId);
+        const readyLines = ch.segments
+          .filter((s) => s.preCached || audioFiles.has(s.cacheKey))
+          .reduce((sum, s) => sum + s.lineCount, 0);
+        const item = {
+          chapterId: ch.chapterId,
+          chapterIndex: ch.chapterIndex,
+          title: ch.title,
+          state: 'queued' as const,
+          totalLines: ch.totalLines,
+          cacheableLines: ch.cacheableLines,
+          readyLines,
+          offlineLines: ch.offlineLines,
+        };
+        if (idx >= 0) {
+          if (chapters[idx].state === 'done') {
+            chapters[idx] = item;
+            addedCount += 1;
+          } else {
+            skippedDuplicates += 1;
+          }
+        } else {
+          chapters.push(item);
+          addedCount += 1;
+        }
+      }
+
+      const next: NativeIdleCacheStateSnapshot = {
+        status: isSameBook && currentState?.pausedForPlayback ? 'paused' : 'running',
+        phase: isSameBook && currentState?.pausedForPlayback ? 'paused' : 'synthesizing',
+        bookId: payload.bookId,
+        bookTitle: payload.bookTitle,
+        chapterTitle: chapters[0]?.title ?? '',
+        chapterNumber: 1,
+        chapterCount: chapters.length,
+        total: chapters.reduce((s, c) => s + c.totalLines, 0),
+        cacheableTotal: chapters.reduce((s, c) => s + c.cacheableLines, 0),
+        ready: chapters.reduce((s, c) => s + c.readyLines, 0),
+        hits: chapters.reduce((s, c) => s + c.readyLines, 0),
+        offline: chapters.reduce((s, c) => s + c.offlineLines, 0),
+        segmentNumber: 1,
+        segmentCount: payload.chapters[0]?.segments.length ?? 0,
+        cooldownUntil: 0,
+        message: '',
+        recoverable: false,
+        manualStopped: false,
+        pausedForPlayback: Boolean(isSameBook && currentState?.pausedForPlayback),
+        nativeBackground: true,
+        chapters,
+      };
+      emit(next);
+      return { addedCount, skippedDuplicates, state: next };
+    },
+    async pause(opts) {
+      pauseCalls.push(opts);
+      if (currentState) {
+        emit({
+          ...currentState,
+          status: 'paused',
+          phase: 'paused',
+          pausedForPlayback: Boolean(opts.forPlayback),
+          recoverable: true,
+          message: opts.reason ?? '已暂停',
+        });
+      }
+      return { state: currentState };
+    },
+    async resume() {
+      resumeCalls.push(Date.now());
+      if (!currentState || currentState.manualStopped) {
+        throw new Error('当前没有可恢复的后台缓存队列');
+      }
+      emit({
+        ...currentState,
+        status: 'running',
+        phase: 'queued',
+        pausedForPlayback: false,
+        recoverable: false,
+        message: '',
+      });
+      return { state: currentState };
+    },
+    async stop(opts) {
+      stopCalls.push(opts);
+      if (currentState && (!opts.bookId || currentState.bookId === opts.bookId)) {
+        emit({
+          ...currentState,
+          status: 'stopped',
+          phase: 'stopped',
+          manualStopped: true,
+          pausedForPlayback: false,
+          recoverable: false,
+          message: '已手动停止，已缓存的音频会保留。',
+        });
+      }
+      return { state: currentState };
+    },
+    async getState() {
+      return { state: currentState };
+    },
+    async addStateListener(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    async hasCachedAudioBatch(keys) {
+      return new Set(keys.filter((k) => audioFiles.has(k)));
+    },
+    async readCachedAudio(key) {
+      const hit = audioFiles.get(key);
+      if (!hit) return { found: false };
+      return {
+        found: true,
+        key,
+        bookId: hit.bookId,
+        mimeType: hit.mimeType,
+        sizeBytes: hit.bytes.byteLength,
+        createdAt: 1000,
+        base64: bytesToBase64(hit.bytes),
+      };
+    },
+    async deleteCachedAudio(key) {
+      audioFiles.delete(key);
+    },
+    async clearBookCache(targetBookId) {
+      clearBookCalls.push(targetBookId);
+      for (const [k, v] of [...audioFiles.entries()]) {
+        if (v.bookId === targetBookId) audioFiles.delete(k);
+      }
+    },
+    async clearAllCache() {
+      clearAllCount += 1;
+      audioFiles.clear();
+    },
+    async getCacheStats(targetBookId) {
+      let count = 0;
+      let sizeBytes = 0;
+      for (const v of audioFiles.values()) {
+        if (targetBookId && v.bookId !== targetBookId) continue;
+        count += 1;
+        sizeBytes += v.bytes.byteLength;
+      }
+      return { count, sizeBytes };
+    },
+  };
+
+  return {
+    bridge,
+    audioFiles,
+    enqueuedPayloads,
+    pauseCalls,
+    resumeCalls,
+    stopCalls,
+    clearBookCalls,
+    getClearAllCount: () => clearAllCount,
+    getPermRequests: () => permRequests,
+    emit,
+  };
+}
+
+beforeEach(async () => {
+  clearDiagnostics();
+  resetIdleCacheForTest();
+  registerNativeIdleCacheBridgeForTest(null);
+  await clearBookAudioCache(bookId);
+  playerEngine.loadChapter(ch1);
+  setVoiceResolver((line) => resolveVoiceForLine({ ...baseInput, line }));
+});
+
+afterEach(async () => {
+  await stopIdleCache();
+  resetIdleCacheForTest();
+  registerNativeIdleCacheBridgeForTest(null);
+  playerEngine.pause();
+  vi.restoreAllMocks();
+});
+
+describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
+  it('前后台共享同一段级缓存键，克隆参考音频按 voiceId 去重下发，并自动跳过 IndexedDB 已缓存段', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) =>
+      resolveVoiceForLine({ ...baseInput, line }),
+    );
+    const narratorSeg = segments[0];
+    const dialogueSeg = segments[1];
+    const narratorKey = computeSegmentCacheKey(plans[narratorSeg.startIndex], narratorSeg);
+    const dialogueKey = computeSegmentCacheKey(plans[dialogueSeg.startIndex], dialogueSeg);
+
+    // 预先把旁白段写入 IndexedDB（模拟第一批已缓存段）
+    await putCachedAudio({
+      key: narratorKey,
+      bookId,
+      bytes: new Uint8Array([0xff, 0xfb, 0x90, 0x64]),
+      mimeType: 'audio/mpeg',
+    });
+
+    const payload = buildNativeEnqueuePayload(
+      { ...baseInput, chapters: [ch1] },
+      new Set([narratorKey]),
+    );
+    expect(payload.chapters).toHaveLength(1);
+    expect(payload.chapters[0].cacheableLines).toBe(4);
+    expect(payload.chapters[0].segments).toHaveLength(2);
+    // 旁白段（mimo_preset: 白桦）与对白段（mimo_clone）缓存键与播放器完全一致
+    expect(payload.chapters[0].segments[0]).toMatchObject({
+      cacheKey: narratorKey,
+      mode: 'mimo_preset',
+      presetVoice: '白桦',
+      lineCount: 2,
+      preCached: true,
+    });
+    expect(payload.chapters[0].segments[1]).toMatchObject({
+      cacheKey: dialogueKey,
+      mode: 'mimo_clone',
+      voiceRefId: clonedVoice.id,
+      lineCount: 2,
+      preCached: false,
+    });
+    // 克隆参考音频仅在 voices 字典放一份，段载荷不重复携带 base64
+    expect(payload.voices).toEqual({
+      [clonedVoice.id]: `data:${clonedVoice.mimeType};base64,${clonedVoice.base64Data}`,
+    });
+    expect(JSON.stringify(payload.chapters)).not.toContain(clonedVoice.base64Data);
+
+    // 实际通过 startIdleCacheAsync 入队时会自动探测 IndexedDB 并标 preCached=true
+    const res = await startIdleCacheAsync({ ...baseInput, chapters: [ch1] });
+    expect(res).toEqual({ addedCount: 1, skippedDuplicates: 0 });
+    expect(fake.enqueuedPayloads[0].chapters[0].segments[0].preCached).toBe(true);
+    expect(fake.enqueuedPayloads[0].chapters[0].segments[1].preCached).toBe(false);
+  });
+
+  it('Android 13+ 首次按需申请 POST_NOTIFICATIONS，用户拒绝后后台服务仍启动且应用内停止按钮有效', async () => {
+    const fake = makeFakeNativeBridge({
+      initialPerm: 'prompt',
+      requestPermResult: 'denied',
+    });
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+
+    const res = await startIdleCacheAsync({ ...baseInput, chapters: [ch1] });
+    expect(res).toEqual({ addedCount: 1, skippedDuplicates: 0 });
+    expect(fake.getPermRequests()).toBe(1);
+    expect(idleCacheNotificationDeniedStore.get()).toBe(true);
+    expect(idleCacheProgress.get()).toMatchObject({
+      status: 'running',
+      nativeBackground: true,
+      bookId,
+    });
+
+    // 途中追加章节不再重复弹权限框，且自动去重
+    const appended = await startIdleCacheAsync({ ...baseInput, chapters: [ch1, ch2] });
+    expect(appended).toEqual({ addedCount: 1, skippedDuplicates: 1 });
+    expect(fake.getPermRequests()).toBe(1);
+    expect(idleCacheProgress.get()?.chapterCount).toBe(2);
+
+    // 应用内停止按钮依然有效并同步落盘 manualStopped=true
+    await stopIdleCache();
+    expect(fake.stopCalls).toHaveLength(1);
+    expect(idleCacheProgress.get()).toMatchObject({
+      status: 'stopped',
+      manualStopped: true,
+      recoverable: false,
+    });
+  });
+
+  it('原生后台缓存的旁白与对白在断网（零网络请求）下直接被播放器与导出链路命中，按书清理同步删除原生文件', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+
+    const synthSpy = vi.spyOn(mimoTtsClient, 'synthesize');
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) =>
+      resolveVoiceForLine({ ...baseInput, line }),
+    );
+    const narratorBytes = new Uint8Array([0xff, 0xfb, 0x90, 0x64, 0x01]);
+    const dialogueBytes = new Uint8Array([0xff, 0xfb, 0x90, 0x64, 0x02]);
+
+    const narratorKey = computeSegmentCacheKey(plans[segments[0].startIndex], segments[0]);
+    const dialogueKey = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+
+    // IndexedDB 为空，仅原生文件缓存有旁白与对白两段音频
+    fake.audioFiles.set(narratorKey, { bookId, bytes: narratorBytes, mimeType: 'audio/mpeg' });
+    fake.audioFiles.set(dialogueKey, { bookId, bytes: dialogueBytes, mimeType: 'audio/mpeg' });
+
+    const hitNarrator = await getCachedAudio(narratorKey);
+    const hitDialogue = await getCachedAudio(dialogueKey);
+    expect(hitNarrator).toBeDefined();
+    expect(hitDialogue).toBeDefined();
+    expect(new Uint8Array(await hitNarrator!.blob.arrayBuffer())).toEqual(narratorBytes);
+    expect(new Uint8Array(await hitDialogue!.blob.arrayBuffer())).toEqual(dialogueBytes);
+
+    // 导出/播放段级接口直接命中原生缓存，零网络调用
+    const exportSegs = planChapterExportSegments(ch1);
+    const out1 = await synthesizeSegmentAudio(exportSegs[0], new AbortController().signal);
+    const out2 = await synthesizeSegmentAudio(exportSegs[1], new AbortController().signal);
+    expect(out1).toMatchObject({ cached: true, bytes: narratorBytes });
+    expect(out2).toMatchObject({ cached: true, bytes: dialogueBytes });
+    expect(synthSpy).not.toHaveBeenCalled();
+
+    expect(await getBookCacheStat(bookId)).toEqual({
+      count: 2,
+      sizeBytes: narratorBytes.byteLength + dialogueBytes.byteLength,
+    });
+
+    // 清书缓存时同步清理原生文件目录
+    await clearBookAudioCache(bookId);
+    expect(fake.clearBookCalls).toEqual([bookId]);
+    expect(await getCachedAudio(narratorKey)).toBeUndefined();
+  });
+
+  it('区分三种生命周期：播放自动暂停保留队列 / 系统中止重启后恢复只补缺段 / 手动停止（含通知栏）重启仍保持停止', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+
+    // 1) 启动后台缓存后点击播放：自动暂停后台任务（forPlayback=true，不置 manualStopped）
+    await startIdleCacheAsync({ ...baseInput, chapters: [ch1, ch2] });
+    playerEngine.play();
+    await vi.waitFor(() => expect(fake.pauseCalls).toHaveLength(1));
+    expect(fake.pauseCalls[0].forPlayback).toBe(true);
+    expect(idleCacheProgress.get()).toMatchObject({
+      status: 'paused',
+      pausedForPlayback: true,
+      manualStopped: false,
+    });
+
+    // 暂停播放后点恢复
+    playerEngine.pause();
+    await resumeIdleCacheAsync({
+      book: baseInput.book,
+      characters: baseInput.characters,
+      clonedVoices: baseInput.clonedVoices,
+      settings: baseInput.settings,
+    });
+    expect(fake.resumeCalls).toHaveLength(1);
+    expect(idleCacheProgress.get()?.status).toBe('running');
+
+    // 2) 模拟系统强行停止/后台超时中止 + 冷重启：syncIdleCacheFromNative 拉回 retry_wait 进度供只补缺段
+    fake.emit({
+      ...idleCacheProgress.get()!,
+      status: 'error',
+      phase: 'retry_wait',
+      recoverable: true,
+      manualStopped: false,
+      ready: 4,
+      cacheableTotal: 5,
+      message: '上次后台缓存已被系统中止，已保留已写音频与剩余待办；点击「重试继续」可只补缺段。',
+    });
+    resetIdleCacheForTest();
+    const synced = await syncIdleCacheFromNative();
+    expect(synced).toMatchObject({
+      status: 'error',
+      phase: 'retry_wait',
+      recoverable: true,
+      ready: 4,
+      cacheableTotal: 5,
+    });
+
+    // 3) 模拟通知栏点击「停止缓存」（推送 manualStopped=true）：界面立即转 stopped，冷重启后也保持停止不自启
+    fake.emit({
+      ...synced!,
+      status: 'stopped',
+      phase: 'stopped',
+      manualStopped: true,
+      recoverable: false,
+      message: '已手动停止，已缓存的音频会保留。',
+    });
+    expect(idleCacheProgress.get()).toMatchObject({ status: 'stopped', manualStopped: true });
+
+    resetIdleCacheForTest();
+    const afterRestart = await syncIdleCacheFromNative();
+    expect(afterRestart).toBeNull();
+    expect(idleCacheProgress.get()).toBeNull();
+    expect(loadPersistedIdleQueue()).toBeNull();
+  });
+
+  it('AndroidManifest.xml 声明符合最小权限与 dataSync 规范（不手动声明 WAKE_LOCK，关闭云备份）', () => {
+    const manifest = readFileSync(
+      new URL('../android/app/src/main/AndroidManifest.xml', import.meta.url),
+      'utf8',
+    );
+    expect(manifest).toContain('android:allowBackup="false"');
+    expect(manifest).toContain('android:fullBackupContent="false"');
+    expect(manifest).toContain('android.permission.FOREGROUND_SERVICE"');
+    expect(manifest).toContain('android.permission.FOREGROUND_SERVICE_DATA_SYNC"');
+    expect(manifest).toContain('android.permission.POST_NOTIFICATIONS"');
+    // 业务代码不自行持有 WakeLock，不手写 WAKE_LOCK 声明（由 WorkManager 合并并在 CI 校验）
+    expect(manifest).not.toContain('android.permission.WAKE_LOCK');
+    expect(manifest).toContain('androidx.work.impl.foreground.SystemForegroundService');
+    expect(manifest).toContain('android:foregroundServiceType="dataSync"');
+    expect(manifest).toContain('.idlecache.IdleCacheActionReceiver');
+    expect(manifest).toContain('android:exported="false"');
+  });
+});

@@ -26,7 +26,7 @@ import {
 import { audioBackend } from '../core/audioBackend';
 import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
-import { mimoTtsClient, type MimoMode } from '../core/mimoTts';
+import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
 import {
   coalesceLines,
   lineAtRatio,
@@ -372,6 +372,48 @@ function segmentCacheKey(plan: VoicePlan, segment: LineSegment): string {
     style: plan.styleKey,
     text: segment.text,
   });
+}
+
+/** 供播放与原生后台缓存共享的唯一段级缓存键计算（确保前后台缓存键零漂移） */
+export function computeSegmentCacheKey(plan: VoicePlan, segment: LineSegment): string {
+  return segment.lines.length > 1
+    ? segmentCacheKey(plan, segment)
+    : cacheKeyFor(plan, segment.lines[0]);
+}
+
+/** 构造与前台实时播放 100% 一致的段级 MiMo 合成请求（供原生后台 Worker 复用） */
+export function buildSegmentMimoRequest(
+  plan: VoicePlan,
+  segment: LineSegment,
+): MimoSynthesisRequest | null {
+  const mode = engineToMode(plan.engine);
+  if (!mode) return null;
+  const single = segment.lines.length === 1 ? segment.lines[0] : null;
+  if (single) {
+    return {
+      mode,
+      text: single.text,
+      styleTag: single.styleTag,
+      inlineTag: single.inlineTag,
+      roleStyle: plan.roleStyle,
+      directingHint: plan.directingHint,
+      clonedVoice: plan.clonedVoice,
+      presetVoice: plan.presetVoice,
+      designPrompt: plan.designPrompt,
+      sceneMode: plan.sceneMode,
+      priority: 'batch',
+    };
+  }
+  return {
+    mode,
+    text: segment.text,
+    roleStyle: plan.roleStyle,
+    clonedVoice: plan.clonedVoice,
+    presetVoice: plan.presetVoice,
+    designPrompt: plan.designPrompt,
+    sceneMode: plan.sceneMode,
+    priority: 'batch',
+  };
 }
 
 /** 段级合成：单句（可能含 styleTag/directingHint）走 synthesizeLine，多句块走整段文本 */

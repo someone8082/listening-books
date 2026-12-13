@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
+import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
 import { formatAppBuildLabel } from '../core/buildInfo';
 import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics';
 import { shareTextFile } from '../core/nativeExport';
@@ -195,7 +196,17 @@ export function SettingsPage() {
 
   const loadStats = async (): Promise<void> => {
     try {
-      setStats(await getStoreStats());
+      const [dbStats, nativeAudio] = await Promise.all([
+        getStoreStats(),
+        getNativeAudioCacheStats(),
+      ]);
+      setStats(
+        dbStats.map((item) =>
+          item.name === 'audioCache'
+            ? { ...item, count: item.count + nativeAudio.count }
+            : item,
+        ),
+      );
     } catch {
       // 忽略统计失败
     }

@@ -7,6 +7,12 @@
 
 import type { AudioCacheEntry, AudioMimeType } from '../types/models';
 import { openDb } from '../storage/db';
+import {
+  clearNativeBookAudioCache,
+  deleteNativeCachedAudio,
+  getNativeAudioCacheStats,
+  readNativeCachedAudioEntry,
+} from './nativeIdleCache';
 
 /** 64 位 FNV-1a（BigInt），输出 16 位十六进制；纯同步，无需 WebCrypto */
 export function hashKey(input: string): string {
@@ -51,7 +57,9 @@ export async function getCachedAudio(key: string): Promise<AudioCacheEntry | und
       AudioCacheEntry | undefined
     >,
   );
-  return entry;
+  if (entry) return entry;
+  // Android 后台闲时缓存写入私有文件目录：IndexedDB 未命中时自动回退读取原生文件缓存，实现断网无缝播放与导出
+  return readNativeCachedAudioEntry(key);
 }
 
 export async function putCachedAudio(params: {
@@ -87,6 +95,7 @@ export async function deleteCachedAudio(key: string): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('删除音频缓存失败'));
   });
+  await deleteNativeCachedAudio(key);
 }
 
 export interface CacheBookStat {
@@ -98,9 +107,10 @@ export async function getBookCacheStat(bookId: string): Promise<CacheBookStat> {
   const db = await openDb();
   const index = db.transaction('audioCache').objectStore('audioCache').index('by_bookId');
   const entries = await wrapRequest(index.getAll(bookId) as IDBRequest<AudioCacheEntry[]>);
+  const nativeStats = await getNativeAudioCacheStats(bookId);
   return {
-    count: entries.length,
-    sizeBytes: entries.reduce((sum, entry) => sum + (entry.sizeBytes || 0), 0),
+    count: entries.length + nativeStats.count,
+    sizeBytes: entries.reduce((sum, entry) => sum + (entry.sizeBytes || 0), 0) + nativeStats.sizeBytes,
   };
 }
 
@@ -125,4 +135,5 @@ export async function clearBookAudioCache(bookId: string): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('清理缓存失败'));
   });
+  await clearNativeBookAudioCache(bookId);
 }

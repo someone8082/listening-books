@@ -153,8 +153,49 @@ jobs:
               exit 1
             fi
             MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
-            echo "--- 声明的权限 ---"
-            echo "$MANIFEST" | grep -A1 "E: uses-permission" | grep -oE '"[a-z.]+"' | sort -u
+            echo "--- 合并后实际权限 ---"
+            ACTUAL_PERMS=$(echo "$BADGING" | sed -nE "s/^uses-permission(-sdk-23)?: name='([^']*)'$/\2/p" | LC_ALL=C sort -u)
+            echo "$ACTUAL_PERMS"
+            ALLOWED_PERMS=$(printf '%s\n' \
+              "android.permission.INTERNET" \
+              "android.permission.RECORD_AUDIO" \
+              "android.permission.MODIFY_AUDIO_SETTINGS" \
+              "android.permission.FOREGROUND_SERVICE" \
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC" \
+              "android.permission.POST_NOTIFICATIONS" \
+              "android.permission.WAKE_LOCK" \
+              "android.permission.ACCESS_NETWORK_STATE" \
+              "android.permission.RECEIVE_BOOT_COMPLETED" \
+              "${EXPECTED_PKG}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" | LC_ALL=C sort -u)
+            EXTRA_PERMS=$(comm -23 <(echo "$ACTUAL_PERMS") <(echo "$ALLOWED_PERMS"))
+            if [ -n "$EXTRA_PERMS" ]; then
+              echo "::error::合并清单包含未在白名单内的权限: $EXTRA_PERMS"
+              exit 1
+            fi
+            for REQ in \
+              "android.permission.INTERNET" \
+              "android.permission.RECORD_AUDIO" \
+              "android.permission.MODIFY_AUDIO_SETTINGS" \
+              "android.permission.FOREGROUND_SERVICE" \
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC" \
+              "android.permission.POST_NOTIFICATIONS"; do
+              if ! echo "$ACTUAL_PERMS" | grep -qx "$REQ"; then
+                echo "::error::合并清单缺少必需权限: $REQ"
+                exit 1
+              fi
+            done
+            if ! echo "$MANIFEST" | grep -q "androidx.work.impl.foreground.SystemForegroundService"; then
+              echo "::error::合并清单缺少 WorkManager SystemForegroundService 声明"
+              exit 1
+            fi
+            if ! echo "$MANIFEST" | grep -q "foregroundServiceType"; then
+              echo "::error::SystemForegroundService 缺少 foregroundServiceType=dataSync 声明"
+              exit 1
+            fi
+            if ! echo "$MANIFEST" | grep -q "IdleCacheActionReceiver"; then
+              echo "::error::合并清单缺少通知栏停止接收器 IdleCacheActionReceiver"
+              exit 1
+            fi
             echo "--- 备份相关属性 ---"
             echo "$MANIFEST" | grep -E "allowBackup|fullBackupContent|dataExtractionRules"
             if echo "$MANIFEST" | grep -qE "allowBackup.*=true"; then

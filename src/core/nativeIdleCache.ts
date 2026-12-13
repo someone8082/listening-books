@@ -1,0 +1,311 @@
+/**
+ * Android 原生后台闲时缓存插件桥接层（Capacitor IdleCacheNative）。
+ *
+ * 设计要点：
+ * - Web 浏览器与非 Android 环境自动返回不可用，回退到既有纯 Web 队列；
+ * - Capacitor 代理对象严格同步获取或包在普通对象中，绝不直接作为 Promise 返回值（避免 Proxy.then() 陷阱）；
+ * - 提供 registerNativeIdleCacheBridgeForTest 供 Vitest 注入替身，实现原生队列/断网读取/通知拒绝/手动停止全路径单测。
+ */
+
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import type { AudioCacheEntry, AudioMimeType } from '../types/models';
+import { base64ToBytes, createAudioBlob } from './voiceRecorder';
+
+export type NotificationPermissionState = 'granted' | 'denied' | 'prompt';
+
+export interface NativeIdleCacheSegmentPayload {
+  cacheKey: string;
+  lineCount: number;
+  mode: 'mimo_clone' | 'mimo_design' | 'mimo_preset';
+  model: string;
+  format: 'mp3' | 'wav';
+  presetVoice?: string;
+  voiceRefId?: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  preCached?: boolean;
+}
+
+export interface NativeIdleCacheChapterPayload {
+  chapterId: string;
+  chapterIndex: number;
+  title: string;
+  totalLines: number;
+  cacheableLines: number;
+  offlineLines: number;
+  segments: NativeIdleCacheSegmentPayload[];
+}
+
+export interface NativeIdleCacheMimoConfig {
+  apiKey: string;
+  baseUrl: string;
+  authHeader: 'api-key' | 'bearer';
+  outputFormat: 'mp3' | 'wav';
+  minIntervalMs: number;
+  cloneMinIntervalMs: number;
+  rateLimitCooldownSec: number;
+}
+
+export interface NativeIdleCacheEnqueuePayload {
+  bookId: string;
+  bookTitle: string;
+  chapters: NativeIdleCacheChapterPayload[];
+  mimo: NativeIdleCacheMimoConfig;
+  voices: Record<string, string>;
+}
+
+export interface NativeIdleCacheChapterItem {
+  chapterId: string;
+  chapterIndex: number;
+  title: string;
+  state: 'queued' | 'running' | 'done';
+  totalLines: number;
+  cacheableLines: number;
+  readyLines: number;
+  offlineLines: number;
+}
+
+export interface NativeIdleCacheStateSnapshot {
+  status: 'running' | 'paused' | 'done' | 'stopped' | 'error';
+  phase: 'queued' | 'synthesizing' | 'cooldown' | 'paused' | 'retry_wait' | 'done' | 'stopped' | 'error';
+  bookId: string;
+  bookTitle: string;
+  chapterTitle: string;
+  chapterNumber: number;
+  chapterCount: number;
+  total: number;
+  cacheableTotal: number;
+  ready: number;
+  hits: number;
+  offline: number;
+  segmentNumber: number;
+  segmentCount: number;
+  cooldownUntil: number;
+  message: string;
+  recoverable?: boolean;
+  manualStopped?: boolean;
+  pausedForPlayback?: boolean;
+  nativeBackground?: boolean;
+  chapters: NativeIdleCacheChapterItem[];
+}
+
+export interface NativeReadAudioResult {
+  found: boolean;
+  key?: string;
+  bookId?: string;
+  mimeType?: AudioMimeType;
+  sizeBytes?: number;
+  createdAt?: number;
+  base64?: string;
+}
+
+export interface NativeAudioStatsResult {
+  count: number;
+  sizeBytes: number;
+}
+
+export interface NativeIdleCacheBridge {
+  getNotificationPermissionStatus(): Promise<{ state: NotificationPermissionState }>;
+  requestNotificationPermission(): Promise<{ state: NotificationPermissionState }>;
+  enqueueChapters(payload: NativeIdleCacheEnqueuePayload): Promise<{
+    addedCount: number;
+    skippedDuplicates: number;
+    state: NativeIdleCacheStateSnapshot;
+  }>;
+  pause(options: { forPlayback?: boolean; reason?: string }): Promise<{
+    state: NativeIdleCacheStateSnapshot | null;
+  }>;
+  resume(options: {
+    mimo?: NativeIdleCacheMimoConfig;
+    voices?: Record<string, string>;
+  }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  stop(options: { bookId?: string }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  getState(): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  addStateListener(
+    listener: (state: NativeIdleCacheStateSnapshot | null) => void,
+  ): Promise<() => Promise<void> | void>;
+  hasCachedAudioBatch(keys: string[]): Promise<Set<string>>;
+  readCachedAudio(key: string): Promise<NativeReadAudioResult>;
+  deleteCachedAudio(key: string): Promise<void>;
+  clearBookCache(bookId: string): Promise<void>;
+  clearAllCache(): Promise<void>;
+  getCacheStats(bookId?: string): Promise<NativeAudioStatsResult>;
+}
+
+interface CapacitorIdleCachePlugin {
+  getNotificationPermissionStatus(): Promise<{ state: NotificationPermissionState }>;
+  requestNotificationPermission(): Promise<{ state: NotificationPermissionState }>;
+  enqueueChapters(payload: NativeIdleCacheEnqueuePayload): Promise<{
+    addedCount: number;
+    skippedDuplicates: number;
+    state: NativeIdleCacheStateSnapshot;
+  }>;
+  pause(options: { forPlayback?: boolean; reason?: string }): Promise<{
+    state: NativeIdleCacheStateSnapshot | null;
+  }>;
+  resume(options: {
+    mimo?: NativeIdleCacheMimoConfig;
+    voices?: Record<string, string>;
+  }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  stop(options: { bookId?: string }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  getState(): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  addListener(
+    eventName: 'stateChange',
+    listenerFunc: (event: { state: NativeIdleCacheStateSnapshot | null }) => void,
+  ): Promise<PluginListenerHandle>;
+  hasCachedAudioBatch(options: { keys: string[] }): Promise<{ existingKeys: string[] }>;
+  readCachedAudio(options: { key: string }): Promise<NativeReadAudioResult>;
+  deleteCachedAudio(options: { key: string }): Promise<void>;
+  clearBookCache(options: { bookId: string }): Promise<void>;
+  clearAllCache(): Promise<void>;
+  getCacheStats(options: { bookId?: string }): Promise<NativeAudioStatsResult>;
+}
+
+interface CapacitorAndroidGlobal {
+  isNativePlatform?: () => boolean;
+  getPlatform?: () => string;
+  isPluginAvailable?: (name: string) => boolean;
+}
+
+let testBridgeOverride: NativeIdleCacheBridge | null = null;
+let cachedAndroidBridge: NativeIdleCacheBridge | null = null;
+
+function isAndroidCapacitorPluginPresent(): boolean {
+  const cap = (globalThis as { Capacitor?: CapacitorAndroidGlobal }).Capacitor;
+  try {
+    if (!cap?.isNativePlatform?.()) return false;
+    if (cap.getPlatform?.() !== 'android') return false;
+    if (typeof cap.isPluginAvailable === 'function') {
+      return Boolean(cap.isPluginAvailable('IdleCacheNative'));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createAndroidBridge(): NativeIdleCacheBridge {
+  // 同步注册并包裹在普通对象内，绝不把 Capacitor Proxy 作为 Promise 结果直接返回
+  const holder = {
+    plugin: registerPlugin<CapacitorIdleCachePlugin>('IdleCacheNative'),
+  };
+  return {
+    getNotificationPermissionStatus: () => holder.plugin.getNotificationPermissionStatus(),
+    requestNotificationPermission: () => holder.plugin.requestNotificationPermission(),
+    enqueueChapters: (payload) => holder.plugin.enqueueChapters(payload),
+    pause: (options) => holder.plugin.pause(options),
+    resume: (options) => holder.plugin.resume(options),
+    stop: (options) => holder.plugin.stop(options),
+    getState: () => holder.plugin.getState(),
+    addStateListener: async (listener) => {
+      const handle = await holder.plugin.addListener('stateChange', (event) => {
+        listener(event?.state ?? null);
+      });
+      return () => handle.remove();
+    },
+    hasCachedAudioBatch: async (keys) => {
+      if (keys.length === 0) return new Set<string>();
+      const res = await holder.plugin.hasCachedAudioBatch({ keys });
+      return new Set(Array.isArray(res?.existingKeys) ? res.existingKeys : []);
+    },
+    readCachedAudio: (key) => holder.plugin.readCachedAudio({ key }),
+    deleteCachedAudio: (key) => holder.plugin.deleteCachedAudio({ key }),
+    clearBookCache: (bookId) => holder.plugin.clearBookCache({ bookId }),
+    clearAllCache: () => holder.plugin.clearAllCache(),
+    getCacheStats: (bookId) => holder.plugin.getCacheStats(bookId ? { bookId } : {}),
+  };
+}
+
+export function getNativeIdleCacheBridge(): NativeIdleCacheBridge | null {
+  if (testBridgeOverride) return testBridgeOverride;
+  if (!isAndroidCapacitorPluginPresent()) return null;
+  if (!cachedAndroidBridge) {
+    cachedAndroidBridge = createAndroidBridge();
+  }
+  return cachedAndroidBridge;
+}
+
+export function isNativeIdleCacheAvailable(): boolean {
+  return getNativeIdleCacheBridge() !== null;
+}
+
+/** 测试用：注入或清除 Android 原生后台缓存桥接替身 */
+export function registerNativeIdleCacheBridgeForTest(bridge: NativeIdleCacheBridge | null): void {
+  testBridgeOverride = bridge;
+}
+
+/** 从 Android 原生文件缓存读取音频并还原为标准 AudioCacheEntry（供播放与导出离线无缝复用） */
+export async function readNativeCachedAudioEntry(key: string): Promise<AudioCacheEntry | undefined> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return undefined;
+  try {
+    const res = await bridge.readCachedAudio(key);
+    if (!res?.found || !res.base64) return undefined;
+    const bytes = base64ToBytes(res.base64);
+    if (bytes.byteLength === 0) return undefined;
+    const mimeType: AudioMimeType = res.mimeType === 'audio/wav' ? 'audio/wav' : 'audio/mpeg';
+    return {
+      key: res.key || key,
+      bookId: res.bookId || 'unknown',
+      mimeType,
+      blob: createAudioBlob(bytes, mimeType),
+      sizeBytes: res.sizeBytes ?? bytes.byteLength,
+      createdAt: res.createdAt ?? Date.now(),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function hasNativeCachedAudioBatch(keys: string[]): Promise<Set<string>> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge || keys.length === 0) return new Set();
+  try {
+    return await bridge.hasCachedAudioBatch(keys);
+  } catch {
+    return new Set();
+  }
+}
+
+export async function deleteNativeCachedAudio(key: string): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return;
+  try {
+    await bridge.deleteCachedAudio(key);
+  } catch {
+    // 忽略单个清理失败
+  }
+}
+
+export async function clearNativeBookAudioCache(bookId: string): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return;
+  try {
+    await bridge.clearBookCache(bookId);
+  } catch {
+    // 忽略原生清理失败，不阻断删书
+  }
+}
+
+export async function clearAllNativeAudioCache(): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return;
+  try {
+    await bridge.clearAllCache();
+  } catch {
+    // 忽略原生清理失败
+  }
+}
+
+export async function getNativeAudioCacheStats(bookId?: string): Promise<NativeAudioStatsResult> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return { count: 0, sizeBytes: 0 };
+  try {
+    const stats = await bridge.getCacheStats(bookId);
+    return {
+      count: Number.isFinite(stats?.count) ? stats.count : 0,
+      sizeBytes: Number.isFinite(stats?.sizeBytes) ? stats.sizeBytes : 0,
+    };
+  } catch {
+    return { count: 0, sizeBytes: 0 };
+  }
+}

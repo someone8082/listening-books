@@ -9,6 +9,7 @@
  */
 
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
+import { getCachedAudio } from '../core/audioCache';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
 import { logDiag } from '../core/diagnostics';
 import { isTimeoutError } from '../core/httpClient';
@@ -16,10 +17,28 @@ import {
   MimoApiError,
   MimoNetworkError,
   MimoRateLimitError,
+  buildMimoPayload,
   findMimoPresetVoice,
   parseApiKeys,
 } from '../core/mimoTts';
-import { cacheSegmentAudio, engineToMode, planChapterSegments, playerEngine } from './player';
+import {
+  getNativeIdleCacheBridge,
+  hasNativeCachedAudioBatch,
+  isNativeIdleCacheAvailable,
+  type NativeIdleCacheChapterPayload,
+  type NativeIdleCacheEnqueuePayload,
+  type NativeIdleCacheMimoConfig,
+  type NativeIdleCacheSegmentPayload,
+  type NativeIdleCacheStateSnapshot,
+} from '../core/nativeIdleCache';
+import {
+  buildSegmentMimoRequest,
+  cacheSegmentAudio,
+  computeSegmentCacheKey,
+  engineToMode,
+  planChapterSegments,
+  playerEngine,
+} from './player';
 import { createStore } from './signal';
 
 const QUEUE_STORAGE_KEY = 'qinggu_idle_cache_queue_v1';
@@ -78,6 +97,12 @@ export interface IdleCacheProgress {
   message: string;
   /** 错误态是否保留了未完成队列，可供网络恢复后一键继续补齐缺段 */
   recoverable?: boolean;
+  /** 用户手动停止标记（重启后也保持停止，绝不后台自启） */
+  manualStopped?: boolean;
+  /** 是否因实时播放而暂停（暂停播放后可继续） */
+  pausedForPlayback?: boolean;
+  /** 是否运行在 Android 原生 WorkManager + dataSync 前台服务上 */
+  nativeBackground?: boolean;
   chapters: IdleCacheChapterItem[];
 }
 
@@ -102,6 +127,8 @@ export interface PersistedIdleQueue {
 }
 
 export const idleCacheProgress = createStore<IdleCacheProgress | null>(null);
+/** Android 13+ 通知权限被用户拒绝时置为 true（前台服务仍正常运行，界面提示保留应用内停止入口） */
+export const idleCacheNotificationDeniedStore = createStore<boolean>(false);
 
 function hasStorage(): boolean {
   try {
@@ -248,6 +275,234 @@ interface ActiveSession {
 }
 
 let session: ActiveSession | null = null;
+let nativeListenerCleanup: (() => Promise<void> | void) | null = null;
+let nativePlayerWatcherCleanup: (() => void) | null = null;
+let nativeListenerBound = false;
+let notificationPromptedOnce = false;
+let nativeBridgeInitialized = false;
+
+function toNativeMimoConfig(settings: AppSettings['mimo']): NativeIdleCacheMimoConfig {
+  return {
+    apiKey: settings.apiKey,
+    baseUrl: settings.baseUrl,
+    authHeader: settings.authHeader,
+    outputFormat: settings.outputFormat === 'wav' ? 'wav' : 'mp3',
+    minIntervalMs: settings.minIntervalMs,
+    cloneMinIntervalMs: settings.cloneMinIntervalMs,
+    rateLimitCooldownSec: settings.rateLimitCooldownSec,
+  };
+}
+
+function extractVoiceRefs(voices: readonly ClonedVoice[]): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const voice of voices) {
+    if (voice.id && voice.base64Data) {
+      map[voice.id] = `data:${voice.mimeType};base64,${voice.base64Data}`;
+    }
+  }
+  return map;
+}
+
+/**
+ * 构造发送给 Android 原生后台 Worker 的入队载荷：
+ * - 与 player.ts 共用同一套 planChapterSegments / computeSegmentCacheKey / buildMimoPayload，确保缓存键零漂移；
+ * - 克隆参考音频按 voiceId 去重放入 voices 字典，每段只存 voiceRefId，避免大体积 base64 重复落盘。
+ */
+export function buildNativeEnqueuePayload(
+  input: IdleCacheInput,
+  preCachedKeys: ReadonlySet<string> = new Set(),
+): NativeIdleCacheEnqueuePayload {
+  const usedVoices: Record<string, string> = {};
+  const chapters: NativeIdleCacheChapterPayload[] = [];
+
+  for (const chapter of input.chapters) {
+    const { segments, plans } = planChapterSegments(chapter.lines, (line) =>
+      resolveVoiceForLine({
+        book: input.book,
+        characters: input.characters,
+        clonedVoices: input.clonedVoices,
+        settings: input.settings,
+        line,
+      }),
+    );
+
+    let totalLines = 0;
+    let cacheableLines = 0;
+    let offlineLines = 0;
+    const nativeSegments: NativeIdleCacheSegmentPayload[] = [];
+
+    for (const segment of segments) {
+      if (segment.lines[0]?.skip) continue;
+      const lineCount = segment.lines.length;
+      totalLines += lineCount;
+      const plan = plans[segment.startIndex];
+      const req = buildSegmentMimoRequest(plan, segment);
+      if (!req) {
+        offlineLines += lineCount;
+        continue;
+      }
+
+      let mimoPayload;
+      try {
+        mimoPayload = buildMimoPayload(req, input.settings.mimo);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('清洗后为空')) {
+          continue;
+        }
+        throw error;
+      }
+
+      const cacheKey = computeSegmentCacheKey(plan, segment);
+      let voiceRefId: string | undefined;
+      if (req.mode === 'mimo_clone' && plan.clonedVoice?.id && plan.clonedVoice.base64Data) {
+        voiceRefId = plan.clonedVoice.id;
+        if (!usedVoices[voiceRefId]) {
+          usedVoices[voiceRefId] = `data:${plan.clonedVoice.mimeType};base64,${plan.clonedVoice.base64Data}`;
+        }
+      }
+
+      cacheableLines += lineCount;
+      nativeSegments.push({
+        cacheKey,
+        lineCount,
+        mode: req.mode,
+        model: mimoPayload.model,
+        format: mimoPayload.audio.format,
+        presetVoice: req.mode === 'mimo_preset' ? mimoPayload.audio.voice : undefined,
+        voiceRefId,
+        messages: mimoPayload.messages,
+        preCached: preCachedKeys.has(cacheKey),
+      });
+    }
+
+    chapters.push({
+      chapterId: chapter.id,
+      chapterIndex: chapter.index,
+      title: chapter.title,
+      totalLines,
+      cacheableLines,
+      offlineLines,
+      segments: nativeSegments,
+    });
+  }
+
+  return {
+    bookId: input.book.id,
+    bookTitle: input.book.title,
+    chapters,
+    mimo: toNativeMimoConfig(input.settings.mimo),
+    voices: usedVoices,
+  };
+}
+
+function applyNativeSnapshot(snapshot: NativeIdleCacheStateSnapshot | null, options?: { fromInit?: boolean }): IdleCacheProgress | null {
+  if (!snapshot) {
+    if (idleCacheProgress.get()?.nativeBackground) {
+      idleCacheProgress.set(null);
+    }
+    return null;
+  }
+  const normalized: IdleCacheProgress = {
+    ...snapshot,
+    nativeBackground: true,
+    chapters: Array.isArray(snapshot.chapters) ? snapshot.chapters.map((c) => ({ ...c })) : [],
+  };
+  // 冷启动若磁盘记录是「已手动停止」，不主动弹窗/不进入活跃态，保持停止
+  if (options?.fromInit && normalized.manualStopped && normalized.status === 'stopped') {
+    savePersistedIdleQueue(null);
+    idleCacheProgress.set(null);
+    return null;
+  }
+  if (normalized.status === 'stopped' || normalized.status === 'done') {
+    savePersistedIdleQueue(null);
+  }
+  idleCacheProgress.set(normalized);
+  return normalized;
+}
+
+async function ensureNativeListeners(): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return;
+  if (!nativeListenerBound) {
+    nativeListenerBound = true;
+    try {
+      nativeListenerCleanup = await bridge.addStateListener((state) => {
+        applyNativeSnapshot(state);
+      });
+    } catch {
+      nativeListenerBound = false;
+    }
+  }
+  if (!nativePlayerWatcherCleanup) {
+    nativePlayerWatcherCleanup = playerEngine.subscribe((snap) => {
+      const current = idleCacheProgress.get();
+      if (snap.status === 'playing' && current?.nativeBackground && current.status === 'running') {
+        logDiag('info', 'idle_cache.pause_for_playback', {
+          bookId: current.bookId,
+          pendingChapters: current.chapters.filter((c) => c.state !== 'done').length,
+          nativeBackground: true,
+        });
+        void pauseIdleCache('正在播放，已自动暂停后台缓存并保留剩余队列（已缓存音频可直接试听）。', {
+          forPlayback: true,
+        });
+      }
+    });
+  }
+}
+
+/** 应用冷启动或弹窗打开时同步 Android 原生后台缓存状态（含系统强行停止后的滞留态校准） */
+export async function syncIdleCacheFromNative(): Promise<IdleCacheProgress | null> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return idleCacheProgress.get();
+  const isFirstInit = !nativeBridgeInitialized;
+  nativeBridgeInitialized = true;
+  await ensureNativeListeners();
+  try {
+    const [{ state }, perm] = await Promise.all([
+      bridge.getState(),
+      bridge.getNotificationPermissionStatus().catch(() => ({ state: 'granted' as const })),
+    ]);
+    idleCacheNotificationDeniedStore.set(perm.state === 'denied');
+    return applyNativeSnapshot(state, { fromInit: isFirstInit });
+  } catch {
+    return idleCacheProgress.get();
+  }
+}
+
+async function collectPreCachedKeys(input: IdleCacheInput): Promise<Set<string>> {
+  const allKeys = new Set<string>();
+  for (const chapter of input.chapters) {
+    const { segments, plans } = planChapterSegments(chapter.lines, (line) =>
+      resolveVoiceForLine({
+        book: input.book,
+        characters: input.characters,
+        clonedVoices: input.clonedVoices,
+        settings: input.settings,
+        line,
+      }),
+    );
+    for (const segment of segments) {
+      if (segment.lines[0]?.skip) continue;
+      const plan = plans[segment.startIndex];
+      if (!engineToMode(plan.engine)) continue;
+      allKeys.add(computeSegmentCacheKey(plan, segment));
+    }
+  }
+
+  const keyList = [...allKeys];
+  const preCached = await hasNativeCachedAudioBatch(keyList);
+  // 同步检查既有 IndexedDB 缓存，避免第一批已缓存的音频被原生 Worker 重复合成
+  for (const key of keyList) {
+    if (preCached.has(key)) continue;
+    try {
+      const hit = await getCachedAudio(key);
+      if (hit) preCached.add(key);
+    } catch {
+      // 忽略单条读库异常
+    }
+  }
+  return preCached;
+}
 
 function buildChapterEntry(
   chapter: Chapter,
@@ -352,7 +607,16 @@ function detachPlayerWatcher(current: ActiveSession): void {
 }
 
 /** 暂停闲时缓存：中断当前在途等待，但保留剩余待办章节队列（供试听已缓存段或稍后继续） */
-export async function pauseIdleCache(reason = '已暂停缓存，待办章节与已缓存音频均已保留。'): Promise<void> {
+export async function pauseIdleCache(
+  reason = '已暂停缓存，待办章节与已缓存音频均已保留。',
+  options?: { forPlayback?: boolean },
+): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (bridge && idleCacheProgress.get()?.nativeBackground) {
+    const res = await bridge.pause({ forPlayback: Boolean(options?.forPlayback), reason });
+    applyNativeSnapshot(res.state);
+    return;
+  }
   const current = session;
   if (!current || !current.controller) return;
   current.paused = true;
@@ -363,8 +627,19 @@ export async function pauseIdleCache(reason = '已暂停缓存，待办章节与
   await current.finished;
 }
 
-/** 彻底停止闲时缓存并清空待办队列（已写入的音频缓存保留） */
+/** 彻底停止闲时缓存并清空待办队列（已写入的音频缓存保留；手动停止后重启也保持停止） */
 export async function stopIdleCache(bookId?: string): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (bridge) {
+    const res = await bridge.stop(bookId ? { bookId } : {});
+    if (res.state) {
+      applyNativeSnapshot(res.state);
+    } else if (!bookId) {
+      idleCacheProgress.set(null);
+    }
+    logDiag('info', 'idle_cache.stopped', { bookId: bookId ?? res.state?.bookId ?? '', nativeBackground: true });
+  }
+
   const current = session;
   if (!current || (bookId && current.book.id !== bookId)) {
     const persisted = loadPersistedIdleQueue();
@@ -718,10 +993,113 @@ export function resumeIdleCache(
   launchRunner(current);
 }
 
+/**
+ * 跨端入口：Android 原生端走 WorkManager + dataSync 前台服务后台续跑（首次按需申请通知权限，拒绝仍启动）；
+ * Web / 桌面浏览器端走既有前台队列。
+ */
+export async function startIdleCacheAsync(input: IdleCacheInput): Promise<AppendResult> {
+  if (!isNativeIdleCacheAvailable()) {
+    return startIdleCache(input);
+  }
+  if (!parseApiKeys(input.settings.mimo.apiKey).length) {
+    throw new Error('请先在设置中填写 MiMo API Key');
+  }
+  if (!input.chapters.length) {
+    throw new Error('请选择要缓存的章节');
+  }
+
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return startIdleCache(input);
+
+  await ensureNativeListeners();
+
+  // 检查是否属于「新建队列」且正在播放（同书追加允许在播放暂停期间挂入队列）
+  const existing = (await bridge.getState()).state;
+  const hasSameBookActive =
+    existing &&
+    existing.bookId === input.book.id &&
+    (existing.status === 'running' ||
+      existing.status === 'paused' ||
+      (existing.status === 'error' && Boolean(existing.recoverable)));
+
+  if (!hasSameBookActive && playerEngine.getSnapshot().status === 'playing') {
+    throw new Error('请暂停播放后再开始闲时缓存');
+  }
+
+  // Android 13+ 首次开启后台缓存时按需申请 POST_NOTIFICATIONS；即使被拒绝，服务仍可启动且应用内保留停止入口
+  try {
+    const perm = await bridge.getNotificationPermissionStatus();
+    if (perm.state === 'prompt' && !notificationPromptedOnce) {
+      notificationPromptedOnce = true;
+      const requested = await bridge.requestNotificationPermission();
+      idleCacheNotificationDeniedStore.set(requested.state === 'denied');
+    } else {
+      idleCacheNotificationDeniedStore.set(perm.state === 'denied');
+    }
+  } catch {
+    // 通知权限查询/申请异常不阻断启动后台缓存服务
+  }
+
+  const preCachedKeys = await collectPreCachedKeys(input);
+  const payload = buildNativeEnqueuePayload(input, preCachedKeys);
+  const res = await bridge.enqueueChapters(payload);
+  savePersistedIdleQueue(null);
+  applyNativeSnapshot(res.state);
+
+  logDiag('info', hasSameBookActive ? 'idle_cache.append' : 'idle_cache.start', {
+    bookId: input.book.id,
+    addedCount: res.addedCount,
+    skippedDuplicates: res.skippedDuplicates,
+    totalQueued: res.state.chapterCount,
+    nativeBackground: true,
+  });
+
+  return {
+    addedCount: res.addedCount,
+    skippedDuplicates: res.skippedDuplicates,
+  };
+}
+
+/** 跨端恢复已暂停或系统中断的闲时缓存队列 */
+export async function resumeIdleCacheAsync(
+  refresh?: Pick<IdleCacheInput, 'book' | 'characters' | 'clonedVoices' | 'settings'>,
+): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) {
+    resumeIdleCache(refresh);
+    return;
+  }
+  if (playerEngine.getSnapshot().status === 'playing') {
+    throw new Error('请先暂停播放再继续缓存');
+  }
+  await ensureNativeListeners();
+  const res = await bridge.resume(
+    refresh
+      ? {
+          mimo: toNativeMimoConfig(refresh.settings.mimo),
+          voices: extractVoiceRefs(refresh.clonedVoices),
+        }
+      : {},
+  );
+  applyNativeSnapshot(res.state);
+}
+
 /** 测试用：彻底清空会话与持久化队列 */
 export function resetIdleCacheForTest(): void {
   if (session) detachPlayerWatcher(session);
   session = null;
+  if (nativeListenerCleanup) {
+    void nativeListenerCleanup();
+    nativeListenerCleanup = null;
+  }
+  if (nativePlayerWatcherCleanup) {
+    nativePlayerWatcherCleanup();
+    nativePlayerWatcherCleanup = null;
+  }
+  nativeListenerBound = false;
+  notificationPromptedOnce = false;
+  nativeBridgeInitialized = false;
+  idleCacheNotificationDeniedStore.set(false);
   savePersistedIdleQueue(null);
   idleCacheProgress.set(null);
 }

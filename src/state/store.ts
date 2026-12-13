@@ -64,7 +64,8 @@ import {
 } from './player';
 
 import { createStore, type WritableStore } from './signal';
-import { stopIdleCache } from './idleCache';
+import { stopIdleCache, syncIdleCacheFromNative } from './idleCache';
+import { clearAllNativeAudioCache, clearNativeBookAudioCache } from '../core/nativeIdleCache';
 
 export type { WritableStore };
 
@@ -238,6 +239,7 @@ export async function removeBook(bookId: string): Promise<void> {
     await hook(bookId);
   }
   await deleteBookRecord(bookId);
+  await clearNativeBookAudioCache(bookId);
   if (appStore.get().activeBookId === bookId) {
     clearActiveBook();
     releasePlaybackResources();
@@ -872,6 +874,7 @@ export function updateAppSettings(
 export async function clearAllAudioCache(): Promise<void> {
   await stopIdleCache();
   await clearAudioCacheDb();
+  await clearAllNativeAudioCache();
   showToast('已清空全部音频缓存', 'success');
 }
 
@@ -916,5 +919,5 @@ export async function initApp(): Promise<void> {
   applyReadingFont(settings.readingFont);
   applyFontScale(settings.fontScale);
   appStore.set((prev) => ({ ...prev, theme: settings.theme, settings }));
-  await Promise.all([refreshBooks(), refreshClonedVoices()]);
+  await Promise.all([refreshBooks(), refreshClonedVoices(), syncIdleCacheFromNative()]);
 }

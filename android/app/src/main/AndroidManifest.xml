@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!--
       密钥、书稿与克隆音频只存本机（AGENTS §6.4）：
@@ -40,9 +41,20 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
+
+        <!-- 第二批闲时音频缓存：为 WorkManager 前台服务声明 dataSync 类型（Android 14+ 强制） -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
+
+        <!-- 通知栏「停止缓存」动作接收器（仅应用内部可见，与应用内停止共享同一持久状态） -->
+        <receiver
+            android:name=".idlecache.IdleCacheActionReceiver"
+            android:exported="false" />
     </application>
 
-    <!-- Permissions：权限最小化（AGENTS §6.1） -->
+    <!-- Permissions：权限最小化（AGENTS §6.1），合并后最终清单由 CI 白名单校验 -->
 
     <!-- 访问 MiMo / LLM 等外部 API -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -53,4 +65,14 @@
       任一权限被拒就整次拒绝网页录音请求。该权限是安装期普通权限、不弹窗，必须声明。
     -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 第二批闲时音频缓存：用户主动启动的 dataSync 前台服务 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 第二批闲时音频缓存：Android 13+ 首次开启后台缓存时按需申请，拒绝仍可启动且应用内保留停止入口 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+      注：业务代码不自行持有 WakeLock；androidx.work:work-runtime 在合并清单时会自动带入
+      WAKE_LOCK、ACCESS_NETWORK_STATE 与 RECEIVE_BOOT_COMPLETED（以及 AndroidX 的
+      DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION），已同步写入 AGENTS.md §6.1 并受 CI 白名单约束。
+    -->
 </manifest>

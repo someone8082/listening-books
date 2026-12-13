@@ -1,0 +1,151 @@
+package cn.qinggu.tts.idlecache;
+
+import android.content.Context;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.work.BackoffPolicy;
+import androidx.work.Constraints;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
+import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * 闲时后台缓存调度总控：
+ * - 单一唯一 WorkManager 任务（UNIQUE_WORK_NAME），确保全局单执行者、串行合成；
+ * - 统一协调持久队列状态、通知栏清理与正在进行的 HTTP 连接中止。
+ */
+public final class IdleCacheController {
+
+    public static final String UNIQUE_WORK_NAME = "qinggu_idle_cache_v1";
+
+    private IdleCacheController() {}
+
+    public static boolean isWorkerRunning(@NonNull Context context) {
+        try {
+            List<WorkInfo> infos = WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
+                .get(3, TimeUnit.SECONDS);
+            if (infos == null) {
+                return false;
+            }
+            for (WorkInfo info : infos) {
+                if (info.getState() == WorkInfo.State.RUNNING) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+        return false;
+    }
+
+    public static boolean isWorkerActive(@NonNull Context context) {
+        try {
+            List<WorkInfo> infos = WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
+                .get(3, TimeUnit.SECONDS);
+            if (infos == null) {
+                return false;
+            }
+            for (WorkInfo info : infos) {
+                WorkInfo.State st = info.getState();
+                if (st == WorkInfo.State.RUNNING || st == WorkInfo.State.ENQUEUED || st == WorkInfo.State.BLOCKED) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+        return false;
+    }
+
+    /** 调度唯一后台任务：运行中绝不打断当前段（KEEP），否则允许立即替换旧退避任务（REPLACE） */
+    public static void scheduleWork(@NonNull Context context, boolean replaceIfIdle) {
+        Constraints constraints = new Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build();
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(IdleCacheWorker.class)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .build();
+
+        ExistingWorkPolicy policy = (replaceIfIdle && !isWorkerRunning(context))
+            ? ExistingWorkPolicy.REPLACE
+            : ExistingWorkPolicy.KEEP;
+
+        WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request);
+    }
+
+    public static void cancelWork(@NonNull Context context) {
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME);
+        IdleCacheWorker.abortActiveConnection();
+        IdleCacheNotifier.cancel(context);
+    }
+
+    public static IdleCacheStore.EnqueueOutcome enqueueChapters(
+        @NonNull Context context,
+        @NonNull String bookId,
+        @NonNull String bookTitle,
+        @NonNull JSONArray chapters,
+        @NonNull JSONObject mimo,
+        @Nullable JSONObject voices
+    ) throws IOException, JSONException {
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        IdleCacheStore.EnqueueOutcome outcome = store.enqueueChapters(bookId, bookTitle, chapters, mimo, voices);
+        if (outcome.shouldScheduleWorker) {
+            scheduleWork(context, true);
+        }
+        return outcome;
+    }
+
+    @Nullable
+    public static JSONObject pause(
+        @NonNull Context context,
+        boolean forPlayback,
+        @NonNull String reason
+    ) throws IOException {
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        JSONObject snapshot = store.pause(forPlayback, reason);
+        cancelWork(context);
+        return snapshot;
+    }
+
+    @Nullable
+    public static JSONObject resume(
+        @NonNull Context context,
+        @Nullable JSONObject optionalMimo,
+        @Nullable JSONObject optionalVoices
+    ) throws IOException {
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        JSONObject snapshot = store.resume(optionalMimo, optionalVoices);
+        scheduleWork(context, true);
+        return snapshot;
+    }
+
+    @Nullable
+    public static JSONObject manualStop(
+        @NonNull Context context,
+        @Nullable String optionalBookId
+    ) throws IOException {
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        JSONObject snapshot = store.manualStop(optionalBookId);
+        if (optionalBookId == null || optionalBookId.isEmpty() || snapshot == null || snapshot.optBoolean("manualStopped", false)) {
+            cancelWork(context);
+        }
+        return snapshot;
+    }
+
+    @Nullable
+    public static JSONObject reconcileAndGetSnapshot(@NonNull Context context) {
+        boolean active = isWorkerActive(context);
+        return IdleCacheStore.getInstance(context).reconcileWithWorkerState(active);
+    }
+}

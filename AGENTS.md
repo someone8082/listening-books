@@ -72,10 +72,16 @@
 
 ### 6.1 轻量化与依赖纪律
 - **控制体积**：本产品定位轻量化工具，禁止引入重型 UI 组件库（如 MUI、Ant Design 等）、重型浏览器 Wasm 编解码器（如 ffmpeg.wasm）或冗余状态管理框架。新增任何生产运行时依赖前须评估必要性与打包体积。
-- **权限最小化**：Android 工程仅声明以下三项，不申请定位、通讯录、后台常驻保活等无关权限：
-  - `INTERNET`：访问 MiMo / LLM 等外部 API。
-  - `RECORD_AUDIO`：应用内麦克风录制克隆参考音频（运行时权限，仅录音时申请）。
-  - `MODIFY_AUDIO_SETTINGS`：Capacitor 的 `WebChromeClient` 处理 `getUserMedia` 时**同时请求**该权限，任一被拒就整次拒绝网页录音。它是安装期普通权限、不弹窗，属于桥接必需项而非额外能力。
+- **权限最小化**：Android 工程严格按需声明权限，不申请定位、通讯录、悬浮窗或恶意保活等无关权限，最终合并后的 `AndroidManifest.xml` 由 CI 白名单校验：
+  - 应用显式声明（6 项）：
+    - `INTERNET`：访问 MiMo / LLM 等外部 API。
+    - `RECORD_AUDIO`：应用内麦克风录制克隆参考音频（运行时权限，仅录音时申请）。
+    - `MODIFY_AUDIO_SETTINGS`：Capacitor 的 `WebChromeClient` 处理 `getUserMedia` 时**同时请求**该权限，任一被拒就整次拒绝网页录音；属安装期普通权限、不弹窗。
+    - `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_DATA_SYNC`：第二批用户主动启动的闲时音频缓存 `dataSync` 前台服务。
+    - `POST_NOTIFICATIONS`：Android 13+ 首次开启后台闲时缓存时按需申请；用户拒绝后服务仍可启动，应用内始终保留停止入口。
+  - 依赖自动合并（4 项，业务代码不自行持有 `WakeLock`）：
+    - `WAKE_LOCK` / `ACCESS_NETWORK_STATE` / `RECEIVE_BOOT_COMPLETED`：由 `androidx.work:work-runtime` 合并，用于托管唤醒、网络约束与非手动停止待办的断点恢复（用户手动停止会 `cancelUniqueWork` 并持久化 `manualStopped=true`，重启后仍保持停止）。
+    - `${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`：由 `androidx.core` 合并的内部签名级保护权限。
 - **禁止云端备份**：`allowBackup=false` + `fullBackupContent=false`，并由 `dataExtractionRules` 显式排除 `root` 与 `external` 两个域，避免 API Key / 书稿 / 克隆音频进入系统云备份或设备迁移。
 
 ### 6.2 架构分层与代码质量

@@ -6,15 +6,18 @@ import {
 } from '../core/mimoTts';
 import {
   analyzeIdleCacheChapters,
+  idleCacheNotificationDeniedStore,
   idleCacheProgress,
   loadPersistedIdleQueue,
   pauseIdleCache,
-  resumeIdleCache,
-  startIdleCache,
+  resumeIdleCacheAsync,
+  startIdleCacheAsync,
   stopIdleCache,
+  syncIdleCacheFromNative,
   type IdleCacheInput,
   type IdleCachePhase,
 } from '../state/idleCache';
+import { isNativeIdleCacheAvailable } from '../core/nativeIdleCache';
 import { saveCharacterProfile } from '../state/store';
 
 interface IdleCacheDialogProps extends IdleCacheInput {
@@ -53,11 +56,13 @@ function defaultNarratorChoice(input: IdleCacheInput): string {
 
 export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDialogProps) {
   const [progress, setProgress] = useState(idleCacheProgress.get);
+  const [notificationDenied, setNotificationDenied] = useState(idleCacheNotificationDeniedStore.get);
   const [showResult, setShowResult] = useState(
     () =>
       progress?.status === 'running' ||
       progress?.status === 'paused' ||
-      progress?.bookId === input.book.id,
+      (progress?.status === 'error' && Boolean(progress.recoverable)) ||
+      (progress?.status === 'done' && progress.bookId === input.book.id),
   );
   const [appendOpen, setAppendOpen] = useState(false);
   const [first, setFirst] = useState(activeIndex);
@@ -72,7 +77,14 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     const sync = (): void => setProgress(idleCacheProgress.get());
     const unsubscribe = idleCacheProgress.subscribe(sync);
     sync();
-    return unsubscribe;
+    const syncNotif = (): void => setNotificationDenied(idleCacheNotificationDeniedStore.get());
+    const unsubNotif = idleCacheNotificationDeniedStore.subscribe(syncNotif);
+    syncNotif();
+    void syncIdleCacheFromNative();
+    return () => {
+      unsubscribe();
+      unsubNotif();
+    };
   }, []);
 
   useEffect(() => {
@@ -126,7 +138,7 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
   const enqueueSelection = async (): Promise<void> => {
     try {
       const characters = await applyNarratorSwitchIfNeeded();
-      startIdleCache({
+      await startIdleCacheAsync({
         ...input,
         characters,
         chapters: selectedChapters,
@@ -139,10 +151,10 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     }
   };
 
-  const recoverPersisted = (): void => {
+  const recoverPersisted = async (): Promise<void> => {
     if (recoverableChapters.length === 0) return;
     try {
-      startIdleCache({ ...input, chapters: recoverableChapters });
+      await startIdleCacheAsync({ ...input, chapters: recoverableChapters });
       setError('');
       setShowResult(true);
     } catch (cause) {
@@ -150,9 +162,9 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     }
   };
 
-  const handleResume = (): void => {
+  const handleResume = async (): Promise<void> => {
     try {
-      resumeIdleCache({
+      await resumeIdleCacheAsync({
         book: input.book,
         characters: input.characters,
         clonedVoices: input.clonedVoices,
@@ -337,6 +349,16 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
             {result.status === 'done' ? (
               <p role="status">队列已全部缓存完成，断网播放时会自动复用已缓存音频。</p>
             ) : null}
+            {result.nativeBackground && running ? (
+              <p class="field__hint">
+                已由 Android 前台服务托管：划掉最近任务后在系统允许时仍会继续；手动点击「停止缓存」后会彻底停止并保持停止。
+              </p>
+            ) : null}
+            {notificationDenied && (result.nativeBackground || isNativeIdleCacheAvailable()) ? (
+              <p class="field__hint" role="status">
+                未开启通知权限，后台缓存仍可运行；如需停止任务，请直接点击下方「停止缓存」。
+              </p>
+            ) : null}
             {result.message ? <p role="status">{result.message}</p> : null}
 
             {result.chapters.length > 0 ? (
@@ -369,12 +391,14 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
         ) : (
           <div class="modal__body stack">
             <p>
-              按当前配音配置串行合成 MiMo 音频并持久化队列。缓存途中可随时追加章节；试听已缓存段时自动暂停并保留待办。
+              {isNativeIdleCacheAvailable()
+                ? '按当前配音配置通过 Android 后台服务串行合成 MiMo 音频并逐段落盘。划掉最近任务后系统允许时继续；中途可随时追加章节，手动停止后保持停止。'
+                : '按当前配音配置串行合成 MiMo 音频并持久化队列。缓存途中可随时追加章节；试听已缓存段时自动暂停并保留待办。'}
             </p>
             {recoverableChapters.length > 0 ? (
               <div class="cooldown-banner" role="status">
                 <span>检测到上次未完成的队列（剩余 {recoverableChapters.length} 章）</span>
-                <button type="button" class="btn btn--primary btn--sm" onClick={recoverPersisted}>
+                <button type="button" class="btn btn--primary btn--sm" onClick={() => void recoverPersisted()}>
                   恢复队列
                 </button>
               </div>
@@ -397,16 +421,16 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
               <button type="button" class="btn btn--ghost btn--sm" onClick={() => void pauseIdleCache()}>
                 暂停
               </button>
-              <button type="button" class="btn btn--danger btn--sm" onClick={() => void stopIdleCache()}>
+              <button type="button" class="btn btn--danger btn--sm" onClick={() => { setShowResult(true); void stopIdleCache(); }}>
                 停止缓存
               </button>
             </>
           ) : paused || retryWait ? (
             <>
-              <button type="button" class="btn btn--primary btn--sm" onClick={handleResume}>
+              <button type="button" class="btn btn--primary btn--sm" onClick={() => void handleResume()}>
                 {retryWait ? '重试继续' : '继续缓存'}
               </button>
-              <button type="button" class="btn btn--danger btn--sm" onClick={() => void stopIdleCache()}>
+              <button type="button" class="btn btn--danger btn--sm" onClick={() => { setShowResult(true); void stopIdleCache(); }}>
                 清空队列
               </button>
             </>
