@@ -10,10 +10,12 @@
 
 import type {
   AgeTag,
+  Chapter,
   CharacterProfile,
   ClonedVoice,
   GenderTag,
   LlmSettings,
+  ScriptLine,
   TtsEngine,
 } from '../types/models';
 import {
@@ -43,11 +45,14 @@ export interface AnnotatedLine {
 }
 
 /**
- * 归一化句内音频标签：拆分 `[xxx]` 并去重，保留出现顺序。
- * 直接字段与 hint 里可能写着同一个标签，重复拼接会让 TTS 连读两次。
- * 不含方括号的来源（AI 偶尔直接给「轻叹」）按单个标签原样保留，避免误清空。
+ * 归一化句内音频标签。
+ *
+ * - **只有方括号内容才算标签**：`hint` 里常写「压低声音，放慢语速。」这种普通指导语，
+ *   一旦被当成标签拼进 assistant 正文，就会让 TTS 把指导语念出来。
+ * - 裸词兜底只给显式 `inlinetag` 字段（AI 偶尔写「轻叹」），统一规范成 `[轻叹]`；
+ *   含标点或过长的文本一律丢弃，避免把整句指导语包成标签。
  */
-function collectInlineTags(sources: readonly string[]): string[] {
+function collectInlineTags(explicit: string, hint: string): string[] {
   const seen = new Set<string>();
   const tags: string[] = [];
   const push = (value: string): void => {
@@ -56,16 +61,72 @@ function collectInlineTags(sources: readonly string[]): string[] {
     seen.add(tag);
     tags.push(tag);
   };
+  const pushBracketed = (source: string): void => {
+    for (const match of source.matchAll(/\[[^\]]+\]/g)) push(match[0]);
+  };
 
-  for (const source of sources) {
-    const trimmed = source.trim();
-    if (!trimmed) continue;
-    const bracketed = [...trimmed.matchAll(/\[[^\]]+\]/g)].map((match) => match[0]);
-    if (bracketed.length === 0) push(trimmed);
-    else bracketed.forEach(push);
+  const explicitText = explicit.trim();
+  if (explicitText) {
+    const bracketed = [...explicitText.matchAll(/\[[^\]]+\]/g)].map((match) => match[0]);
+    if (bracketed.length > 0) {
+      bracketed.forEach(push);
+    } else if (/^[^\s，。！？、,.!?；;：:（）()[\]]{1,8}$/.test(explicitText)) {
+      // 裸词兜底只接受单个短词（"轻叹" → "[轻叹]"）；
+      // 带标点或含空白的整句一定是指导语，直接丢弃
+      push(`[${explicitText}]`);
+    }
   }
 
+  // hint 只取方括号标签，裸词一律忽略
+  pushBracketed(hint);
+
   return tags;
+}
+
+/** 清掉历史版本误存进 inlineTag 的普通指导语，只保留合法 `[标签]` */
+export function sanitizeInlineTag(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const tags = [...raw.matchAll(/\[[^\]]+\]/g)].map((match) => match[0]);
+  return tags.length > 0 ? [...new Set(tags)].join(' ') : undefined;
+}
+
+/** 清洗章节里所有脏 inlineTag（打开旧书时调用，幂等） */
+export function sanitizeChapterInlineTags(chapter: Chapter): Chapter {
+  let changed = false;
+  const lines = chapter.lines.map((line) => {
+    if (!line.inlineTag) return line;
+    const clean = sanitizeInlineTag(line.inlineTag);
+    if (clean === line.inlineTag) return line;
+    changed = true;
+    if (!clean) {
+      const next = { ...line };
+      delete next.inlineTag;
+      return next;
+    }
+    return { ...line, inlineTag: clean };
+  });
+  return changed ? { ...chapter, lines } : chapter;
+}
+
+/**
+ * 用标注结果回填单行。
+ *
+ * `inlineTag` 不做 `?? 旧值` 兜底：标注是按行全量返回的，缺省即表示「这句没有句内标签」。
+ * 否则重跑标注时旧的脏值（曾被误存成指导语）会一直留着，继续污染朗读正文与缓存键。
+ */
+export function mergeAnnotationLine(
+  line: ScriptLine,
+  ann: AnnotatedLine,
+  speakerId: string,
+): ScriptLine {
+  return {
+    ...line,
+    speakerId,
+    styleTag: ann.tag ?? line.styleTag,
+    inlineTag: ann.inlineTag,
+    directingHint: ann.hint ?? line.directingHint,
+    skip: ann.skip ?? line.skip,
+  };
 }
 
 export interface AnnotatedCharacter {
@@ -177,7 +238,7 @@ export function normalizeAnnotation(
           : typeof l.inlineTag === 'string'
             ? l.inlineTag.trim()
             : '';
-      const inlineTag = collectInlineTags([directInline, rawHint]).join(' ');
+      const inlineTag = collectInlineTags(directInline, rawHint).join(' ');
       if (inlineTag) line.inlineTag = inlineTag;
       const cleanedHint = rawHint.replace(/\[[^\]]+\]/g, '').trim();
       if (cleanedHint) line.hint = cleanedHint;

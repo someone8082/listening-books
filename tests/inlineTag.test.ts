@@ -1,6 +1,11 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { normalizeAnnotation } from '../src/core/aiService';
+import {
+  mergeAnnotationLine,
+  normalizeAnnotation,
+  sanitizeChapterInlineTags,
+  sanitizeInlineTag,
+} from '../src/core/aiService';
 import { buildCacheKey, getCachedAudio, putCachedAudio } from '../src/core/audioCache';
 import {
   makeNarratorCharacter,
@@ -72,6 +77,120 @@ describe('句内音频标签进入朗读正文', () => {
     );
     const assistant = payload.messages.find((m) => m.role === 'assistant');
     expect(assistant?.content).toContain('[轻叹]');
+  });
+
+  it('普通 hint 不会被当成标签（只有方括号才算）', () => {
+    const res = normalizeAnnotation(
+      { lines: [{ i: 0, speaker: '旁白', hint: '压低声音，放慢语速。' }] },
+      1,
+      [],
+    );
+    expect(res.lines[0].inlineTag).toBeUndefined();
+    expect(res.lines[0].hint).toBe('压低声音，放慢语速。');
+  });
+
+  it('显式 inlinetag 的裸词规范为方括号，指导语一律丢弃', () => {
+    const bare = normalizeAnnotation(
+      { lines: [{ i: 0, speaker: '旁白', inlinetag: '轻叹', hint: '压低声音' }] },
+      1,
+      [],
+    );
+    expect(bare.lines[0].inlineTag).toBe('[轻叹]');
+
+    const prose = normalizeAnnotation(
+      { lines: [{ i: 0, speaker: '旁白', inlinetag: '压低声音，放慢语速。' }] },
+      1,
+      [],
+    );
+    expect(prose.lines[0].inlineTag).toBeUndefined();
+  });
+
+  it('纯原声克隆：只有普通 hint 时正文不被污染且不产生 user 消息', () => {
+    // 完整链路：标注结果 → 回填行 → 合成 payload
+    const annotated = normalizeAnnotation(
+      { lines: [{ i: 0, speaker: '旁白', hint: '压低声音，放慢语速。' }] },
+      1,
+      [],
+    );
+    const line = mergeAnnotationLine(
+      { id: 'l1', index: 0, text: '天亮了。', isDialogue: false, speakerId: NARRATOR_ID },
+      annotated.lines[0],
+      NARRATOR_ID,
+    );
+
+    const payload = buildMimoPayload(
+      {
+        mode: 'mimo_clone',
+        text: line.text,
+        styleTag: line.styleTag,
+        inlineTag: line.inlineTag,
+        directingHint: line.directingHint,
+        clonedVoice: {
+          mimeType: 'audio/wav',
+          base64Data: 'UklGRg==',
+          defaultStyle: '',
+          // 纯原声：不传 sceneMode，默认 pure
+        },
+      },
+      { ...DEFAULT_SETTINGS.mimo },
+    );
+    const assistant = payload.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('天亮了。');
+    expect(payload.messages.some((m) => m.role === 'user')).toBe(false);
+  });
+
+  it('composeAssistantContent 忽略非方括号的 inlineTag', () => {
+    expect(composeAssistantContent('天亮了。', '', '压低声音，放慢语速。')).toBe('天亮了。');
+  });
+});
+
+describe('历史脏数据清洗', () => {
+  it('sanitizeInlineTag 只保留方括号标签', () => {
+    expect(sanitizeInlineTag('压低声音，放慢语速。')).toBeUndefined();
+    expect(sanitizeInlineTag('[轻叹] [轻叹]')).toBe('[轻叹]');
+    expect(sanitizeInlineTag('压低声音 [轻叹]')).toBe('[轻叹]');
+    expect(sanitizeInlineTag(undefined)).toBeUndefined();
+  });
+
+  it('sanitizeChapterInlineTags 清掉脏值且不改动干净章节', () => {
+    const base = {
+      id: 'b1:0',
+      bookId: 'b1',
+      index: 0,
+      title: '第一章',
+      charCount: 10,
+    };
+    const dirty = sanitizeChapterInlineTags({
+      ...base,
+      lines: [
+        { id: 'l1', index: 0, text: '天亮了。', isDialogue: false, speakerId: NARRATOR_ID, inlineTag: '压低声音，放慢语速。' },
+        { id: 'l2', index: 1, text: '她抬头。', isDialogue: false, speakerId: NARRATOR_ID, inlineTag: '[轻叹]' },
+      ],
+    });
+    expect(dirty.lines[0].inlineTag).toBeUndefined();
+    expect(dirty.lines[1].inlineTag).toBe('[轻叹]');
+
+    const clean = {
+      ...base,
+      lines: [{ id: 'l1', index: 0, text: '天亮了。', isDialogue: false, speakerId: NARRATOR_ID }],
+    };
+    // 无脏值时返回同一引用，避免无意义重渲染
+    expect(sanitizeChapterInlineTags(clean)).toBe(clean);
+  });
+
+  it('重新标注时缺省 inlineTag 会清掉旧值', () => {
+    const line: ScriptLine = {
+      id: 'l1',
+      index: 0,
+      text: '天亮了。',
+      isDialogue: false,
+      speakerId: NARRATOR_ID,
+      inlineTag: '压低声音，放慢语速。',
+      styleTag: '(哽咽)',
+    };
+    const merged = mergeAnnotationLine(line, { i: 0, speaker: '旁白' }, NARRATOR_ID);
+    expect(merged.inlineTag).toBeUndefined();
+    expect(merged.styleTag).toBe('(哽咽)');
   });
 });
 

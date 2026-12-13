@@ -284,8 +284,11 @@ export function composeAssistantContent(
   if (!cleaned) return '';
 
   const style = styleTag?.trim() ?? '';
-  const inlineTags = (inlineTag?.match(/\[[^\]]+\]/g) ?? (inlineTag?.trim() ? [inlineTag.trim()] : []))
-    .filter((tag, index, all) => all.indexOf(tag) === index);
+  // 只认方括号标签：hint / 旧数据里可能残留「压低声音，放慢语速」这类指导语，
+  // 它不是标签，绝不能拼进待朗读正文（会被 TTS 念出来）
+  const inlineTags = (inlineTag?.match(/\[[^\]]+\]/g) ?? []).filter(
+    (tag, index, all) => all.indexOf(tag) === index,
+  );
 
   // 原文已自带段首风格时先剥掉，最后统一拼一份，避免 (哽咽)(哽咽)[轻叹] 这种重复
   const body = style && cleaned.startsWith(style) ? cleaned.slice(style.length).trimStart() : cleaned;

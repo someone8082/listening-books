@@ -7,6 +7,7 @@ import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
 import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
+import { mergeAnnotationLine, sanitizeChapterInlineTags } from '../core/aiService';
 import {
   computeSentenceCounts,
   makeCharacterProfile,
@@ -227,7 +228,7 @@ export async function openBook(bookId: string, chapterIndex?: number): Promise<v
   try {
     const book = await getBook(bookId);
     if (!book) throw new Error('这本书已不在书架中');
-    const chapters = await listChapters(bookId);
+    const chapters = (await listChapters(bookId)).map(sanitizeChapterInlineTags);
     if (chapters.length === 0) throw new Error('这本书没有可朗读的章节');
 
     const targetIndex = Math.min(
@@ -521,14 +522,7 @@ export async function applyAnnotation(
         : speakerName
           ? (nameToId.get(speakerName) ?? line.speakerId)
           : line.speakerId;
-    return {
-      ...line,
-      speakerId,
-      styleTag: ann.tag ?? line.styleTag,
-      inlineTag: ann.inlineTag ?? line.inlineTag,
-      directingHint: ann.hint ?? line.directingHint,
-      skip: ann.skip ?? line.skip,
-    };
+    return mergeAnnotationLine(line, ann, speakerId);
   });
 
   const nextChapter: Chapter = { ...chapter, lines, aiAnnotated: true };
