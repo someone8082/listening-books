@@ -160,8 +160,20 @@ export interface CustomTtsSettings {
   voice: string;
 }
 
+/** LLM 供应商标识：决定设置页预设与默认端点（实际请求只看 baseUrl/model） */
+export type LlmProvider =
+  | 'deepseek'
+  | 'openai'
+  | 'gemini'
+  | 'qwen'
+  | 'volcengine'
+  | 'glm'
+  | 'kimi'
+  | 'mimo'
+  | 'custom';
+
 export interface LlmSettings {
-  provider: 'deepseek' | 'gemini' | 'mimo' | 'custom';
+  provider: LlmProvider;
   apiKey: string;
   baseUrl: string;
   model: string;

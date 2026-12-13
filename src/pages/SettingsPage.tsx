@@ -13,6 +13,7 @@ import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics'
 import { shareTextFile } from '../core/nativeExport';
 import { joinEndpoint } from '../core/httpClient';
 import { testLlmConnection } from '../core/aiService';
+import { LLM_PROVIDER_PRESETS, findProviderPreset } from '../core/llmProviders';
 import {
   CLONE_SCENE_OPTIONS,
   MIMO_BASE_URL_PRESETS,
@@ -85,23 +86,6 @@ const FONT_SCALE_OPTIONS: ReadonlyArray<{
   { value: 'standard', label: '标准' },
   { value: 'comfortable', label: '舒适' },
   { value: 'large', label: '大字' },
-];
-
-const LLM_PRESETS: ReadonlyArray<{
-  id: 'deepseek' | 'gemini' | 'mimo' | 'custom';
-  label: string;
-  baseUrl: string;
-  model: string;
-}> = [
-  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  {
-    id: 'gemini',
-    label: 'Gemini(兼容)',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.5-flash',
-  },
-  { id: 'mimo', label: 'MiMo LLM', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.6-flash' },
-  { id: 'custom', label: '自定义', baseUrl: '', model: '' },
 ];
 
 const STORE_LABELS: Record<StoreStat['name'], string> = {
@@ -870,7 +854,7 @@ export function SettingsPage() {
             <div class="field">
               <span class="field__label">供应商预设</span>
               <div class="pill-row">
-                {LLM_PRESETS.map((preset) => (
+                {LLM_PROVIDER_PRESETS.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
@@ -889,6 +873,9 @@ export function SettingsPage() {
                   </button>
                 ))}
               </div>
+              {findProviderPreset(settings.llm.provider).hint ? (
+                <p class="field__hint">{findProviderPreset(settings.llm.provider).hint}</p>
+              ) : null}
             </div>
             <div class="field-grid">
               <label class="field">

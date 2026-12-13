@@ -212,7 +212,8 @@
 
 ### 3.4 模块四：AI 角色解析与「AI 阅读」（BYOK）
 1. **LLM 接入层**：
-   - 统一采用 OpenAI 兼容 `/chat/completions`，设置页提供一键预设：**DeepSeek**（`https://api.deepseek.com/v1`, `deepseek-chat`）、**Gemini OpenAI 兼容端点**、**小米 MiMo LLM**、**自定义兼容接口**，带「连接测试」按钮。
+   - 统一采用 OpenAI 兼容 `/chat/completions` + Bearer 鉴权，设置页提供一键预设：**DeepSeek**（`https://api.deepseek.com/v1`, `deepseek-flash`）、**OpenAI**、**Gemini OpenAI 兼容端点**、**通义千问（DashScope 兼容模式）**、**火山方舟**、**智谱 GLM**、**Kimi**、**小米 MiMo LLM**、**自定义兼容接口**，带「连接测试」按钮。预设只预填端点与模型名，地域/工作空间地址可自行修改。
+   - **temperature 兼容**：对已知不接受该参数的模型族（OpenAI o 系列、GPT-5、DeepSeek reasoner、Kimi K3 等）不发送 `temperature`；未知模型若返回 400 且错误正文提到 temperature，自动去掉该参数重试一次。
 2. **全书分批 AI 角色解析**：
    - 将全书按约 15,000–25,000 字切分为批次（展示解析进度与断点续传状态，支持随时停止）。
    - Prompt 要求严格输出 JSON：`characters: [{ name, aliases, gender, ageGroup, voiceDescription }]` 与 `attributions: [{ lineId, speakerName, styleTag }]`。

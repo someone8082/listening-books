@@ -215,4 +215,35 @@ describe('MiMo LLM 旧预设迁移', () => {
     );
     expect(loadSettings().llm.model).toBe('mimo-v2');
   });
+
+  it('DeepSeek 旧模型名在官方端点迁移为 deepseek-flash', () => {
+    for (const model of ['deepseek-chat', 'deepseek-reasoner']) {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          llm: { provider: 'deepseek', apiKey: 'x', baseUrl: 'https://api.deepseek.com/v1', model },
+        }),
+      );
+      expect(loadSettings().llm.model).toBe('deepseek-flash');
+    }
+  });
+
+  it('第三方端点上的 deepseek-chat 保持原样', () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        llm: {
+          provider: 'deepseek',
+          apiKey: 'x',
+          baseUrl: 'https://my-proxy.example/v1',
+          model: 'deepseek-chat',
+        },
+      }),
+    );
+    expect(loadSettings().llm.model).toBe('deepseek-chat');
+  });
+
+  it('默认 LLM 使用未停用的 deepseek-flash', () => {
+    expect(DEFAULT_SETTINGS.llm.model).toBe('deepseek-flash');
+  });
 });

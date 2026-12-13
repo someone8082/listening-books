@@ -24,6 +24,7 @@ import {
   joinEndpoint,
   type HttpTransport,
 } from './httpClient';
+import { supportsTemperature } from './llmProviders';
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -485,6 +486,8 @@ export interface LlmCallOptions {
   json?: boolean;
   temperature?: number;
   signal?: AbortSignal;
+  /** 内部用：服务端拒绝 temperature 后，去掉该参数重试一次 */
+  omitTemperature?: boolean;
 }
 
 function llmEndpoint(baseUrl: string): string {
@@ -518,12 +521,13 @@ export async function llmChat(
   const url = llmEndpoint(settings.baseUrl);
   if (!/^https?:\/\//i.test(url)) throw new LlmApiError('LLM Base URL 无效，需以 https:// 开头', 400);
 
-  const body = JSON.stringify({
-    model: settings.model,
-    messages,
-    temperature: options.temperature ?? 0.2,
-    ...(options.json ? { response_format: { type: 'json_object' } } : {}),
-  });
+  const payload: Record<string, unknown> = { model: settings.model, messages };
+  // 推理类模型（o 系列 / GPT-5 / Kimi K3 等）不接受自定义温度，直接不发该字段
+  if (!options.omitTemperature && supportsTemperature(settings.model)) {
+    payload.temperature = options.temperature ?? 0.2;
+  }
+  if (options.json) payload.response_format = { type: 'json_object' };
+  const body = JSON.stringify(payload);
   const response = await httpRequest(
     {
       url,
@@ -538,11 +542,17 @@ export async function llmChat(
     deps.transport ?? defaultHttpTransport,
   );
   if (response.status !== 200) {
-    // 有些 OpenAI 兼容端点不支持 response_format：400 时自动不带该字段降级重试一次
-    if (options.json && response.status === 400) {
-      return llmChat(settings, messages, deps, { ...options, json: false });
-    }
     const detail = extractLlmError(response.text);
+    if (response.status === 400) {
+      // 模型不接受自定义温度：去掉 temperature 重试一次（未知模型也能自动兼容）
+      if (!options.omitTemperature && /temperature/i.test(detail)) {
+        return llmChat(settings, messages, deps, { ...options, omitTemperature: true });
+      }
+      // 有些 OpenAI 兼容端点不支持 response_format：自动不带该字段降级重试一次
+      if (options.json) {
+        return llmChat(settings, messages, deps, { ...options, json: false });
+      }
+    }
     throw new LlmApiError(
       `LLM 请求失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
       response.status,

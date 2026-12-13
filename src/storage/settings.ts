@@ -47,7 +47,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     provider: 'deepseek',
     apiKey: '',
     baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
+    // deepseek-chat / deepseek-reasoner 已于 2026-07-24 停用，官方现用 deepseek-flash
+    model: 'deepseek-flash',
   },
 };
 
@@ -110,18 +111,27 @@ const LEGACY_GLOBAL_STYLE = '自然、清晰地朗读';
  */
 const OFFICIAL_MIMO_HOSTS = new Set(['api.xiaomimimo.com', 'token-plan-cn.xiaomimimo.com']);
 
-function isOfficialMimoEndpoint(baseUrl: string): boolean {
+function isOfficialHost(baseUrl: string, hosts: ReadonlySet<string>): boolean {
   const raw = baseUrl.trim();
   if (!raw) return false;
   try {
     const url = new URL(raw);
     const protocolOk = url.protocol === 'https:' || url.protocol === 'http:';
-    return protocolOk && OFFICIAL_MIMO_HOSTS.has(url.hostname.toLowerCase());
+    return protocolOk && hosts.has(url.hostname.toLowerCase());
   } catch {
     // 非法 URL / 相对路径一律视为自定义端点
     return false;
   }
 }
+
+function isOfficialMimoEndpoint(baseUrl: string): boolean {
+  return isOfficialHost(baseUrl, OFFICIAL_MIMO_HOSTS);
+}
+
+const OFFICIAL_DEEPSEEK_HOSTS = new Set(['api.deepseek.com']);
+
+/** 已停用的 DeepSeek 旧模型名（2026-07-24 之后调用会失败） */
+const LEGACY_DEEPSEEK_MODELS = new Set(['deepseek-chat', 'deepseek-reasoner']);
 
 function migrateSettings(settings: AppSettings): AppSettings {
   if (settings.mimo.globalStyle.trim() === LEGACY_GLOBAL_STYLE) {
@@ -130,6 +140,13 @@ function migrateSettings(settings: AppSettings): AppSettings {
   // 仅官方端点下把旧预设 mimo-v2 精确迁移到 mimo-v2.6-flash（自定义模型名与第三方地址保持原样）
   if (isOfficialMimoEndpoint(settings.llm.baseUrl) && settings.llm.model.trim() === 'mimo-v2') {
     settings.llm.model = 'mimo-v2.6-flash';
+  }
+  // DeepSeek 旧模型名已停用：仅官方端点下改为 deepseek-flash
+  if (
+    isOfficialHost(settings.llm.baseUrl, OFFICIAL_DEEPSEEK_HOSTS) &&
+    LEGACY_DEEPSEEK_MODELS.has(settings.llm.model.trim())
+  ) {
+    settings.llm.model = 'deepseek-flash';
   }
   return settings;
 }
