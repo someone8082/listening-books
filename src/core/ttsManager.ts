@@ -8,10 +8,11 @@
 import type { TtsEngine } from '../types/models';
 import { clampSystemRate } from './playerEngine';
 import {
-  SystemSpeechBackend,
+  createSystemSpeechBackend,
   type SpeechBackend,
   type SpeakOptions,
 } from './systemTts';
+import { isNativePlatform } from './platform';
 
 export type UnavailableReason =
   | 'mimo_not_configured'
@@ -66,7 +67,7 @@ const CUSTOM_NOT_READY = '尚未启用自定义 TTS，当前使用系统离线�
 export class TtsManager {
   private readonly backend: SpeechBackend;
 
-  constructor(backend: SpeechBackend = new SystemSpeechBackend()) {
+  constructor(backend: SpeechBackend = createSystemSpeechBackend()) {
     this.backend = backend;
   }
 
@@ -114,7 +115,9 @@ export class TtsManager {
     if (!this.backend.isAvailable()) {
       throw new TtsUnavailableError(
         'system_tts_unsupported',
-        '当前浏览器不支持系统语音合成，请更换 Chrome / Edge 或使用 Android 应用',
+        isNativePlatform()
+          ? '本机没有可用的系统语音引擎，请在系统设置中安装或启用文字转语音（如 Google 文字转语音），或配置 MiMo 音色'
+          : '当前浏览器不支持系统语音合成，请使用 Chrome / Edge，或安装 Android 版应用',
       );
     }
 

@@ -1,10 +1,16 @@
 apply plugin: 'com.android.application'
 
+// 固定测试签名：CI 每次出包用同一份 keystore，保证同包名可覆盖安装，
+// 不会因为 debug 签名随机导致「必须卸载重装、丢失本地书库」。
+// keystore 由 GitHub Secrets 注入，不入库；本地缺失时回退默认 debug 签名。
+def testKeystoreFile = file('qinggu-test.keystore')
+def hasTestKeystore = testKeystoreFile.exists()
+
 android {
-    namespace = "app.qinggu.tts"
+    namespace = "cn.qinggu.tts"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "app.qinggu.tts"
+        applicationId "cn.qinggu.tts"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
@@ -16,7 +22,22 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (hasTestKeystore) {
+            qingguTest {
+                storeFile testKeystoreFile
+                storePassword System.getenv('QINGGU_KEYSTORE_PASSWORD') ?: 'qinggu-test'
+                keyAlias System.getenv('QINGGU_KEY_ALIAS') ?: 'qinggu'
+                keyPassword System.getenv('QINGGU_KEY_PASSWORD') ?: (System.getenv('QINGGU_KEYSTORE_PASSWORD') ?: 'qinggu-test')
+            }
+        }
+    }
     buildTypes {
+        debug {
+            if (hasTestKeystore) {
+                signingConfig signingConfigs.qingguTest
+            }
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

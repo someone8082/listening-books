@@ -13,6 +13,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@capacitor-community/text-to-speech": "^8.0.2",
     "@capacitor/android": "^8.7.1",
     "@capacitor/core": "^8.7.1",
     "@capacitor/filesystem": "^8.1.6",

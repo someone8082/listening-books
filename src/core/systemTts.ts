@@ -7,6 +7,8 @@
  * - rate 在部分内核上限为 2.0，调用方需先用 clampSystemRate 夹紧
  */
 
+import { isNativePlatform } from './platform';
+
 export interface SpeakOptions {
   rate: number;
   /** 指定 voice 的 voiceURI，缺省用中文默认语音 */
@@ -199,4 +201,117 @@ export class SystemSpeechBackend implements SpeechBackend {
 /** 当前是否处于系统语音的暂停态 */
 export function isSystemSpeechPaused(): boolean {
   return getSynthesis()?.paused ?? false;
+}
+
+// ---------------------------------------------------------------------------
+// Android 原生后端（WebView 不支持 window.speechSynthesis）
+// ---------------------------------------------------------------------------
+
+interface NativeTtsPluginLike {
+  speak(options: {
+    text: string;
+    lang?: string;
+    rate?: number;
+    pitch?: number;
+    volume?: number;
+    queue?: number;
+  }): Promise<void>;
+  stop(): Promise<void>;
+}
+
+let nativePlugin: NativeTtsPluginLike | null = null;
+let nativePluginLoading: Promise<NativeTtsPluginLike | null> | null = null;
+
+/** 原生端也最多 2.0x，与 clampSystemRate 的上限保持一致 */
+const NATIVE_MAX_RATE = 2.0;
+
+function loadNativePlugin(): Promise<NativeTtsPluginLike | null> {
+  if (nativePlugin) return Promise.resolve(nativePlugin);
+  if (!nativePluginLoading) {
+    nativePluginLoading = import('@capacitor-community/text-to-speech')
+      .then((mod) => {
+        nativePlugin = mod.TextToSpeech as unknown as NativeTtsPluginLike;
+        return nativePlugin;
+      })
+      .catch(() => null);
+  }
+  return nativePluginLoading;
+}
+
+/**
+ * 系统 TTS 的原生实现（Android TextToSpeech）。
+ * 能力与 Web 版一致：无句内定位、无真正 pause（暂停由上层停播 + 重新朗读实现）。
+ */
+export class NativeSpeechBackend implements SpeechBackend {
+  readonly id = 'native_tts';
+  readonly supportsPreciseSeek = false;
+
+  isAvailable(): boolean {
+    return isNativePlatform();
+  }
+
+  async speak(text: string, options: SpeakOptions, signal?: AbortSignal): Promise<void> {
+    if (!text.trim()) return;
+    if (signal?.aborted) return;
+
+    const plugin = await loadNativePlugin();
+    if (!plugin) throw new Error('系统语音引擎不可用，请确认已正确安装应用');
+    if (signal?.aborted) return;
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const cleanup = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      function onAbort(): void {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void plugin?.stop().catch(() => {});
+        resolve();
+      }
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      plugin
+        .speak({
+          text,
+          lang: options.lang ?? 'zh-CN',
+          rate: Math.min(NATIVE_MAX_RATE, Math.max(0.1, options.rate)),
+          pitch: 1,
+          volume: 1,
+          // 0 = Flush：清空上一句，避免切句时旧语音还在队列里
+          queue: 0,
+        })
+        .then(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        })
+        .catch((error: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error instanceof Error ? error : new Error('系统语音合成失败'));
+        });
+    });
+  }
+
+  /** 原生 TTS 不支持暂停/恢复：保持接口一致，暂停由播放层取消 + 重读实现 */
+  pause(): void {}
+
+  resume(): void {}
+
+  cancel(): void {
+    if (!nativePlugin) return;
+    void nativePlugin.stop().catch(() => {});
+  }
+}
+
+/** 按运行环境选择系统语音后端：Android 走原生 TextToSpeech，Web 走 Web Speech API */
+export function createSystemSpeechBackend(): SpeechBackend {
+  return isNativePlatform() ? new NativeSpeechBackend() : new SystemSpeechBackend();
 }

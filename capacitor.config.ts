@@ -13,7 +13,7 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
-  appId: 'app.qinggu.tts',
+  appId: 'cn.qinggu.tts',
   appName: '轻咕听书',
   webDir: 'dist',
   server: {

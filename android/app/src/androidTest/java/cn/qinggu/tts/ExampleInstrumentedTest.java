@@ -1,4 +1,4 @@
-package app.qinggu.tts;
+package cn.qinggu.tts;
 
 import static org.junit.Assert.*;
 
@@ -14,6 +14,6 @@ public class ExampleInstrumentedTest {
     @Test
     public void useAppContext() throws Exception {
         Context appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        assertEquals("app.qinggu.tts", appContext.getPackageName());
+        assertEquals("cn.qinggu.tts", appContext.getPackageName());
     }
 }

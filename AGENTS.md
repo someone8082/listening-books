@@ -69,7 +69,11 @@
 
 ### 6.1 轻量化与依赖纪律
 - **控制体积**：本产品定位轻量化工具，禁止引入重型 UI 组件库（如 MUI、Ant Design 等）、重型浏览器 Wasm 编解码器（如 ffmpeg.wasm）或冗余状态管理框架。新增任何生产运行时依赖前须评估必要性与打包体积。
-- **权限最小化**：Android 工程仅声明最小必需权限（`INTERNET`、`RECORD_AUDIO`），不申请定位、通讯录、后台常驻保活等无关权限。
+- **权限最小化**：Android 工程仅声明以下三项，不申请定位、通讯录、后台常驻保活等无关权限：
+  - `INTERNET`：访问 MiMo / LLM 等外部 API。
+  - `RECORD_AUDIO`：应用内麦克风录制克隆参考音频（运行时权限，仅录音时申请）。
+  - `MODIFY_AUDIO_SETTINGS`：Capacitor 的 `WebChromeClient` 处理 `getUserMedia` 时**同时请求**该权限，任一被拒就整次拒绝网页录音。它是安装期普通权限、不弹窗，属于桥接必需项而非额外能力。
+- **禁止云端备份**：`allowBackup=false` + `dataExtractionRules` 排除全部域，避免 API Key / 书稿 / 克隆音频进入系统云备份或设备迁移。
 
 ### 6.2 架构分层与代码质量
 - **核心与视图解耦**：`src/core/`（文本解析、音频预处理、MiMo 协议、串行队列、播放状态机、MP3 帧拼接、AI 检索）与 `src/storage/` 保持纯 TypeScript 实现，不直接依赖 Preact 组件；所有外部 I/O（HTTP、Audio、WakeLock、Filesystem）通过清晰接口注入或适配，确保核心逻辑均可由 Vitest 独立单测。

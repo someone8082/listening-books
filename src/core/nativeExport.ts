@@ -7,10 +7,9 @@
  */
 
 import { bytesToBase64 } from './voiceRecorder';
+import { isNativePlatform } from './platform';
 
-interface CapacitorGlobalLike {
-  isNativePlatform?: () => boolean;
-}
+export { isNativePlatform };
 
 interface FilesystemPluginLike {
   writeFile(options: {
@@ -23,11 +22,6 @@ interface FilesystemPluginLike {
 
 interface SharePluginLike {
   share(options: { title?: string; url?: string; dialogTitle?: string }): Promise<unknown>;
-}
-
-export function isNativePlatform(): boolean {
-  const cap = (globalThis as { Capacitor?: CapacitorGlobalLike }).Capacitor;
-  return Boolean(cap?.isNativePlatform?.());
 }
 
 /**

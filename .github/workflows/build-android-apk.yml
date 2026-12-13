@@ -4,8 +4,9 @@ name: build-android-apk
 # 触发：手动 / 推送 main、master / 影响打包的路径变更
 on:
   workflow_dispatch:
+  # 功能分支也出包，便于合并前真机验收
   push:
-    branches: [main, master]
+    branches: [main, master, 'feat/**']
     paths:
       - 'src/**'
       - 'public/**'
@@ -15,6 +16,16 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/build-android-apk.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'android/**'
+      - 'capacitor.config.ts'
+      - 'vite.config.ts'
+      - 'package.json'
+      - 'package-lock.json'
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -26,6 +37,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      # 固定测试签名（可选）：配置 ANDROID_TEST_KEYSTORE_BASE64 后，每次出包签名一致，
+      # 同包名可直接覆盖安装，不会因卸载重装丢失本地书库。
+      # 生成方式见 docs/superpowers/specs 阶段 4 说明；未配置时回退 Gradle 默认 debug 签名。
+      - name: Restore stable test keystore
+        if: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > android/app/qinggu-test.keystore
+          echo "keystore restored: $(stat -c%s android/app/qinggu-test.keystore) bytes"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -67,6 +89,10 @@ jobs:
 
       - name: Build debug APK
         working-directory: android
+        env:
+          QINGGU_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
+          QINGGU_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
+          QINGGU_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace

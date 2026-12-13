@@ -2,6 +2,6 @@
 <resources>
     <string name="app_name">轻咕听书</string>
     <string name="title_activity_main">轻咕听书</string>
-    <string name="package_name">app.qinggu.tts</string>
-    <string name="custom_url_scheme">app.qinggu.tts</string>
+    <string name="package_name">cn.qinggu.tts</string>
+    <string name="custom_url_scheme">cn.qinggu.tts</string>
 </resources>

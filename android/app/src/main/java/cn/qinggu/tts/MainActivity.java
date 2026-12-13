@@ -1,4 +1,4 @@
-package app.qinggu.tts;
+package cn.qinggu.tts;
 
 import com.getcapacitor.BridgeActivity;
 
