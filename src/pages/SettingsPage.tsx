@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { AppSettings, CloneSceneMode, ClonedVoice } from '../types/models';
+import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getStoreStats, type StoreStat } from '../storage/db';
 import { formatDiagnostics, getDiagnostics, logDiag } from '../core/diagnostics';
 import { shareTextFile } from '../core/nativeExport';
@@ -31,10 +31,13 @@ import {
 } from '../core/voiceRecorder';
 import {
   clearAllAudioCache,
+  clearPendingSettingsRetry,
   initApp,
+  pendingSettingsRetryStore,
   removeClonedVoice,
   setGlobalDefaultClonedVoice,
   setGlobalDefaultPresetVoice,
+  setPendingSettingsRetry,
   showToast,
   updateAppSettings,
   useAppStore,
@@ -46,7 +49,6 @@ import {
   inspectBackupFile,
   restoreLocalBackup,
   retryRestoreSettings,
-  type RestoreBackupSummary,
 } from '../core/backup';
 import { ConfirmDialog } from '../components/Overlay';
 import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
@@ -135,13 +137,19 @@ export function SettingsPage() {
   const [backupBusy, setBackupBusy] = useState(false);
   const [pendingRestoreRaw, setPendingRestoreRaw] = useState<string | null>(null);
   const [restorePassphrase, setRestorePassphrase] = useState('');
-  const [pendingSettingsRetry, setPendingSettingsRetry] = useState<{
-    settings: AppSettings;
-    summary: RestoreBackupSummary;
-  } | null>(null);
+  const [pendingSettingsRetry, setPendingSettingsRetryView] = useState(
+    pendingSettingsRetryStore.get,
+  );
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
+
+  useEffect(() => {
+    const sync = (): void => setPendingSettingsRetryView(pendingSettingsRetryStore.get());
+    const unsub = pendingSettingsRetryStore.subscribe(sync);
+    sync();
+    return unsub;
+  }, []);
 
   // 试听场景：默认跟随音色自身设置，避免「刚编辑成旁白，试听还是纯原声」的错觉
   const [cloneScene, setCloneScene] = useState<SceneChoice>('voice');
@@ -244,7 +252,7 @@ export function SettingsPage() {
       await loadStats();
       setPendingRestoreRaw(null);
       setRestorePassphrase('');
-      setPendingSettingsRetry(null);
+      clearPendingSettingsRetry();
       const crossTip =
         summary.clearedCrossOriginKeys.length > 0
           ? `；检测到端点变化（${summary.clearedCrossOriginKeys.join('/')}），对应 API Key 已清空请重填`
@@ -276,7 +284,7 @@ export function SettingsPage() {
     try {
       retryRestoreSettings(pendingSettingsRetry.settings);
       await initApp();
-      setPendingSettingsRetry(null);
+      clearPendingSettingsRetry();
       showToast('设置已单独恢复成功', 'success');
     } catch (error) {
       showToast(error instanceof Error ? error.message : '重试恢复设置失败', 'error');
@@ -1384,13 +1392,25 @@ export function SettingsPage() {
                   {pendingSettingsRetry.summary.clonedVoices} 个音色）已导入，但设置
                   {pendingSettingsRetry.summary.restoredApiKeys ? '（含 Key）' : ''}未能写入本机存储。
                 </span>
-                <button
-                  type="button"
-                  class="btn btn--primary btn--sm"
-                  onClick={() => void handleRetryRestoreSettings()}
-                >
-                  重试恢复设置
-                </button>
+                <div class="pill-row">
+                  <button
+                    type="button"
+                    class="btn btn--primary btn--sm"
+                    onClick={() => void handleRetryRestoreSettings()}
+                  >
+                    重试恢复设置
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn--ghost btn--sm"
+                    onClick={() => {
+                      clearPendingSettingsRetry();
+                      showToast('已放弃本次设置恢复重试', 'info');
+                    }}
+                  >
+                    放弃重试
+                  </button>
+                </div>
               </div>
             ) : null}
 

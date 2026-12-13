@@ -25,7 +25,7 @@ import { ExportDialog } from '../components/ExportDialog';
 import { SpeedSeekSheet } from '../components/SpeedSeekSheet';
 import { CharacterSheet } from '../components/CharacterSheet';
 import { AiReaderModal } from '../components/AiReaderModal';
-import { annotateChapter } from '../core/aiService';
+import { aiAnnotationProgress, startAnnotateChapter } from '../state/aiAnnotation';
 import type { TabKey } from '../components/TabBar';
 import {
   jumpToLine,
@@ -46,7 +46,6 @@ import {
 } from '../state/player';
 import {
   addCharacter,
-  applyAnnotation,
   assignLineSpeaker,
   selectChapter,
   showToast,
@@ -75,8 +74,16 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const [newAssignName, setNewAssignName] = useState('');
   const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
   const [readerOpen, setReaderOpen] = useState(false);
-  const [aiBusy, setAiBusy] = useState(false);
+  const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const sync = (): void => setAiSnap(aiAnnotationProgress.get());
+    const unsub = aiAnnotationProgress.subscribe(sync);
+    sync();
+    return unsub;
+  }, []);
+  const aiBusy = aiSnap?.status === 'running';
 
   const speakerLabel = (speakerId: string): string => {
     const character = findSpeakerCharacter(characters, speakerId);
@@ -123,44 +130,15 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     await applyAssignment(created.id, created.name);
   };
 
-  const runAnnotateChapter = async (): Promise<void> => {
+  const runAnnotateChapter = (): void => {
     const chapter = chapters[chapterIndex];
     if (!book || !chapter) return;
-    if (!settings.llm.apiKey.trim() || !settings.llm.baseUrl.trim() || !settings.llm.model.trim()) {
-      showToast('请先在设置页填写 AI 解析模型（LLM）', 'error');
-      return;
-    }
-    setAiBusy(true);
-    try {
-      const result = await annotateChapter(settings.llm, {
-        lines: chapter.lines.map((l) => l.text),
-        lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
-        manualSpeakerFlags: chapter.lines.map((l) => Boolean(l.manualSpeaker)),
-        knownNames: characters.map((c) => c.name),
-        knownCharacters: characters
-          .filter((c) => !c.isNarrator)
-          .map((c) => ({
-            name: c.name,
-            aliases: c.aliases,
-            gender: c.gender,
-            ageGroup: c.ageGroup,
-          })),
-        detailedDirecting: false,
-      });
-      const outcome = await applyAnnotation(book.id, chapter.id, result);
-      if (outcome.partial) {
-        showToast(
-          `本章部分解析（仍有 ${outcome.omittedDialogueCount} 句对白未归属，已保留原说话人，可点击重试）`,
-          'info',
-        );
-      } else {
-        showToast('已 AI 解析本章', 'success');
-      }
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
-    } finally {
-      setAiBusy(false);
-    }
+    void startAnnotateChapter({
+      bookId: book.id,
+      bookTitle: book.title,
+      chapterIndex,
+      detailedDirecting: false,
+    });
   };
 
   const { lines, lineIndex, status } = snapshot;

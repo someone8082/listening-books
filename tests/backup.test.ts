@@ -16,6 +16,11 @@ import {
   saveBookWithChapters,
 } from '../src/storage/db';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from '../src/storage/settings';
+import {
+  clearPendingSettingsRetry,
+  pendingSettingsRetryStore,
+  setPendingSettingsRetry,
+} from '../src/state/store';
 
 let store = new Map<string, string>();
 
@@ -222,6 +227,53 @@ describe('本机备份与加密恢复', () => {
     retryRestoreSettings(partialErr.nextSettings);
     expect(loadSettings().mimo.apiKey).toBe('sk-mimo-secret-value');
     expect(loadSettings().globalDefaultPresetVoice).toBe('白桦');
+  });
+
+  it('设置恢复待重试快照驻留在应用级内存：切换页面后仍可读取，不额外写盘，成功或取消后清空', async () => {
+    await seedData();
+    const raw = await createLocalBackup({ includeApiKeys: true, passphrase: 'my-strong-passphrase' });
+    await clearAllStores();
+    saveSettings(DEFAULT_SETTINGS);
+
+    const originalSetItem = globalThis.localStorage.setItem;
+    let failWrites = true;
+    globalThis.localStorage.setItem = (key: string, value: string) => {
+      if (failWrites) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      originalSetItem(key, value);
+    };
+
+    try {
+      await restoreLocalBackup(raw, 'my-strong-passphrase');
+    } catch (error) {
+      expect(error).toBeInstanceOf(BackupSettingsRestoreError);
+      const err = error as BackupSettingsRestoreError;
+      setPendingSettingsRetry({ settings: err.nextSettings, summary: err.summary });
+    }
+
+    // 确认未向 localStorage 写入解密后的明文 Key（仅驻留应用级内存）
+    for (const value of store.values()) {
+      expect(value).not.toContain('sk-mimo-secret-value');
+      expect(value).not.toContain('sk-llm-secret-value');
+    }
+
+    // 模拟 SettingsPage 卸载（取消订阅）再切回重新订阅：待重试状态仍在
+    const unsub1 = pendingSettingsRetryStore.subscribe(() => {});
+    unsub1();
+    const afterRemount = pendingSettingsRetryStore.get();
+    expect(afterRemount).not.toBeNull();
+    expect(afterRemount?.settings.mimo.apiKey).toBe('sk-mimo-secret-value');
+
+    // 主动取消后立即清空
+    clearPendingSettingsRetry();
+    expect(pendingSettingsRetryStore.get()).toBeNull();
+
+    // 重新写入后验证重试成功并清空
+    failWrites = false;
+    setPendingSettingsRetry({ settings: afterRemount!.settings, summary: afterRemount!.summary });
+    retryRestoreSettings(pendingSettingsRetryStore.get()!.settings);
+    clearPendingSettingsRetry();
+    expect(pendingSettingsRetryStore.get()).toBeNull();
+    expect(loadSettings().mimo.apiKey).toBe('sk-mimo-secret-value');
   });
 
   it('包含 API Key 时强制要求至少 6 位加密口令，密文不含明文 Key，口令错误拒绝恢复', async () => {

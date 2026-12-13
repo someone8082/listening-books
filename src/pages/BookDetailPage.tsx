@@ -3,21 +3,25 @@
  * 角色与音色绑定（阶段 2B）会在本页顶部补上「多人配音 / 单音色通读」切换。
  */
 
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { CharacterSheet } from '../components/CharacterSheet';
 import { IdleCacheDialog } from '../components/IdleCacheDialog';
 import { speakerColorVar } from '../core/characterBinding';
-import { annotateChapter, matchVoicesToCharacters } from '../core/aiService';
+import { matchVoicesToCharacters } from '../core/aiService';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
+import {
+  aiAnnotationProgress,
+  cancelAiAnnotation,
+  startAnnotateBook,
+  startAnnotateChapter,
+} from '../state/aiAnnotation';
 import { idleCacheProgress } from '../state/idleCache';
 import { play } from '../state/player';
 import {
   addCharacter,
-  appStore,
-  applyAnnotation,
   applyVoiceMatches,
   mergeCharacters,
   resumeFromProgress,
@@ -69,16 +73,21 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeTarget, setMergeTarget] = useState('');
   const [detailedDirecting, setDetailedDirecting] = useState(false);
-  const [aiBusy, setAiBusy] = useState<'chapter' | 'all' | 'match' | null>(null);
-  const [aiProgress, setAiProgress] = useState('');
+  const [matchBusy, setMatchBusy] = useState(false);
+  const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const [cacheSnap, setCacheSnap] = useState(idleCacheProgress.get);
-  const aiAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const sync = (): void => setCacheSnap(idleCacheProgress.get());
-    const unsub = idleCacheProgress.subscribe(sync);
-    sync();
-    return unsub;
+    const syncCache = (): void => setCacheSnap(idleCacheProgress.get());
+    const unsubCache = idleCacheProgress.subscribe(syncCache);
+    syncCache();
+    const syncAi = (): void => setAiSnap(aiAnnotationProgress.get());
+    const unsubAi = aiAnnotationProgress.subscribe(syncAi);
+    syncAi();
+    return () => {
+      unsubCache();
+      unsubAi();
+    };
   }, []);
 
   if (!book) {
@@ -102,92 +111,33 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const resumeLineIndex = Math.max(0, book.lastLineIndex);
   const hasProgress = book.lastChapterIndex > 0 || resumeLineIndex > 0;
 
-  const ensureLlm = (): boolean => {
-    if (!settings.llm.apiKey.trim() || !settings.llm.baseUrl.trim() || !settings.llm.model.trim()) {
-      showToast('请先在设置页填写 AI 解析模型（LLM）', 'error');
-      return false;
-    }
-    return true;
-  };
+  const unparsedCount = chapters.filter(
+    (c) => !c.aiAnnotated || c.aiAnnotationStatus === 'partial',
+  ).length;
+  const aiRunning = aiSnap?.status === 'running';
+  const aiBusy = aiRunning || matchBusy;
+  const sameBookAiSnap = aiSnap && aiSnap.bookId === book.id ? aiSnap : null;
 
-  const annotateOne = async (
-    chIndex: number,
-    signal?: AbortSignal,
-  ): Promise<{ partial: boolean; omittedDialogueCount: number }> => {
-    const chapter = chapters[chIndex];
-    if (!chapter) return { partial: false, omittedDialogueCount: 0 };
-    const liveCharacters = appStore.get().characters;
-    const result = await annotateChapter(settings.llm, {
-      lines: chapter.lines.map((l) => l.text),
-      lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
-      manualSpeakerFlags: chapter.lines.map((l) => Boolean(l.manualSpeaker)),
-      // 读实时角色表（含别名与性别年龄），避免「解析全书」沿用旧闭包导致角色分裂或性别漂移
-      knownNames: liveCharacters.map((c) => c.name),
-      knownCharacters: liveCharacters
-        .filter((c) => !c.isNarrator)
-        .map((c) => ({
-          name: c.name,
-          aliases: c.aliases,
-          gender: c.gender,
-          ageGroup: c.ageGroup,
-        })),
+  const runAnnotateChapter = (): void => {
+    void startAnnotateChapter({
+      bookId: book.id,
+      bookTitle: book.title,
+      chapterIndex: activeIndex,
       detailedDirecting,
-      signal,
     });
-    return applyAnnotation(book.id, chapter.id, result);
   };
 
-  const runAnnotateChapter = async (): Promise<void> => {
-    if (!ensureLlm()) return;
-    setAiBusy('chapter');
-    setAiProgress(`AI 解析第 ${activeIndex + 1} 章…`);
-    try {
-      const outcome = await annotateOne(activeIndex);
-      if (outcome.partial) {
-        showToast(
-          `第 ${activeIndex + 1} 章部分解析（仍有 ${outcome.omittedDialogueCount} 句对白未归属，已保留原说话人，可重试）`,
-          'info',
-        );
-      } else {
-        showToast(`已解析第 ${activeIndex + 1} 章`, 'success');
-      }
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
-    } finally {
-      setAiBusy(null);
-      setAiProgress('');
-    }
-  };
-
-  const runAnnotateAll = async (): Promise<void> => {
-    if (!ensureLlm()) return;
-    const controller = new AbortController();
-    aiAbortRef.current = controller;
-    setAiBusy('all');
-    let partialChapters = 0;
-    try {
-      for (let i = 0; i < chapters.length; i += 1) {
-        if (controller.signal.aborted) break;
-        setAiProgress(`AI 解析 ${i + 1}/${chapters.length} 章…`);
-        const outcome = await annotateOne(i, controller.signal);
-        if (outcome.partial) partialChapters += 1;
-      }
-      if (controller.signal.aborted) showToast('已取消全书解析', 'info');
-      else if (partialChapters > 0) {
-        showToast(`全书解析完成，其中 ${partialChapters} 章为部分解析（可在章节目录重试）`, 'info');
-      } else showToast(`已解析全书 ${chapters.length} 章`, 'success');
-    } catch (error) {
-      if (controller.signal.aborted) showToast('已取消全书解析', 'info');
-      else showToast(error instanceof Error ? error.message : 'AI 解析失败', 'error');
-    } finally {
-      aiAbortRef.current = null;
-      setAiBusy(null);
-      setAiProgress('');
-    }
+  const runAnnotateAll = (forceReparseAll = false): void => {
+    void startAnnotateBook({
+      bookId: book.id,
+      bookTitle: book.title,
+      detailedDirecting,
+      forceReparseAll,
+    });
   };
 
   const runMatchVoices = async (): Promise<void> => {
-    setAiBusy('match');
+    setMatchBusy(true);
     try {
       const matches = matchVoicesToCharacters(characters, clonedVoices, {
         includeUnboundNarrator: Boolean(settings.mimo.apiKey.trim()),
@@ -197,7 +147,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
       const moved = await applyVoiceMatches(matches);
       showToast(moved > 0 ? `已为 ${moved} 个角色智能匹配音色` : '没有可匹配的角色（已手改角色会保留）', 'success');
     } finally {
-      setAiBusy(null);
+      setMatchBusy(false);
     }
   };
 
@@ -400,32 +350,36 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 <button
                   type="button"
                   class="btn btn--ghost btn--sm"
-                  disabled={aiBusy !== null}
-                  onClick={() => void runAnnotateChapter()}
+                  disabled={aiBusy}
+                  onClick={runAnnotateChapter}
                 >
                   AI 解析本章
                 </button>
                 <button
                   type="button"
                   class="btn btn--ghost btn--sm"
-                  disabled={aiBusy !== null}
-                  onClick={() => void runAnnotateAll()}
+                  disabled={aiBusy || chapters.length === 0}
+                  onClick={() => runAnnotateAll(unparsedCount === 0)}
                 >
-                  AI 解析全书
+                  {unparsedCount === 0 && chapters.length > 0
+                    ? '重跑全书解析'
+                    : book.aiParsedChapters > 0 && unparsedCount < chapters.length
+                      ? `继续解析剩余 ${unparsedCount} 章`
+                      : 'AI 解析全书'}
                 </button>
                 <button
                   type="button"
                   class="btn btn--ghost btn--sm"
-                  disabled={aiBusy !== null}
+                  disabled={aiBusy}
                   onClick={() => void runMatchVoices()}
                 >
                   一键智能匹配音色
                 </button>
-                {aiBusy === 'all' ? (
+                {aiRunning ? (
                   <button
                     type="button"
                     class="btn btn--danger btn--sm"
-                    onClick={() => aiAbortRef.current?.abort()}
+                    onClick={() => cancelAiAnnotation()}
                   >
                     取消解析
                   </button>
@@ -439,9 +393,17 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 />
                 <span>精标导演模式（逐句填语气/动作，会打散旁白合并省流）</span>
               </label>
-              {aiProgress ? <p class="sheet__hint">{aiProgress}</p> : null}
+              {sameBookAiSnap?.message ? (
+                <p class="sheet__hint" role="status">
+                  {sameBookAiSnap.message}
+                </p>
+              ) : aiRunning && aiSnap?.message ? (
+                <p class="sheet__hint" role="status">
+                  正在后台解析《{aiSnap.bookTitle}》：{aiSnap.message}
+                </p>
+              ) : null}
               <p class="sheet__hint">
-                解析只回填说话人与情绪标签，不改写原文；先在设置页配置 AI 模型（BYOK）。
+                解析只回填说话人与情绪标签，不改写原文；每章完成即自动落盘，切页不中断，下次点击可续跑剩余章节。
               </p>
             </div>
 

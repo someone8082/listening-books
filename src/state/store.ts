@@ -6,6 +6,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
+import type { RestoreBackupSummary } from '../core/backup';
 import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
 import { applyAnnotationToLines, sanitizeChapterInlineTags } from '../core/aiService';
 import {
@@ -65,6 +66,22 @@ export interface Toast {
   id: number;
   text: string;
   kind: ToastKind;
+}
+
+/** 备份恢复中「书库已导入、设置写入失败」的待重试快照（仅驻留应用级内存，不落盘） */
+export interface PendingSettingsRetry {
+  settings: AppSettings;
+  summary: RestoreBackupSummary;
+}
+
+export const pendingSettingsRetryStore = createStore<PendingSettingsRetry | null>(null);
+
+export function setPendingSettingsRetry(payload: PendingSettingsRetry | null): void {
+  pendingSettingsRetryStore.set(payload);
+}
+
+export function clearPendingSettingsRetry(): void {
+  pendingSettingsRetryStore.set(null);
 }
 
 export interface AppState {
@@ -418,21 +435,25 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   return moved;
 }
 
-/** 依据「已标注章节数」重算并落库 aiParsedChapters（幂等，重复解析不虚增） */
+/** 依据「已标注章节数」重算并落库 aiParsedChapters（幂等，支持后台切书后仍正确落盘） */
 async function refreshAiParsedCount(bookId: string, chapters: readonly Chapter[]): Promise<void> {
   const { activeBook } = appStore.get();
-  if (!activeBook || activeBook.id !== bookId) return;
+  const targetBook = activeBook && activeBook.id === bookId ? activeBook : await getBook(bookId);
+  if (!targetBook) return;
   const parsed = chapters.filter((c) => c.aiAnnotated).length;
-  if (activeBook.aiParsedChapters === parsed) return;
-  const nextBook: Book = { ...activeBook, aiParsedChapters: parsed };
+  if (targetBook.aiParsedChapters === parsed) return;
+  const nextBook: Book = { ...targetBook, aiParsedChapters: parsed };
   await putBook(nextBook);
-  appStore.set((prev) => ({ ...prev, activeBook: nextBook }));
+  if (appStore.get().activeBookId === bookId) {
+    appStore.set((prev) => ({ ...prev, activeBook: nextBook }));
+  }
   await refreshBooks();
 }
 
 /**
  * 应用一章的 AI 标注：补建/合并角色（含别名）、行内未入表说话人兜底建角、
  * 按行号回填 speakerId/styleTag/directingHint/skip，落库并热重载播放器。只按行号映射，不改原文。
+ * 支持后台任务运行期间用户切换 Tab 或切换到其他书籍（按 bookId 读取并落库，不污染当前视图）。
  */
 export async function applyAnnotation(
   bookId: string,
@@ -440,10 +461,12 @@ export async function applyAnnotation(
   result: AnnotationResult,
 ): Promise<{ partial: boolean; omittedDialogueCount: number }> {
   const state = appStore.get();
-  const chapter = state.activeChapters.find((c) => c.id === chapterId);
+  const isSameActive = state.activeBookId === bookId;
+  const bookChapters = isSameActive ? state.activeChapters : await listChapters(bookId);
+  const chapter = bookChapters.find((c) => c.id === chapterId);
   if (!chapter) return { partial: false, omittedDialogueCount: 0 };
 
-  const characters = [...state.characters];
+  const characters = isSameActive ? [...state.characters] : await listCharacters(bookId);
   const nameToId = new Map<string, string>();
   for (const c of characters) {
     nameToId.set(c.name, c.id);
@@ -537,11 +560,24 @@ export async function applyAnnotation(
     aiAnnotationStatus: partial ? 'partial' : 'complete',
     aiOmittedDialogues: omittedDialogueCount,
   };
-  const activeChapters = state.activeChapters.map((c) => (c.id === chapterId ? nextChapter : c));
-  appStore.set((prev) => ({ ...prev, activeChapters, characters }));
+  const updatedChapters = bookChapters.map((c) => (c.id === chapterId ? nextChapter : c));
   await putChapter(nextChapter);
-  await recalcSentenceCounts();
-  await refreshAiParsedCount(bookId, activeChapters);
+
+  const counts = computeSentenceCounts(updatedChapters, characters);
+  const recountedCharacters = characters.map((character) => ({
+    ...character,
+    sentenceCount: counts.get(character.id) ?? 0,
+  }));
+  await Promise.all(recountedCharacters.map((character) => putCharacter(character)));
+
+  if (appStore.get().activeBookId === bookId) {
+    appStore.set((prev) => ({
+      ...prev,
+      activeChapters: updatedChapters,
+      characters: recountedCharacters,
+    }));
+  }
+  await refreshAiParsedCount(bookId, updatedChapters);
 
   // 4) 热重载：播放器正加载该章时同步替换（保留当前句与播放态）
   if (isChapterLoaded(chapterId)) {
