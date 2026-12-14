@@ -153,6 +153,14 @@ export interface NativeIdleCacheBridge {
   addNotificationPermissionListener?(
     listener: (state: NotificationPermissionState) => void,
   ): Promise<() => Promise<void> | void>;
+  /** 订阅「点通知打开缓存面板」实时事件（热切回）。 */
+  addOpenIdleCacheActionListener?(
+    listener: (action: { open: boolean; bookId: string | null }) => void,
+  ): Promise<() => Promise<void> | void>;
+  /** 订阅电池优化放行态变化（handleOnResume 推送）。 */
+  addBatteryOptimizationListener?(
+    listener: (ignoring: boolean) => void,
+  ): Promise<() => Promise<void> | void>;
   /** 原生诊断（脱敏事件环 + state 摘要 + 电池优化态 + 通知权限态）。 */
   getDiagnostics?(): Promise<NativeIdleCacheDiagnostics>;
   getBatteryOptimizationStatus?(): Promise<{ ignoring: boolean }>;
@@ -186,6 +194,14 @@ interface CapacitorIdleCachePlugin {
   addListener(
     eventName: 'notificationPermissionChange',
     listenerFunc: (event: { state: NotificationPermissionState }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'openIdleCacheAction',
+    listenerFunc: (event: { open: boolean; bookId: string | null }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'batteryOptimizationChange',
+    listenerFunc: (event: { ignoring: boolean }) => void,
   ): Promise<PluginListenerHandle>;
   hasCachedAudioBatch(options: { keys: string[] }): Promise<{ existingKeys: string[] }>;
   readCachedAudio(options: { key: string }): Promise<NativeReadAudioResult>;
@@ -258,6 +274,18 @@ function createAndroidBridge(): NativeIdleCacheBridge {
     addNotificationPermissionListener: async (listener) => {
       const handle = await holder.plugin.addListener('notificationPermissionChange', (event) => {
         listener(event?.state ?? 'prompt');
+      });
+      return () => handle.remove();
+    },
+    addOpenIdleCacheActionListener: async (listener) => {
+      const handle = await holder.plugin.addListener('openIdleCacheAction', (event) => {
+        listener({ open: Boolean(event?.open), bookId: event?.bookId ?? null });
+      });
+      return () => handle.remove();
+    },
+    addBatteryOptimizationListener: async (listener) => {
+      const handle = await holder.plugin.addListener('batteryOptimizationChange', (event) => {
+        listener(Boolean(event?.ignoring));
       });
       return () => handle.remove();
     },

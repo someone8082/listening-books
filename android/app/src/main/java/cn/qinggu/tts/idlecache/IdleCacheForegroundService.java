@@ -16,27 +16,38 @@ import androidx.annotation.Nullable;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
+import androidx.work.WorkManager;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 /**
  * 前景直启的闲时缓存前台服务（dataSync）。
  *
- * 设计要点（第二轮 P0）：
- * - 用户在前台点「开始 / 继续」时由 {@link IdleCacheController} 通过 startForegroundService 启动本服务；
- * - onStartCommand 立即 startForeground（队列为空也先 startForeground 再 stopSelf，避免 startForeground 超时崩溃）；
- * - 本服务持有 dataSync 前台资格，使同进程内 WorkManager Worker 的 setForegroundAsync 免于
- *   ForegroundServiceStartNotAllowedException（应用已有 FGS running 即视为前台，可再启动 FGS）；
- * - 注册 NetworkCallback：网络恢复时就地唤醒 Worker（scheduleWork KEEP）并刷新通知，不轻易退出丢失前台资格；
- * - Android 15+ onTimeout 优雅落盘 retry_wait 并 stopSelf；onTaskRemoved 仅记日志不自停。
- * - 合成仍由唯一的 WorkManager Worker 串行执行（单执行者），本服务只做前台保活与恢复，杜绝双跑。
+ * 第二轮 P0 修复后：
+ * - 与 Worker 分工：本服务**独占**通知栏生命周期与前台资格；running 为 true 时 Worker 不再 setForegroundAsync，
+ *   非终态也不调用 IdleCacheNotifier.cancel()（避免抢占同一 NOTIFICATION_ID 把保活通知抹掉）；
+ * - onStartCommand 返回 START_NOT_STICKY（STICKY 会用 null intent 后台重启，触发 dataSync FGS 限制）；
+ * - enterForeground 返回 boolean，失败立即 return START_NOT_STICKY；
+ * - 主线程只做「取内存快照 + 立即 startForeground」，诊断写盘 / scheduleWork / 回调注册全部卸载到后台单线程；
+ * - onTimeout（Android 15+）先 abort 连接、取消唯一 Worker（不递归 stopService）、stopForeground(STOP_FOREGROUND_REMOVE)、stopSelf(startId)；
+ * - NetworkCallback.onAvailable 仅在 Worker 未 RUNNING 时用 REPLACE 立即唤醒退避中的 Worker（绝不打断正在跑的段）。
  */
 public final class IdleCacheForegroundService extends Service {
 
     public static final String ACTION_START = "cn.qinggu.tts.action.START_IDLE_FGS";
     public static final String ACTION_STOP = "cn.qinggu.tts.action.STOP_IDLE_FGS";
 
+    private static volatile boolean running = false;
+
     private ConnectivityManager.NetworkCallback networkCallback;
     private IdleCacheStore.StateListener stateListener;
+    private ExecutorService bgExecutor;
+
+    /** 保活服务是否正在前台（Worker 据此跳过自己的 setForegroundAsync 与 cancel）。 */
+    public static boolean isRunning() {
+        return running;
+    }
 
     public static void start(@NonNull Context context) {
         try {
@@ -59,6 +70,7 @@ public final class IdleCacheForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        bgExecutor = Executors.newSingleThreadExecutor();
         IdleCacheNotifier.ensureChannel(this);
     }
 
@@ -69,21 +81,27 @@ public final class IdleCacheForegroundService extends Service {
             return START_NOT_STICKY;
         }
         IdleCacheStore store = IdleCacheStore.getInstance(getApplicationContext());
-        // 必须先 startForeground 再判断队列，避免空队列时未进前台就 stopSelf 触发超时崩溃
-        enterForeground(store.getSnapshot());
-        IdleCacheDiagnostics.record(this, "service.start", null);
-
-        registerNetworkCallback();
-        registerStoreListener(store);
-        // 前台资格已就绪，唤醒/保持唯一 Worker（KEEP 不打断在跑任务）
-        IdleCacheController.scheduleWork(this, false);
-
-        // 若启动时队列已空或终态，尽快优雅退出
-        maybeStopIfDrained(store);
-        return START_STICKY;
+        // 主线程只做这件事：立即 startForeground（空队列也先 startForeground 再停，避免超时崩溃）
+        if (!enterForeground(store.getSnapshot())) {
+            return START_NOT_STICKY;
+        }
+        running = true;
+        final ExecutorService exec = bgExecutor;
+        if (exec == null || exec.isShutdown()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        exec.execute(() -> {
+            IdleCacheDiagnostics.record(this, "service.start", null);
+            registerNetworkCallback();
+            registerStoreListener(store);
+            IdleCacheController.scheduleWork(this, false);
+            maybeStopIfDrained(store);
+        });
+        return START_NOT_STICKY;
     }
 
-    private void enterForeground(@Nullable JSONObject snapshot) {
+    private boolean enterForeground(@Nullable JSONObject snapshot) {
         try {
             Notification notification = IdleCacheNotifier.buildProgressNotification(getApplicationContext(), snapshot);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -96,9 +114,10 @@ public final class IdleCacheForegroundService extends Service {
             } else {
                 startForeground(IdleCacheNotifier.NOTIFICATION_ID, notification);
             }
+            return true;
         } catch (Exception ignored) {
-            // startForeground 失败（极少）时停止，避免崩溃
             stopSelf();
+            return false;
         }
     }
 
@@ -117,9 +136,27 @@ public final class IdleCacheForegroundService extends Service {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(@NonNull Network network) {
-                    IdleCacheDiagnostics.record(IdleCacheForegroundService.this, "service.network_available", null);
-                    refreshNotification();
-                    IdleCacheController.scheduleWork(IdleCacheForegroundService.this, false);
+                    final ExecutorService exec = bgExecutor;
+                    if (exec == null || exec.isShutdown()) {
+                        return;
+                    }
+                    exec.execute(() -> {
+                        IdleCacheDiagnostics.record(IdleCacheForegroundService.this, "service.network_available", null);
+                        refreshNotification();
+                        // 仅在 Worker 未 RUNNING 时用 REPLACE 立刻唤醒退避中的 Worker（绝不打断在跑段）
+                        if (!IdleCacheController.isWorkerRunning(IdleCacheForegroundService.this)) {
+                            IdleCacheController.scheduleWork(IdleCacheForegroundService.this, true);
+                        }
+                    });
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    final ExecutorService exec = bgExecutor;
+                    if (exec != null && !exec.isShutdown()) {
+                        exec.execute(() ->
+                            IdleCacheDiagnostics.record(IdleCacheForegroundService.this, "service.network_lost", null));
+                    }
                 }
             };
             cm.registerNetworkCallback(request, networkCallback);
@@ -171,25 +208,39 @@ public final class IdleCacheForegroundService extends Service {
         // Android 15+ 前台服务时限：优雅落盘 retry_wait 后停止
         IdleCacheDiagnostics.record(this, "service.timeout", "fgsType=" + fgsType);
         try {
+            IdleCacheWorker.abortActiveConnection();
+            WorkManager.getInstance(getApplicationContext()).cancelUniqueWork(IdleCacheController.UNIQUE_WORK_NAME);
             IdleCacheStore.getInstance(getApplicationContext()).markRetryWait(
                 "已达到系统后台前台服务运行时限，已保存全部进度；回到应用点「重试继续」即可只补缺段。"
             );
         } catch (Exception ignored) {
             // ignore
         }
-        stopSelf();
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Exception ignored) {
+            // ignore
+        }
+        stopSelf(startId);
     }
 
     @Override
     public void onTaskRemoved(@Nullable Intent rootIntent) {
-        // 划掉最近任务：仅记日志，不自停（保持前台资格让 Worker 继续；是否继续由系统/HyperOS 策略决定）
-        IdleCacheDiagnostics.record(this, "service.task_removed", null);
+        // 划掉最近任务：仅异步记日志，不自停
+        final ExecutorService exec = bgExecutor;
+        if (exec != null && !exec.isShutdown()) {
+            exec.execute(() -> IdleCacheDiagnostics.record(this, "service.task_removed", null));
+        }
         super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
-        IdleCacheDiagnostics.record(this, "service.destroy", null);
+        running = false;
+        final ExecutorService exec = bgExecutor;
+        if (exec != null && !exec.isShutdown()) {
+            exec.execute(() -> IdleCacheDiagnostics.record(this, "service.destroy", null));
+        }
         if (networkCallback != null) {
             try {
                 ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -204,6 +255,10 @@ public final class IdleCacheForegroundService extends Service {
         if (stateListener != null) {
             IdleCacheStore.getInstance(getApplicationContext()).removeListener(stateListener);
             stateListener = null;
+        }
+        if (bgExecutor != null) {
+            bgExecutor.shutdown();
+            bgExecutor = null;
         }
         super.onDestroy();
     }

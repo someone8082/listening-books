@@ -5,8 +5,7 @@
     android:orientation="horizontal"
     android:gravity="center_vertical"
     android:paddingStart="14dp"
-    android:paddingEnd="8dp"
-    android:background="@drawable/notification_idle_cache_bg">
+    android:paddingEnd="8dp">
 
     <TextView
         android:id="@+id/notif_title"
@@ -16,17 +15,19 @@
         android:maxLines="2"
         android:ellipsize="end"
         android:textSize="13sp"
-        android:textColor="#FFFFFFFF" />
+        android:textColor="@color/notif_title_text" />
 
     <TextView
         android:id="@+id/notif_stop"
         android:layout_width="wrap_content"
-        android:layout_height="32dp"
+        android:layout_height="40dp"
+        android:minWidth="56dp"
         android:gravity="center"
         android:paddingStart="10dp"
         android:paddingEnd="10dp"
+        android:background="@drawable/notification_idle_cache_stop_bg"
         android:text="停止"
         android:textSize="13sp"
         android:textStyle="bold"
-        android:textColor="#FFFF7A7A" />
+        android:textColor="@color/notif_stop_text" />
 </LinearLayout>

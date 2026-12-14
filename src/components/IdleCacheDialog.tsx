@@ -15,6 +15,7 @@ import {
   openIdleCacheNotificationSettings,
   pauseIdleCache,
   requestIdleCacheNotificationPermission,
+  subscribeIdleCacheBatteryOptimization,
   resumeIdleCacheAsync,
   startIdleCacheAsync,
   stopIdleCache,
@@ -93,11 +94,16 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     if (isNativeIdleCacheAvailable()) {
       void getIdleCacheBatteryOptimizationIgnored().then(setBatteryIgnored);
     }
+    let batteryCleanup: (() => Promise<void> | void) | null = null;
+    void subscribeIdleCacheBatteryOptimization((ignoring) => setBatteryIgnored(ignoring)).then((c) => {
+      batteryCleanup = c;
+    });
     void syncIdleCacheFromNative();
     return () => {
       unsubscribe();
       unsubNotif();
       unsubPerm();
+      if (batteryCleanup) void batteryCleanup();
     };
   }, []);
 

@@ -199,8 +199,9 @@ public class IdleCacheStoreRobolectricTest {
             IdleCacheDiagnostics.record(context, "evt" + i, "detail-" + i);
         }
         JSONArray arr = IdleCacheDiagnostics.snapshot(context);
-        assertTrue("诊断环应最多保留 40 条", arr.length() <= 40);
-        assertTrue("诊断事件应被记录", arr.length() >= 1);
+        assertEquals("诊断环应恰好保留最近 40 条", 40, arr.length());
+        assertEquals("evt5", arr.getJSONObject(0).getString("event"));
+        assertEquals("evt44", arr.getJSONObject(arr.length() - 1).getString("event"));
     }
 
     // ---- helpers ----

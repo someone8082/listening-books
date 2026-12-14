@@ -69,7 +69,6 @@ public final class IdleCacheNotifier {
         channel.setShowBadge(false);
         channel.setSound(null, null);
         channel.enableVibration(false);
-        channel.setOnlyAlertOnce(true);
         nm.createNotificationChannel(channel);
     }
 

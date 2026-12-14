@@ -23,7 +23,14 @@ public class MainActivity extends BridgeActivity {
     public void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        captureOpenAction(intent);
+        // 热切回：插件实例已就绪，直接派发实时事件（不用 pending，避免与 consume 重复）
+        String action = intent != null ? intent.getStringExtra(IdleCacheNotifier.EXTRA_OPEN_ACTION) : null;
+        if (IdleCacheNotifier.ACTION_OPEN_IDLE_CACHE.equals(action)) {
+            String bookId = intent.getStringExtra(IdleCacheNotifier.EXTRA_BOOK_ID);
+            pendingOpenIdleCache = false;
+            pendingBookId = null;
+            IdleCacheNativePlugin.emitOpenIdleCacheAction(bookId);
+        }
     }
 
     private static void captureOpenAction(Intent intent) {

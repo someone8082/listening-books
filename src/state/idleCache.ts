@@ -143,6 +143,32 @@ export const idleCacheProgress = createStore<IdleCacheProgress | null>(null);
 /** Android 13+ 通知权限被用户拒绝时置为 true（前台服务仍正常运行，界面提示保留应用内停止入口） */
 export const idleCacheNotificationDeniedStore = createStore<boolean>(false);
 export const idleCacheNotificationPermissionStore = createStore<NotificationPermissionState>('prompt');
+/** app 级：待打开 IdleCacheDialog 的目标 bookId（''=不限书；null=无待打开）。 */
+export const pendingOpenIdleCacheDialogBookId = createStore<string | null>(null);
+
+export async function subscribeIdleCacheOpenAction(
+  listener: (action: { open: boolean; bookId: string | null }) => void,
+): Promise<() => Promise<void> | void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.addOpenIdleCacheActionListener) return () => {};
+  try {
+    return await bridge.addOpenIdleCacheActionListener(listener);
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeIdleCacheBatteryOptimization(
+  listener: (ignoring: boolean) => void,
+): Promise<() => Promise<void> | void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.addBatteryOptimizationListener) return () => {};
+  try {
+    return await bridge.addBatteryOptimizationListener(listener);
+  } catch {
+    return () => {};
+  }
+}
 
 /** 统一记录实际权限态，并派生 denied（非 granted/prompt 即视为未开，含 rationale）。 */
 function setNotificationPermissionState(state: NotificationPermissionState): void {

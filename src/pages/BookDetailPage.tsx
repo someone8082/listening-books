@@ -23,7 +23,7 @@ import {
   startAnnotateBook,
   startAnnotateChapter,
 } from '../state/aiAnnotation';
-import { consumeIdleCacheOpenAction, idleCacheProgress } from '../state/idleCache';
+import { idleCacheProgress, pendingOpenIdleCacheDialogBookId } from '../state/idleCache';
 import { play } from '../state/player';
 import {
   addCharacter,
@@ -100,16 +100,15 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   }, []);
 
   useEffect(() => {
-    if (!book) return;
-    let cancelled = false;
-    void consumeIdleCacheOpenAction().then((action) => {
-      if (!cancelled && action.open && action.bookId === book.id) {
+    const tryOpen = (): void => {
+      const target = pendingOpenIdleCacheDialogBookId.get();
+      if (target != null && (target === '' || target === book?.id)) {
         setIdleCacheOpen(true);
+        pendingOpenIdleCacheDialogBookId.set(null);
       }
-    });
-    return () => {
-      cancelled = true;
     };
+    tryOpen();
+    return pendingOpenIdleCacheDialogBookId.subscribe(tryOpen);
   }, [book?.id]);
 
   if (!book) {

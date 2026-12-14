@@ -23,30 +23,44 @@ public final class IdleCacheDiagnostics {
     private IdleCacheDiagnostics() {}
 
     public static void record(@NonNull Context context, @NonNull String event, @Nullable String detail) {
-        try {
-            JSONArray arr = readArray(context);
-            JSONObject entry = new JSONObject();
-            entry.put("at", System.currentTimeMillis());
-            entry.put("event", shortText(event, 64));
-            if (detail != null && !detail.isEmpty()) {
-                entry.put("detail", shortText(detail, 160));
+        synchronized (LOCK) {
+            try {
+                JSONArray arr = readArray(context);
+                JSONObject entry = new JSONObject();
+                entry.put("at", System.currentTimeMillis());
+                entry.put("event", shortText(maskCredentials(event), 64));
+                if (detail != null && !detail.isEmpty()) {
+                    entry.put("detail", shortText(maskCredentials(detail), 160));
+                }
+                arr.put(entry);
+                // 只保留最近 MAX_EVENTS 条
+                JSONArray trimmed = new JSONArray();
+                int start = Math.max(0, arr.length() - MAX_EVENTS);
+                for (int i = start; i < arr.length(); i++) {
+                    trimmed.put(arr.optJSONObject(i));
+                }
+                writeArray(context, trimmed);
+            } catch (Exception ignored) {
+                // 诊断写入绝不崩溃主流程
             }
-            arr.put(entry);
-            // 只保留最近 MAX_EVENTS 条
-            JSONArray trimmed = new JSONArray();
-            int start = Math.max(0, arr.length() - MAX_EVENTS);
-            for (int i = start; i < arr.length(); i++) {
-                trimmed.put(arr.optJSONObject(i));
-            }
-            writeArray(context, trimmed);
-        } catch (Exception ignored) {
-            // 诊断写入绝不崩溃主流程
         }
     }
 
     @NonNull
     public static JSONArray snapshot(@NonNull Context context) {
-        return readArray(context);
+        synchronized (LOCK) {
+            return readArray(context);
+        }
+    }
+
+    /** 最基本的凭据模式掩码：即便调用方误传，也绝不把凭据写进诊断文件。 */
+    private static String maskCredentials(String text) {
+        if (text == null) {
+            return "";
+        }
+        String s = text.replaceAll("(?i)(api[-_]?key|authorization|auth|token|secret|password)\\s*[:=]\\s*\\S+", "$1=***");
+        s = s.replaceAll("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer ***");
+        return s;
     }
 
     private static String shortText(String value, int max) {

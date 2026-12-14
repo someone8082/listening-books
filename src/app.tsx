@@ -11,7 +11,12 @@ import { TabBar, type TabKey } from './components/TabBar';
 import { FloatingPlayer } from './components/FloatingPlayer';
 import { ToastHost } from './components/Overlay';
 import { MoonIcon, SunIcon } from './components/icons';
-import { refreshBooks, toggleTheme, useAppStore } from './state/store';
+import { openBook, refreshBooks, toggleTheme, useAppStore } from './state/store';
+import {
+  consumeIdleCacheOpenAction,
+  pendingOpenIdleCacheDialogBookId,
+  subscribeIdleCacheOpenAction,
+} from './state/idleCache';
 import { next, playerEngine, prev, setRate, skipBy, toggle } from './state/player';
 
 const TAB_META: Record<TabKey, { title: string; sub: string }> = {
@@ -30,6 +35,28 @@ export function App() {
   useEffect(() => {
     if (tab === 'shelf') void refreshBooks();
   }, [tab]);
+
+  // 通知深链：冷启动用 consumePendingOpenAction；热切回用实时事件 → 选书 + 切「本书」+ 让 BookDetailPage 打开缓存面板
+  useEffect(() => {
+    let cancelled = false;
+    let cleanup: (() => Promise<void> | void) | null = null;
+    const handle = async (action: { open: boolean; bookId: string | null }): Promise<void> => {
+      if (cancelled || !action.open) return;
+      if (action.bookId) await openBook(action.bookId);
+      setTab('book');
+      pendingOpenIdleCacheDialogBookId.set(action.bookId ?? '');
+    };
+    void consumeIdleCacheOpenAction().then((action) => void handle(action));
+    void subscribeIdleCacheOpenAction((action) => {
+      void handle(action);
+    }).then((c) => {
+      cleanup = c;
+    });
+    return () => {
+      cancelled = true;
+      if (cleanup) void cleanup();
+    };
+  }, []);
 
   // 桌面端键盘快捷键（空格播放/暂停、←/→ 快退/快进、↑/↓ 切句、[ ] 调倍速）
   // 规则：模态弹窗打开时全部放行；输入控件内全部放行；

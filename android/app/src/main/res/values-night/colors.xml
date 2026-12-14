@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notif_title_text">#FFEDEDED</color>
+    <color name="notif_stop_text">#FF8AC2FF</color>
+    <color name="notif_stop_bg">#338AC2FF</color>
+</resources>

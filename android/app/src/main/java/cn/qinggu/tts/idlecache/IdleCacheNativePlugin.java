@@ -46,9 +46,11 @@ public final class IdleCacheNativePlugin extends Plugin {
     private ExecutorService ioExecutor;
     private volatile IdleCacheStore store;
     private volatile IdleCacheStore.StateListener stateListener;
+    private static volatile IdleCacheNativePlugin instanceRef;
 
     @Override
     public void load() {
+        instanceRef = this;
         ioExecutor = Executors.newSingleThreadExecutor();
         final IdleCacheStore.StateListener listener = snapshot -> {
             JSObject payload = new JSObject();
@@ -86,6 +88,9 @@ public final class IdleCacheNativePlugin extends Plugin {
         JSObject perm = new JSObject();
         perm.put("state", permState);
         notifyListeners("notificationPermissionChange", perm);
+        JSObject battery = new JSObject();
+        battery.put("ignoring", isIgnoringBatteryOptimizations());
+        notifyListeners("batteryOptimizationChange", battery);
         if (ioExecutor == null || ioExecutor.isShutdown()) {
             return;
         }
@@ -100,6 +105,9 @@ public final class IdleCacheNativePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        if (instanceRef == this) {
+            instanceRef = null;
+        }
         if (stateListener != null && store != null) {
             store.removeListener(stateListener);
         }
@@ -202,17 +210,19 @@ public final class IdleCacheNativePlugin extends Plugin {
     /** 原生诊断：脱敏事件环（最近 40 条）+ 当前 state 脱敏摘要 + 电池优化放行态 + 通知权限态。 */
     @PluginMethod
     public void getDiagnostics(PluginCall call) {
-        JSObject ret = new JSObject();
-        ret.put("events", IdleCacheDiagnostics.snapshot(getContext()));
-        try {
-            JSONObject snap = IdleCacheStore.getInstance(getContext()).getSnapshot();
-            ret.put("state", snap != null ? JSObject.fromJSONObject(snap) : JSONObject.NULL);
-        } catch (Exception e) {
-            ret.put("state", JSONObject.NULL);
-        }
-        ret.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizations());
-        ret.put("notificationPermission", computeNotificationPermissionState());
-        call.resolve(ret);
+        runIo(call, () -> {
+            JSObject ret = new JSObject();
+            ret.put("events", IdleCacheDiagnostics.snapshot(getContext()));
+            try {
+                JSONObject snap = IdleCacheStore.getInstance(getContext()).getSnapshot();
+                ret.put("state", snap != null ? JSObject.fromJSONObject(snap) : JSONObject.NULL);
+            } catch (Exception e) {
+                ret.put("state", JSONObject.NULL);
+            }
+            ret.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizations());
+            ret.put("notificationPermission", computeNotificationPermissionState());
+            call.resolve(ret);
+        });
     }
 
     @PluginMethod
@@ -245,6 +255,18 @@ public final class IdleCacheNativePlugin extends Plugin {
         ret.put("open", open);
         ret.put("bookId", bookId != null ? bookId : JSONObject.NULL);
         call.resolve(ret);
+    }
+
+    /** 主线程热切回时由 MainActivity.onNewIntent 调用：向前端派发实时 openIdleCacheAction 事件。 */
+    public static void emitOpenIdleCacheAction(@Nullable String bookId) {
+        IdleCacheNativePlugin p = instanceRef;
+        if (p == null) {
+            return;
+        }
+        JSObject payload = new JSObject();
+        payload.put("open", true);
+        payload.put("bookId", bookId != null ? bookId : JSONObject.NULL);
+        p.notifyListeners("openIdleCacheAction", payload);
     }
 
     private boolean isIgnoringBatteryOptimizations() {

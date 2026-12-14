@@ -103,8 +103,11 @@ public final class IdleCacheWorker extends Worker {
                 return Result.success();
             }
 
-            if (!promoteToForeground(appContext, store)) {
-                return Result.success();
+            // 保活服务已在运行时独占通知栏/前台资格：Worker 跳过 setForegroundAsync，避免抢占同一通知 ID
+            if (!IdleCacheForegroundService.isRunning()) {
+                if (!promoteToForeground(appContext, store)) {
+                    return Result.success();
+                }
             }
 
             while (!isStopped()) {
@@ -249,13 +252,17 @@ public final class IdleCacheWorker extends Worker {
         } catch (IOException ignored) {
             // ignore
         }
-        IdleCacheNotifier.cancel(appContext);
+        if (!IdleCacheForegroundService.isRunning()) {
+            IdleCacheNotifier.cancel(appContext);
+        }
         return Result.retry();
     }
 
     @NonNull
     private Result handleStoppedExit(@NonNull Context appContext, @NonNull IdleCacheStore store) {
-        IdleCacheNotifier.cancel(appContext);
+        if (!IdleCacheForegroundService.isRunning()) {
+            IdleCacheNotifier.cancel(appContext);
+        }
         if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()) {
             return Result.success();
         }

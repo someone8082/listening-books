@@ -121,8 +121,8 @@ jobs:
               errors += int(r.get('errors', 0))
               skipped += int(r.get('skipped', 0))
           print(f"robolectric tests={total} failures={failures} errors={errors} skipped={skipped} files={len(files)}")
-          if len(files) == 0 or total < 7 or skipped != 0 or failures != 0 or errors != 0:
-              print("::error::Android 单测不足 7 条或存在跳过/失败")
+          if len(files) == 0 or total < 8 or skipped != 0 or failures != 0 or errors != 0:
+              print("::error::Android 单测不足 8 条或存在跳过/失败")
               sys.exit(1)
           PY
 
@@ -257,8 +257,8 @@ jobs:
               echo "::error::合并清单缺少 IdleCacheForegroundService"
               exit 1
             fi
-            if ! echo "$FGS_SVC" | grep -q "foregroundServiceType" \
-               || ! echo "$FGS_SVC" | grep -Eqi 'dataSync|(=|\))(0x0*1|1)[[:space:]]*$'; then
+            FGS_TYPE_LINE=$(printf '%s\n' "$FGS_SVC" | grep -m1 'foregroundServiceType')
+            if [ -z "$FGS_TYPE_LINE" ] || ! echo "$FGS_TYPE_LINE" | grep -Eqi 'dataSync|(=|\))(0x0*1|1)[[:space:]]*$'; then
               echo "::error::IdleCacheForegroundService foregroundServiceType 必须为 dataSync"
               exit 1
             fi
