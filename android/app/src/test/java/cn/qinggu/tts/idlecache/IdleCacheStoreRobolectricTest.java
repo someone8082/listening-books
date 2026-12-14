@@ -194,7 +194,7 @@ public class IdleCacheStoreRobolectricTest {
     }
 
     @Test
-    public void diagnosticsRingKeepsAtMostForty() {
+    public void diagnosticsRingKeepsAtMostForty() throws Exception {
         for (int i = 0; i < 45; i++) {
             IdleCacheDiagnostics.record(context, "evt" + i, "detail-" + i);
         }

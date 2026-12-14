@@ -40,22 +40,25 @@ public final class IdleCacheForegroundService extends Service {
 
     private static volatile boolean running = false;
 
-    private ConnectivityManager.NetworkCallback networkCallback;
-    private IdleCacheStore.StateListener stateListener;
+    private volatile ConnectivityManager.NetworkCallback networkCallback;
+    private volatile IdleCacheStore.StateListener stateListener;
     private ExecutorService bgExecutor;
+    private volatile boolean networkLost = false;
 
     /** 保活服务是否正在前台（Worker 据此跳过自己的 setForegroundAsync 与 cancel）。 */
     public static boolean isRunning() {
         return running;
     }
 
-    public static void start(@NonNull Context context) {
+    public static boolean start(@NonNull Context context) {
         try {
             Intent intent = new Intent(context, IdleCacheForegroundService.class);
             intent.setAction(ACTION_START);
             ContextCompat.startForegroundService(context, intent);
+            return true;
         } catch (Exception ignored) {
             // 后台启动受限等异常忽略，WorkManager 兜底
+            return false;
         }
     }
 
@@ -95,7 +98,7 @@ public final class IdleCacheForegroundService extends Service {
             IdleCacheDiagnostics.record(this, "service.start", null);
             registerNetworkCallback();
             registerStoreListener(store);
-            IdleCacheController.scheduleWork(this, false);
+            IdleCacheController.scheduleWork(this, true);
             maybeStopIfDrained(store);
         });
         return START_NOT_STICKY;
@@ -140,11 +143,13 @@ public final class IdleCacheForegroundService extends Service {
                     if (exec == null || exec.isShutdown()) {
                         return;
                     }
+                    final boolean wasLost = networkLost;
+                    networkLost = false;
                     exec.execute(() -> {
                         IdleCacheDiagnostics.record(IdleCacheForegroundService.this, "service.network_available", null);
                         refreshNotification();
-                        // 仅在 Worker 未 RUNNING 时用 REPLACE 立刻唤醒退避中的 Worker（绝不打断在跑段）
-                        if (!IdleCacheController.isWorkerRunning(IdleCacheForegroundService.this)) {
+                        // 仅「确实断过网」或 Worker 已不活跃时才 REPLACE 唤醒；避免初始注册瞬间误顶掉刚排队的 Worker
+                        if (wasLost || !IdleCacheController.isWorkerActive(IdleCacheForegroundService.this)) {
                             IdleCacheController.scheduleWork(IdleCacheForegroundService.this, true);
                         }
                     });
@@ -152,6 +157,7 @@ public final class IdleCacheForegroundService extends Service {
 
                 @Override
                 public void onLost(@NonNull Network network) {
+                    networkLost = true;
                     final ExecutorService exec = bgExecutor;
                     if (exec != null && !exec.isShutdown()) {
                         exec.execute(() ->

@@ -29,7 +29,11 @@ public class MainActivity extends BridgeActivity {
             String bookId = intent.getStringExtra(IdleCacheNotifier.EXTRA_BOOK_ID);
             pendingOpenIdleCache = false;
             pendingBookId = null;
-            IdleCacheNativePlugin.emitOpenIdleCacheAction(bookId);
+            // 前端监听尚未挂上/插件实例不在 → 返回 false → 回退写 pending，等 App 启动 consume
+            if (!IdleCacheNativePlugin.emitOpenIdleCacheAction(bookId)) {
+                pendingOpenIdleCache = true;
+                pendingBookId = bookId;
+            }
         }
     }
 

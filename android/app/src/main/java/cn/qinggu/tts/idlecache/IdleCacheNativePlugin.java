@@ -258,15 +258,16 @@ public final class IdleCacheNativePlugin extends Plugin {
     }
 
     /** 主线程热切回时由 MainActivity.onNewIntent 调用：向前端派发实时 openIdleCacheAction 事件。 */
-    public static void emitOpenIdleCacheAction(@Nullable String bookId) {
+    public static boolean emitOpenIdleCacheAction(@Nullable String bookId) {
         IdleCacheNativePlugin p = instanceRef;
-        if (p == null) {
-            return;
+        if (p == null || !p.hasListeners("openIdleCacheAction")) {
+            return false;
         }
         JSObject payload = new JSObject();
         payload.put("open", true);
         payload.put("bookId", bookId != null ? bookId : JSONObject.NULL);
         p.notifyListeners("openIdleCacheAction", payload);
+        return true;
     }
 
     private boolean isIgnoringBatteryOptimizations() {

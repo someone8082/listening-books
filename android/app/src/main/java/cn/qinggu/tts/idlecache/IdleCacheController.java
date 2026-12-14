@@ -119,9 +119,11 @@ public final class IdleCacheController {
             return outcome;
         }
         if (outcome.shouldScheduleWorker) {
-            scheduleWork(context, true);
-            // 前台点「开始 / 继续」：直启前台服务持有 dataSync 前台资格，避免后台 setForegroundAsync 被系统限制
-            IdleCacheForegroundService.start(context);
+            // 先启保活前台服务：成功则由其 onStartCommand（running=true 后）统一 scheduleWork，
+            // 失败才由 Controller 兜底调度（避免 Worker 抢先 setForegroundAsync 抢同一通知 ID）
+            if (!IdleCacheForegroundService.start(context)) {
+                scheduleWork(context, true);
+            }
         }
         return outcome;
     }
@@ -146,8 +148,9 @@ public final class IdleCacheController {
     ) throws IOException {
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONObject snapshot = store.resume(optionalMimo, optionalVoices);
-        scheduleWork(context, true);
-        IdleCacheForegroundService.start(context);
+        if (!IdleCacheForegroundService.start(context)) {
+            scheduleWork(context, true);
+        }
         return snapshot;
     }
 
