@@ -13,15 +13,38 @@ function Initialize-AndroidTestEnv {
   $env:TEMP = Join-Path $root 'tmp\tmpdir'
   $env:TMP = $env:TEMP
   $env:LOCALAPPDATA = $env:TEMP
+  if (-not $env:JAVA_HOME) { $env:JAVA_HOME = 'E:\jdevelop\java' }
   $script:Adb = Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe'
   $script:Emulator = Join-Path $env:ANDROID_HOME 'emulator\emulator.exe'
-  $script:AvdName = 'qinggu_api37'
+  $script:AvdName = 'qinggu_api36'
   $script:LogDir = Join-Path $root 'logs\android-tests'
+  $script:StateFile = Join-Path $script:LogDir 'emulator-state.json'
   foreach ($d in @($env:TEMP, $script:LogDir)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
   }
 }
 
-function Get-AdbOutput([string[]]$AdbArgs) {
-  & $script:Adb @AdbArgs 2>$null | Out-String
+# Return the serial (e.g. emulator-5554) whose AVD name matches $AvdName, or $null.
+# Identity is verified with `adb -s <serial> emu avd name` (never assume the first device).
+function Get-AvdSerial([string]$AvdName) {
+  $out = & $script:Adb devices 2>$null | Out-String
+  foreach ($m in [regex]::Matches($out, '(emulator-\d+)\s+device')) {
+    $serial = $m.Groups[1].Value
+    $nameOut = (& $script:Adb -s $serial shell getprop ro.boot.qemu.avd_name 2>$null | Out-String).Trim()
+    if ($nameOut -eq $AvdName) { return $serial }
+  }
+  return $null
+}
+
+function Require-AvdSerial([string]$AvdName) {
+  $serial = Get-AvdSerial $AvdName
+  if (-not $serial) { throw "no online emulator for AVD '$AvdName' (refusing to use any other device)" }
+  return $serial
+}
+
+function Read-EmulatorState {
+  if (Test-Path $script:StateFile) {
+    try { return Get-Content $script:StateFile -Raw | ConvertFrom-Json } catch { return $null }
+  }
+  return $null
 }

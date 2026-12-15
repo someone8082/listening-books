@@ -2,6 +2,7 @@
 
 - 日期：2026-12-15
 - 目标版本：`app-preview.apk` → `cn.qinggu.tts.preview` / **versionCode 16 / versionName 1.0.16-preview**
+- 阶段二更新（2026-12-15 晚）：主环境切 **Android 16（API 36）**；Batch 1 基础设施整改 + Batch 2 稳定性验收见文末 §8。
 - 宿主机：Windows 11 (10.0.22631)，HypervisorPresent=True（WHPX 可用）
 - 结论：**模拟器环境已搭好并能启动本应用；全量 A/B/C/P1/升级 验收用例尚未执行（未验证）。**
 
@@ -71,7 +72,9 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 `emulator-verbose*.log` / `emulator-3743.log` / `emulator-host.log`（启动与崩溃日志）、
 `screenshots/app16-launch.png`（150 字节，就是 screencap 失败的断言文本 → 无有效截图）。
 
-**未验证/不确定**：WebView 里前端页面是否真正渲染（uiautomator 树只有 WebView 容器，没有文字节点）；未看 Capacitor 控制台。
+**更正（审核复核）**：上句“uiautomator 树只有 WebView 容器，没有文字节点”**有误**。`logs/android-tests/ui-20261215-162208.xml`
+中已有文字节点：轻咕听书、我的书架、导入本地 TXT 小说、书架还空着、书架/本书/播放/设置 等 → 前端已加载出业务内容，
+可用 UIAutomator 做文字/控件级自动化。当时误读（只看了 dump 的尾巴）。仍未看 Capacitor 控制台。
 
 ## 4. 未执行的验收项（全部「未验证」）
 
@@ -109,3 +112,40 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 2. 做 C01–C06 对照实验（需把「Worker 停止原因」日志采集脚本补进 tests/android）。
 3. 做 build14→16 升级验收（旧版包需另行保留：搜索 `tmp/apk` 旧 build 14 包是否存在）。
 4. 若要截图证据：切 Android 16 镜像（`system-images;android-36;google_apis;x86_64`）。
+
+---
+
+## 8. 阶段二：切 Android 16 主环境（2026-12-15 晚）
+
+### 8.1 Batch 1 审核整改（已改）
+
+- 所有 ADB 操作显式 `-s <serial>`，且用 `adb -s <serial> shell getprop ro.boot.qemu.avd_name` 校验 AVD 身份（`Get-AvdSerial` / `Require-AvdSerial`）；不再用默认设备。
+- 删除 stop-emulator 的全局 `Get-Process emulator|qemu | Stop-Process`：只对目标 serial 做 `adb -s <serial> emu kill`，并只停「state 里记录的 PID 且命令行含该 AVD」的 emulator/qemu 进程。
+- 参数化 `-Avd qinggu_api36 | qinggu_api37`；**API36 默认完整 SystemUI**；API37 的禁用 SystemUI 改为显式 `-DisableSystemUi` 开关（默认不关，并在未开时告警）。
+- 加 start 超时 `-TimeoutSec`、exit code、try/catch、state 文件 `logs/android-tests/emulator-state.json`（avd/serial/emulatorPid/systemUiDisabled/startedAt/log）。
+- **更正上轮报告的错误**：`ui-20261215-162208.xml` 实际含文字节点（轻咕听书/我的书架/导入本地 TXT 小说/书架还空着/书架·本书·播放·设置）→ WebView 前端已加载业务内容。
+- **版本记录差异**：SDK repo XML 的 remotePackage `<revision><major>8</major>` 且 archive 名 `x86_64-37.0_r08.zip`；但镜像内 `source.properties` 写 `Pkg.Revision=7` → 上游打包元数据不一致。我们手写 package.xml 用 repo 的 8；上轮“r08”指 archive 文件名，非 source.properties。API36 的 source.properties 也是 Pkg.Revision=7（archive `x86_64-36_r07.zip` 一致）。
+
+### 8.2 新增 API 36 主环境
+
+- 下载 `x86_64-36_r07.zip`（sha1 c6bf44…，1.9GB）→ 解压 `tmp/android-sdk/system-images/android-36/google_apis/x86_64`，手写 package.xml 后 `avdmanager create avd -n qinggu_api36 -d medium_phone`。
+- 用 `tests/android/start-emulator.ps1 -Avd qinggu_api36` 启动（已自动验证 serial / AVD 身份 / boot_completed）。
+
+### 8.3 Batch 2 API36 稳定性验收（已实测）
+
+| 检查 | 结果 |
+|---|---|
+| 连续 15 分钟观察（`stability-20261215-165156.json`，21 samples） | ✅ system_server PID 712 唯一、surfaceflinger 571 唯一、SystemUI 979 全样本存活 → **无重启** |
+| SystemUI 正常运行（未禁用） | ✅ pid 979 |
+| 截图 | ✅ 235,149 字节 PNG 1080x2400，可读图（首页 轻咕听书/导入本地 TXT 小说/我的书架） |
+| UIAutomator 业务控件文字 | ✅ 轻咕听书、我的书架、导入本地 TXT 小说、书架还空着、书架/本书/播放/设置（ui-*.xml 24KB） |
+| 锁屏/解锁/回桌面/回应用 | ✅ SLEEP→Asleep、WAKEUP→Awake、dismiss-keyguard、HOME→launcher、am start→MainActivity |
+| 通知栏 / 最近任务 | ✅ `cmd statusbar expand-notifications` → NotificationShade（ui dump 34,710 字符）；KEYCODE_APP_SWITCH → launcher recents |
+| 冷/热启动 | ✅ cold: Status ok / LaunchState COLD / TotalTime 1218；warm: delivered（全 smoke 9 项 PASS） |
+| WorkManager 状态 / 应用文件 | ✅ `dumpsys jobscheduler` 出现 `10216:cn.qinggu.tts.preview`；`/data/data/.../files/idle_cache` 可读（adb root 可用） |
+| 导入示例小说并进入播放页 | ⏳ **未做**（下一步） |
+
+### 8.4 Batch 3 已起步
+
+- 三类确定性测试书已生成（`tests/android/gen-testdata.py` → `tmp/testdata/`）：A=3 章 6,092B、B=20 章 40,727B、C=200 章 410,523B。
+- 已确认：build16 后台解析强制 HTTPS（`backgroundAnnotation.ts` 的 `new URL(llm.baseUrl).protocol !== 'https:'` 抛错；`AnnotationTransport` 只用 `HttpsURLConnection`、`setInstanceFollowRedirects(false)`）；emulator google_apis 镜像可 `adb root`（可装系统 CA）；OpenSSL 3.0.11 可用。mock HTTPS LLM/TTS 服务**尚未搭建**。

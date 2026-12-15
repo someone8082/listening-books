@@ -6,12 +6,19 @@
 ## 快速开始（一条命令起模拟器 + 装最新 APK）
 
 ```powershell
-pwsh -NoProfile -File tests/android/start-emulator.ps1
-pwsh -NoProfile -File tests/android/install-apk.ps1
-pwsh -NoProfile -File tests/android/smoke.ps1
+powershell -ExecutionPolicy Bypass -NoProfile -File tests/android/start-emulator.ps1 -Avd qinggu_api36
+powershell -ExecutionPolicy Bypass -NoProfile -File tests/android/install-apk.ps1 -Avd qinggu_api36
+powershell -ExecutionPolicy Bypass -NoProfile -File tests/android/smoke.ps1 -Avd qinggu_api36
+powershell -ExecutionPolicy Bypass -NoProfile -File tests/android/stability.ps1 -Avd qinggu_api36 -Minutes 15
 ```
 
 停模拟器：`pwsh -NoProfile -File tests/android/stop-emulator.ps1`
+
+**两套 AVD（阶段二）**：`qinggu_api36`（**主环境**，Android 16/API 36，完整 SystemUI）与 `qinggu_api37`
+（兼容排查）。API37 必须显式 `-DisableSystemUi` 才做 SystemUI 禁用缓解；API36 不要传。
+所有 ADB 操作都按 `adb -s <serial> ...` 并先用 `getprop ro.boot.qemu.avd_name` 校验 AVD 身份（不会用默认设备）。
+`go` 走 state 文件 `logs/android-tests/emulator-state.json`（avd/serial/pid）。
+测试书生成：`python tests/android/gen-testdata.py` → `tmp/testdata/testbook_{A_3ch,B_20ch,C_200ch}.txt`。
 
 ## 目录约定
 
