@@ -135,9 +135,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const unparsedCount = chapters.filter(
     (c) => !c.aiAnnotated || c.aiAnnotationStatus === 'partial',
   ).length;
-  const aiRunning = aiSnap?.status === 'running';
-  const aiBusy = aiRunning || matchBusy;
   const sameBookAiSnap = aiSnap && aiSnap.bookId === book.id ? aiSnap : null;
+  const aiRunning = sameBookAiSnap?.status === 'running';
+  const aiBusy = aiSnap?.status === 'running' || matchBusy;
   const bookPendingReparse =
     book.pendingReparse && book.pendingReparse.remainingChapterIds.length > 0
       ? book.pendingReparse
@@ -453,7 +453,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 <button
                   type="button"
                   class="btn btn--ghost btn--sm"
-                  disabled={aiBusy}
+                  disabled={aiRunning || matchBusy}
                   onClick={() => void runMatchVoices()}
                 >
                   一键智能匹配音色
@@ -462,9 +462,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                   <button
                     type="button"
                     class="btn btn--danger btn--sm"
-                    onClick={() => cancelAiAnnotation()}
+                    onClick={() => cancelAiAnnotation(book.id)}
                   >
-                    取消解析
+                    暂停解析
                   </button>
                 ) : null}
               </div>
@@ -493,9 +493,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 <p class="sheet__hint" role="status">
                   {sameBookAiSnap.message}
                 </p>
-              ) : aiRunning && aiSnap?.message ? (
+              ) : aiSnap?.status === 'running' ? (
                 <p class="sheet__hint" role="status">
-                  正在后台解析《{aiSnap.bookTitle}》：{aiSnap.message}
+                  《{aiSnap.bookTitle}》正在后台解析。本书尚未启动，切回原书可暂停任务。
                 </p>
               ) : null}
               <p class="sheet__hint">

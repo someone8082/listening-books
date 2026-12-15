@@ -135,6 +135,7 @@ export default defineConfig({
     strictPort: false,
   },
   build: {
+    rollupOptions: { input: ['index.html', 'annotation.html'] },
     target: 'es2020',
     cssCodeSplit: false,
   },

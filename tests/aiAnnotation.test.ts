@@ -201,6 +201,8 @@ describe('应用级 AI 全书解析（切页不中断 + 断点续跑 + 切书安
     await new Promise((r) => setTimeout(r, 15));
     await openBook('book-2');
     expect(appStore.get().activeBookId).toBe('book-2');
+    cancelAiAnnotation('book-2');
+    expect(aiAnnotationProgress.get()).toMatchObject({ status: 'running', bookId: 'book-1' });
 
     release({
       status: 200,

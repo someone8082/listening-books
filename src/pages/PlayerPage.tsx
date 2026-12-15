@@ -246,7 +246,9 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
             disabled={aiBusy}
             onClick={() => void runAnnotateChapter()}
           >
-            {aiBusy
+            {aiBusy && aiSnap?.bookId !== book?.id
+              ? '其他书籍解析中'
+              : aiBusy
               ? 'AI 解析中…'
               : chapterForExport?.aiAnnotationStatus === 'partial'
                 ? (chapterForExport.aiOmittedDialogues ?? 0) > 0

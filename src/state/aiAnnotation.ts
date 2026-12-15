@@ -19,6 +19,7 @@ import { logDiag } from '../core/diagnostics';
 import { normalizeBaseUrl } from '../core/httpClient';
 import { getBook, listChapters, listCharacters } from '../storage/db';
 import { createStore } from './signal';
+import { enqueueAnnotation, pauseBackgroundAnnotation, supportsBackgroundAnnotation } from './backgroundAnnotation';
 import {
   appStore,
   applyAnnotation,
@@ -179,10 +180,14 @@ async function runSingleChapter(
 }
 
 export function isAiAnnotationRunning(): boolean {
-  return activeTask !== null;
+  return activeTask !== null || aiAnnotationProgress.get()?.status === 'running';
 }
 
 export function cancelAiAnnotation(bookId?: string): void {
+  if (supportsBackgroundAnnotation) {
+    void pauseBackgroundAnnotation(aiAnnotationProgress, bookId)
+      .catch(() => showToast('未能确认暂停，请重试', 'error'));
+  }
   if (!activeTask) return;
   if (bookId && activeTask.bookId !== bookId) return;
   if (!activeTask.controller.signal.aborted) {
@@ -192,6 +197,7 @@ export function cancelAiAnnotation(bookId?: string): void {
 
 /** 取消并等待目标书籍的 AI 解析任务彻底退出（供删书流程调用，删书事务会自动一并删除该书断点） */
 export async function stopAiAnnotationAndWait(bookId?: string): Promise<void> {
+  if (supportsBackgroundAnnotation) await pauseBackgroundAnnotation(aiAnnotationProgress, bookId);
   const task = activeTask;
   if (!task) return;
   if (bookId && task.bookId !== bookId) return;
@@ -217,6 +223,7 @@ export interface AnnotateChapterTaskOptions {
 
 /** 解析单个章节（挂在应用级状态，切换 Tab 不丢失状态且阻止并发冲突） */
 export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promise<void> {
+  if (supportsBackgroundAnnotation && aiAnnotationProgress.get()?.status === 'running') return Promise.resolve();
   if (activeTask) {
     showToast('已有 AI 解析任务正在进行，请先等待或取消', 'info');
     return activeTask.promise;
@@ -235,6 +242,10 @@ export function startAnnotateChapter(options: AnnotateChapterTaskOptions): Promi
         return;
       }
       const chNum = options.chapterIndex + 1;
+      if (supportsBackgroundAnnotation && !options.deps) {
+        await enqueueAnnotation(aiAnnotationProgress, options.bookId, chapter.id, detailedDirecting, boundLlm, controller.signal);
+        return;
+      }
       aiAnnotationProgress.set({
         status: 'running',
         mode: 'chapter',
@@ -388,6 +399,7 @@ export function resumeBookReparse(
 
 /** 解析全书（绑定启动时 LLM 快照、切页不断、删书不回写；重跑断点与章节标注在同一 IndexedDB 事务内原子更新） */
 export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<void> {
+  if (supportsBackgroundAnnotation && aiAnnotationProgress.get()?.status === 'running') return Promise.resolve();
   if (activeTask) {
     showToast('已有 AI 解析任务正在进行，请先等待或取消', 'info');
     return activeTask.promise;
@@ -499,6 +511,11 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
       });
       if (!persisted) {
         controller.abort('书籍已删除');
+        return;
+      }
+
+      if (supportsBackgroundAnnotation && !options.deps) {
+        await enqueueAnnotation(aiAnnotationProgress, options.bookId, undefined, detailedDirecting, boundLlm, controller.signal);
         return;
       }
 
