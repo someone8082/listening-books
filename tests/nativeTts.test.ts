@@ -49,7 +49,7 @@ import { isNativePlatform } from '../src/core/platform';
 const globalWithCap = globalThis as unknown as { Capacitor?: { isNativePlatform?: () => boolean } };
 const originalCapacitor = globalWithCap.Capacitor;
 
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+const waitForSpeechStart = () => vi.waitFor(() => expect(speakMock).toHaveBeenCalledTimes(1));
 
 const CHINESE_VOICES = {
   voices: [
@@ -153,7 +153,7 @@ describe('NativeSpeechBackend（Android TextToSpeech）', () => {
     const controller = new AbortController();
     const pending = backend.speak('第一句。', { rate: 1 }, controller.signal);
 
-    await flush();
+    await waitForSpeechStart();
     controller.abort();
 
     await expect(pending).resolves.toBeUndefined();
@@ -188,8 +188,7 @@ describe('NativeSpeechBackend（Android TextToSpeech）', () => {
     const longText = `${'甲。'.repeat(2000)}${'乙。'.repeat(2000)}`;
     const pending = new NativeSpeechBackend().speak(longText, { rate: 1 }, controller.signal);
 
-    await flush();
-    expect(speakMock).toHaveBeenCalledTimes(1);
+    await waitForSpeechStart();
     controller.abort();
     await pending;
 
