@@ -1,35 +1,63 @@
-# Deterministic test books for the Android emulator acceptance (A=3, B=20, C=200+ chapters).
-# Writes into tmp/testdata/ (gitignored). Run: python tests/android/gen-testdata.py
-import os, random
+#!/usr/bin/env python3
+"""Deterministic test books for Android emulator acceptance (A=3, B=20, C=200 chapters).
+
+Each book uses its OWN seed / characters / place / vocabulary and every line carries a unique
+marker like [A-001-01] so the mock LLM service can tell book / chapter / line from the request text.
+Run: python tests/android/gen-testdata.py
+"""
+import os
+import random
+import re
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'tmp', 'testdata')
 os.makedirs(ROOT, exist_ok=True)
 
-NAMES = ['林夏', '陈默', '苏晚', '周航', '许宁']
-NOUNS = ['旧书店', '灯塔', '雨巷', '车站', '老钟楼', '码头', '图书馆', '天桥']
-VERBS = ['看向窗外', '翻开书页', '轻声说道', '停下脚步', '抬起头', '写下笔记', '握紧手里的信', '望向远方']
+BOOKS = {
+    'A': dict(place='青岚镇', names=['林夏', '陈默'], seed=1103, chapters=3,
+              spots=['石桥', '稻田', '旧祠堂', '溪边'], acts=['割稻', '挑水', '磨豆腐', '赶集']),
+    'B': dict(place='星海城', names=['顾川', '沈月'], seed=2207, chapters=20,
+              spots=['空港', '霓虹街', '轨道站', '天台'], acts=['看列车', '修天线', '值夜班', '送快递']),
+    'C': dict(place='暮雪国', names=['陆沉', '白芷'], seed=3301, chapters=200,
+              spots=['冰原', '雪岭', '王城', '驿站'], acts=['守夜', '煮茶', '练剑', '送信']),
+}
 
 
-def chapter_text(idx, title):
-    rnd = random.Random(1000 + idx)
-    lines = [f'第{idx}章 {title}', '']
-    for k in range(18):
-        who = NAMES[rnd.randrange(len(NAMES))]
-        place = NOUNS[rnd.randrange(len(NOUNS))]
-        v = VERBS[rnd.randrange(len(VERBS))]
-        lines.append(f'{who}走进{place}，{v}。')
-        lines.append(f'“这是第{idx}章第{k + 1}句对白，你记得{place}吗？”{who}说。')
+def make_book(letter):
+    b = BOOKS[letter]
+    rnd = random.Random(b['seed'])
+    lines = []
+    for ci in range(1, b['chapters'] + 1):
+        lines.append(f"第{ci}章 {b['place']}纪事{ci}")
+        for li in range(1, 21):
+            name = rnd.choice(b['names'])
+            spot = rnd.choice(b['spots'])
+            act = rnd.choice(b['acts'])
+            lines.append(f"[{letter}-{ci:03d}-{li:02d}] {name}在{b['place']}的{spot}{act}。这是{letter}书{ci}章第{li}句。")
+        lines.append('')
     return '\n'.join(lines)
 
 
-def book(prefix, n):
-    parts = []
-    for i in range(1, n + 1):
-        parts.append(chapter_text(i, f'{prefix}书第{i}章'))
-    return '\n\n'.join(parts)
+def body_lines(text):
+    """Normalized body lines (strip markers) for the overlap check."""
+    out = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith('第') and '章 ' in ln and '[' not in ln:
+            continue
+        out.append(re.sub(r'^\[[A-Z]-\d{3}-\d{2}\]\s*', '', ln))
+    return out
 
+
+texts = {}
 for name, n in [('A', 3), ('B', 20), ('C', 200)]:
+    text = make_book(name)
+    texts[name] = text
     path = os.path.join(ROOT, f'testbook_{name}_{n}ch.txt')
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(book(name, n))
+        f.write(text)
     print(path, os.path.getsize(path), 'bytes', n, 'chapters')
+
+for a, b in [('A', 'B'), ('A', 'C'), ('B', 'C')]:
+    sa, sb = set(body_lines(texts[a])), set(body_lines(texts[b]))
+    inter = len(sa & sb)
+    print(f'overlap {a}-{b}: {inter}/{min(len(sa), len(sb))} ({inter / max(1, min(len(sa), len(sb))) * 100:.1f}%)')

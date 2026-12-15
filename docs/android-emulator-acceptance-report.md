@@ -149,3 +149,24 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 
 - 三类确定性测试书已生成（`tests/android/gen-testdata.py` → `tmp/testdata/`）：A=3 章 6,092B、B=20 章 40,727B、C=200 章 410,523B。
 - 已确认：build16 后台解析强制 HTTPS（`backgroundAnnotation.ts` 的 `new URL(llm.baseUrl).protocol !== 'https:'` 抛错；`AnnotationTransport` 只用 `HttpsURLConnection`、`setInstanceFollowRedirects(false)`）；emulator google_apis 镜像可 `adb root`（可装系统 CA）；OpenSSL 3.0.11 可用。mock HTTPS LLM/TTS 服务**尚未搭建**。
+
+---
+
+## 9. 阶段二 Batch 2.5 整改 + Batch 3 进展（2026-12-15 晚）
+
+### 9.1 六项审核整改（已改）
+
+1. **stability.ps1**：改用 `Stopwatch` 计时，记录 `startedAt/finishedAt/elapsedSeconds/maxSampleGapSeconds/validSamples/invalidSamples/validRun/invalidReasons`；每样本校验 boot/ss/sf/sysui 非空；要求 elapsed≥855s、samples≥55、maxGap≤30s 才 `validRun=true`，否则 exit 1。
+   重跑结果 `stability-20261215-181607.json`：**elapsed 913.6s、samples 60、valid 60、invalid 0、maxGap 15.4s、validRun=true**；ss=712 / sf=571 / sysui=979 唯一；screenshot 235,517B。
+2. **gen-testdata.py**：三书独立 seed(1103/2207/3301)+角色(林夏陈默 / 顾川沈月 / 陆沉白芷)+地点+用词，每行唯一标记 `[A-001-01]`；重合率检查 `A-B 0/60、A-C 0/60、B-C 0/400`（0%）。产品：4,585B / 31,999B / 306,222B。
+3. **stop-emulator.ps1**：移除 QEMU 命令行子串匹配（大小写/子串匹配也不再用）；per-AVD state `emulator-state-<avd>.json`（emulatorPid/qemuPids/exePath/createdAt/serial）；优先 `adb -s <serial> emu kill`；强杀前逐 pid 核验(PID+exe+`-avd <name>` 精确 token+创建时间)，不符则 REFUSE；停后确认 `Get-AvdSerial` 为空才成功。
+4. **smoke.ps1 签名**：`pm path` → `adb pull base.apk` → `inspect_apk.py` → cert SHA-256 必须 == 固定指纹 `FB:2A:E5:C5:67:0A:D4:50:22:D8:C1:09:DA:72:A2:E2:FC:7A:ED:06:EC:E8:25:9B:CD:CC:8F:30:97:14:00:D7`；并比对设备安装包与本地 APK 的 sha256 相等。实测 PASS（sha256 e8c91013…）。
+5. **版本参数化**：install/smoke 的期望版本从传入 APK 的 `inspect_apk.py` 输出自动推导（可 -ExpectedVersionCode/-ExpectedVersionName 覆盖），不再写死 16。
+6. **start-emulator 健康检查**：已在线时校验 boot_completed=1 / sdk(expected) / `service check activity` found / SystemUI pid 非空；不健康则报错提示先 stop；删掉 env.ps1 的 `JAVA_HOME=E:\jdevelop\java` 绝对路径。
+
+### 9.2 Batch 3：mock HTTPS 服务（已建，部分验证）
+
+- `tests/android/mock_llm_server.py`（Python ThreadingHTTPServer + ssl）：`/v1/chat/completions`（按 body 有无 `audio` 区分 LLM/TTS；LLM 从 prompt 编号行生成 `{characters, lines[{i,speaker}]}`；TTS 返回 `choices[0].message.audio.data` 的 WAV base64）；场景 `normal/empty/truncated/missing/401/403/429/500/timeout/redirect-same/redirect-cross`；admin：`/__admin/stats|reset|config|ping`；记录 t/path/len/book/chapter/line/auth(前12字符)/active（含 maxActive）。
+- 证书：`tmp/mocktls/`（自签 CA `ca.pem` + server 证书 SAN `IP:10.0.2.2,DNS:localhost`；`openssl subject_hash_old=c51ce4c1`）。服务已起在 8443，`curl -k /__admin/ping` → `{"ok":true}`，chat/completions 自测返回 `{"choices":...}` 并记到请求日志。
+- **CA 装系统信任库：尝试但阻塞**。`adb root` 可用；`adb remount` 被拒 “bootloader unlocked”；带 `-writable-system` 启动 + `adb root/remount` 报 “Successfully disabled verity” 但 `[libfs_mgr] could not map scratch image` → `/system`(dm-5) 仍只读，`mount -o rw,remount /` 报 “/dev/block/dm-5 is read-only”。**方案待定**：需 (a) 带 networkSecurityConfig 允许 user CA 的标注测试 APK（需 apktool/build-tools 重新签名，单独标注差异），或 (b) 其它证书注入途径。**尚未验证 emulator 能 trust 此 CA**。
+- 备注：为试 writable-system 重启过 emulator（-writable-system），重启后 `smoke.ps1` 仍全 PASS（app 未卸载、数据保留）。

@@ -13,19 +13,25 @@ function Initialize-AndroidTestEnv {
   $env:TEMP = Join-Path $root 'tmp\tmpdir'
   $env:TMP = $env:TEMP
   $env:LOCALAPPDATA = $env:TEMP
-  if (-not $env:JAVA_HOME) { $env:JAVA_HOME = 'E:\jdevelop\java' }
   $script:Adb = Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe'
   $script:Emulator = Join-Path $env:ANDROID_HOME 'emulator\emulator.exe'
   $script:AvdName = 'qinggu_api36'
   $script:LogDir = Join-Path $root 'logs\android-tests'
-  $script:StateFile = Join-Path $script:LogDir 'emulator-state.json'
   foreach ($d in @($env:TEMP, $script:LogDir)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
   }
 }
 
+# Per-AVD state file (so api36 and api37 can coexist without clobbering each other's state)
+function Get-StateFile([string]$AvdName) { return (Join-Path $script:LogDir "emulator-state-$AvdName.json") }
+function Read-EmulatorState([string]$AvdName) {
+  $f = Get-StateFile $AvdName
+  if (Test-Path $f) { try { return Get-Content $f -Raw | ConvertFrom-Json } catch { return $null } }
+  return $null
+}
+
 # Return the serial (e.g. emulator-5554) whose AVD name matches $AvdName, or $null.
-# Identity is verified with `adb -s <serial> emu avd name` (never assume the first device).
+# Identity is verified with `adb -s <serial> shell getprop ro.boot.qemu.avd_name` (never assume first device).
 function Get-AvdSerial([string]$AvdName) {
   $out = & $script:Adb devices 2>$null | Out-String
   foreach ($m in [regex]::Matches($out, '(emulator-\d+)\s+device')) {
@@ -42,9 +48,18 @@ function Require-AvdSerial([string]$AvdName) {
   return $serial
 }
 
-function Read-EmulatorState {
-  if (Test-Path $script:StateFile) {
-    try { return Get-Content $script:StateFile -Raw | ConvertFrom-Json } catch { return $null }
+# Parse tmp/apk/inspect_apk.py output for an APK file -> @{ Pkg; VersionCode; VersionName; CertSha }
+function Get-ApkManifestInfo([string]$ApkPath) {
+  $tool = Join-Path $script:AndroidTestRoot 'tmp\apk\inspect_apk.py'
+  $o = (& python $tool $ApkPath 2>$null | Out-String)
+  $info = @{
+    Pkg = [regex]::Match($o, 'MANIFEST package:\s*(\S+)').Groups[1].Value.Trim()
+    VersionCode = [regex]::Match($o, 'MANIFEST versionCode:\s*(\d+)').Groups[1].Value.Trim()
+    VersionName = [regex]::Match($o, 'MANIFEST versionName:\s*(\S+)').Groups[1].Value.Trim()
+    CertSha = [regex]::Match($o, 'SHA-256:\s*([0-9A-F:]+)').Groups[1].Value.Trim()
   }
-  return $null
+  return $info
 }
+
+# Expected stable signing certificate fingerprint (same keystore as CI).
+$script:ExpectedCertSha = 'FB:2A:E5:C5:67:0A:D4:50:22:D8:C1:09:DA:72:A2:E2:FC:7A:ED:06:EC:E8:25:9B:CD:CC:8F:30:97:14:00:D7'

@@ -1,16 +1,27 @@
 # Start a qinggu AVD headless (api36 default / api37 compatibility).
-# Usage: powershell -ExecutionPolicy Bypass -File tests/android/start-emulator.ps1 -Avd qinggu_api36 [-DisableSystemUi] [-TimeoutSec 300]
-param(
-  [string]$Avd = 'qinggu_api36',
-  [switch]$DisableSystemUi,
-  [int]$TimeoutSec = 300
-)
+# Usage: powershell -File tests/android/start-emulator.ps1 -Avd qinggu_api36 [-DisableSystemUi] [-TimeoutSec 300]
+param([string]$Avd = 'qinggu_api36', [switch]$DisableSystemUi, [switch]$WritableSystem, [int]$TimeoutSec = 300)
 . "$PSScriptRoot\env.ps1"
 Initialize-AndroidTestEnv
 
+function Test-AvdHealthy([string]$AvdName, [string]$serial) {
+  $b = (& $script:Adb -s $serial shell getprop sys.boot_completed 2>$null | Out-String).Trim()
+  $sdk = (& $script:Adb -s $serial shell getprop ro.build.version.sdk 2>$null | Out-String).Trim()
+  $expectSdk = if ($AvdName -eq 'qinggu_api36') { '36' } elseif ($AvdName -eq 'qinggu_api37') { '37' } else { $sdk }
+  $am = (& $script:Adb -s $serial shell 'service check activity' 2>$null | Out-String).Trim()
+  $sysui = (& $script:Adb -s $serial shell 'pidof com.android.systemui' 2>$null | Out-String).Trim()
+  $sysuiOk = ($AvdName -ne 'qinggu_api36') -or ($sysui -ne '')
+  $ok = ($b -eq '1') -and ($sdk -eq $expectSdk) -and ($am -match 'found') -and $sysuiOk
+  Write-Host "[start-emulator] health: boot=$b sdk=$sdk am='$am' sysuiPid='$sysui' ok=$ok"
+  return $ok
+}
+
 try {
   $existing = Get-AvdSerial $Avd
-  if ($existing) { Write-Host "[start-emulator] $Avd already online on $existing; skip"; exit 0 }
+  if ($existing) {
+    if (Test-AvdHealthy $Avd $existing) { Write-Host "[start-emulator] $Avd already online and healthy on $existing; skip"; exit 0 }
+    throw "AVD '$Avd' is online on $existing but unhealthy; run stop-emulator first"
+  }
 
   if (-not (Test-Path $script:Emulator)) { throw "emulator.exe missing: $($script:Emulator)" }
 
@@ -18,31 +29,17 @@ try {
   $log = Join-Path $script:LogDir "emulator-$Avd-$ts.log"
   $eargs = @('-avd', $Avd, '-no-window', '-no-audio', '-no-boot-anim',
              '-gpu', 'swiftshader_indirect', '-screen', 'multi-touch', '-no-snapshot')
+  if ($WritableSystem) { $eargs += '-writable-system' }
   Write-Host "[start-emulator] $($script:Emulator) $($eargs -join ' ')"
-  # NOTE: Start-Process -RedirectStandardOutput throws on PS5 when NO_PROXY/no_proxy duplicate keys exist.
-  # Plain Start-Process (no redirect) works.
+  # Start-Process with -RedirectStandardOutput throws on PS5 when NO_PROXY/no_proxy duplicate keys exist.
   $proc = Start-Process -FilePath $script:Emulator -ArgumentList $eargs -PassThru -WindowStyle Hidden
   $emuPid = $proc.Id
 
-  # Wait for this AVD's own serial (identity check via `adb -s X emu avd name`).
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   $serial = $null
-  while ((Get-Date) -lt $deadline) {
-    $serial = Get-AvdSerial $Avd
-    if ($serial) { break }
-    Start-Sleep -Seconds 3
-  }
+  while ((Get-Date) -lt $deadline) { $serial = Get-AvdSerial $Avd; if ($serial) { break }; Start-Sleep -Seconds 3 }
   if (-not $serial) { throw "timeout waiting for AVD '$Avd' serial ($TimeoutSec s)" }
 
-  # Resolve the emulator.exe PID whose command line names this AVD.
-  try {
-    $procs = Get-CimInstance Win32_Process -Filter "Name='emulator.exe'" -ErrorAction SilentlyContinue |
-      Where-Object { $_.CommandLine -and $_.CommandLine -match ('-avd\s+' + [regex]::Escape($Avd)) } |
-      Select-Object -First 1
-    if ($procs) { $emuPid = $procs.ProcessId }
-  } catch { }
-
-  # Wait boot_completed on that explicit serial only.
   $booted = $false
   while ((Get-Date) -lt $deadline) {
     $b = (& $script:Adb -s $serial shell getprop sys.boot_completed 2>$null | Out-String).Trim()
@@ -53,7 +50,6 @@ try {
 
   $sysUiDisabled = $false
   if ($Avd -eq 'qinggu_api37' -and $DisableSystemUi) {
-    # API 37 upstream bug mitigation, explicit opt-in only.
     & $script:Adb -s $serial shell 'pm disable-user --user 0 com.android.systemui' | Out-Null
     & $script:Adb -s $serial shell 'am force-stop com.android.systemui' | Out-Null
     $sysUiDisabled = $true
@@ -64,13 +60,28 @@ try {
     Write-Host '[start-emulator] WARN: API37 without -DisableSystemUi will hit the known surfaceflinger crash loop'
   }
 
+  # record this launch's identity: emulator pid + qemu child pids + exe path + creation time
+  $emu = Get-CimInstance Win32_Process -Filter "ProcessId=$emuPid" -ErrorAction SilentlyContinue
+  $createdAt = (Get-Date -Format o)
+  try {
+    if ($emu -and $emu.CreationDate) {
+      if ($emu.CreationDate -is [datetime]) { $createdAt = $emu.CreationDate.ToString('o') }
+      else { $createdAt = [Management.ManagementDateTimeConverter]::ToDateTime([string]$emu.CreationDate).ToString('o') }
+    }
+  } catch { }
+  $qemuPids = @()
+  Get-CimInstance Win32_Process -Filter "Name='qemu-system-x86_64-headless.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match ('-avd\s+"?' + [regex]::Escape($Avd) + '(?:"|\s|$)') } |
+    ForEach-Object { $qemuPids += $_.ProcessId }
+
   $state = [ordered]@{
-    avd = $Avd; serial = $serial; emulatorPid = $emuPid
+    avd = $Avd; serial = $serial; emulatorPid = $emuPid; qemuPids = @($qemuPids)
+    exePath = $script:Emulator; createdAt = $createdAt
     systemUiDisabled = $sysUiDisabled; startedAt = (Get-Date -Format o); log = $log
   }
-  $state | ConvertTo-Json | Out-File -Encoding utf8 $script:StateFile
+  $state | ConvertTo-Json | Out-File -Encoding utf8 (Get-StateFile $Avd)
   $ok = (& $script:Adb -s $serial shell 'service check activity' 2>$null | Out-String).Trim()
-  Write-Host "[start-emulator] $Avd boot_completed=1 serial=$serial pid=$emuPid; $ok"
+  Write-Host "[start-emulator] $Avd boot_completed=1 serial=$serial pid=$emuPid qemu=$($qemuPids -join ',') ; $ok"
   exit 0
 } catch {
   Write-Error "[start-emulator] FAILED: $($_.Exception.Message)"

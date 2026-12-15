@@ -1,6 +1,6 @@
-# Android emulator smoke: serial-bound checks incl. exact version, signature, cold/warm start, UI text.
-# Usage: powershell -ExecutionPolicy Bypass -File tests/android/smoke.ps1 [-Avd qinggu_api36]
-param([string]$Avd = 'qinggu_api36')
+# Android emulator smoke: serial-bound checks incl. exact version, signature fingerprint, cold/warm start, UI text.
+# Usage: powershell -ExecutionPolicy Bypass -File tests/android/smoke.ps1 [-Avd qinggu_api36] [-Apk tmp/apk/app-preview.apk]
+param([string]$Avd = 'qinggu_api36', [string]$Apk = '', [string]$ExpectedVersionCode = '', [string]$ExpectedVersionName = '')
 . "$PSScriptRoot\env.ps1"
 Initialize-AndroidTestEnv
 
@@ -16,6 +16,12 @@ function AddCheck($name, $ok, $detail) {
 }
 
 try {
+  if (-not $Apk) { $Apk = Join-Path $script:AndroidTestRoot 'tmp\apk\app-preview.apk' }
+  $local = Get-ApkManifestInfo $Apk
+  if (-not $ExpectedVersionCode) { $ExpectedVersionCode = $local.VersionCode }
+  if (-not $ExpectedVersionName) { $ExpectedVersionName = $local.VersionName }
+  Write-Host "[smoke] expected: code=$ExpectedVersionCode name=$ExpectedVersionName (from $Apk)"
+
   $serial = Get-AvdSerial $Avd
   AddCheck 'avd-identity' ($null -ne $serial) "avd=$Avd serial=$serial"
   if (-not $serial) { throw "no serial for $Avd" }
@@ -24,17 +30,23 @@ try {
   $ver = & $script:Adb -s $serial shell dumpsys package $pkg 2>$null | Out-String
   $vc = [regex]::Match($ver, 'versionCode=(\d+)').Groups[1].Value
   $vn = [regex]::Match($ver, 'versionName=([^\s]+)').Groups[1].Value
-  AddCheck 'installed-version-exact' ($vc -eq '16' -and $vn -eq '1.0.16-preview') "versionCode=$vc versionName=$vn"
+  AddCheck 'installed-version-exact' ($vc -eq $ExpectedVersionCode -and $vn -eq $ExpectedVersionName) "versionCode=$vc versionName=$vn"
 
-  $sigHit = $ver -match 'signatures|Signatures'
-  AddCheck 'signature-present' $sigHit 'dumpsys package signatures block'
+  # Signature fingerprint: pull the installed base.apk, parse with inspect_apk.py, compare to the fixed cert.
+  $pmPath = (& $script:Adb -s $serial shell pm path $pkg 2>$null | Out-String).Trim() -replace '^package:', ''
+  $pulled = Join-Path $script:LogDir "installed-apk-$ts.apk"
+  & $script:Adb -s $serial pull $pmPath $pulled 2>$null | Out-Null
+  $installed = Get-ApkManifestInfo $pulled
+  $certOk = ($installed.CertSha -ieq $script:ExpectedCertSha)
+  AddCheck 'signature-fingerprint' $certOk "cert=$($installed.CertSha)"
+  $localHash = (Get-FileHash -Algorithm SHA256 $Apk).Hash.ToLower()
+  $installedHash = (Get-FileHash -Algorithm SHA256 $pulled).Hash.ToLower()
+  AddCheck 'installed-apk-sha256-equal' ($localHash -eq $installedHash) "local=$localHash installed=$installedHash"
 
-  # Cold start: force-stop then am start -W and check LaunchState / Status.
   & $script:Adb -s $serial shell am force-stop $pkg 2>$null | Out-Null
   Start-Sleep -Seconds 2
   $cold = & $script:Adb -s $serial shell am start -W -n $act 2>&1 | Out-String
-  $coldOk = ($cold -match 'Status: ok') -and ($cold -match 'COLD')
-  AddCheck 'cold-start' $coldOk ($cold.Trim() -replace '\s+', ' ')
+  AddCheck 'cold-start' (($cold -match 'Status: ok') -and ($cold -match 'COLD')) ($cold.Trim() -replace '\s+', ' ')
   Start-Sleep -Seconds 5
 
   $warm = & $script:Adb -s $serial shell am start -n $act 2>&1 | Out-String
@@ -47,7 +59,6 @@ try {
   $psout = & $script:Adb -s $serial shell "ps -A | grep qinggu" 2>$null | Out-String
   AddCheck 'app-process' ($psout -match 'cn\.qinggu\.tts\.preview') ($psout.Trim() -replace '\s+', ' ')
 
-  # WebView content may need a few seconds after cold start: poll the UI dump.
   $ui = ''
   for ($k = 0; $k -lt 20; $k++) {
     & $script:Adb -s $serial shell "uiautomator dump /sdcard/ui-$ts.xml" 2>$null | Out-Null
@@ -58,9 +69,8 @@ try {
   }
   AddCheck 'webview-present' ($ui -match 'android\.webkit\.WebView') 'uiautomator dump'
 
-  # business text from UI tree (codepoints to avoid PS5 UTF-8 source parsing issues)
-  $t1 = [string]::Join('', [char[]]@(0x8F7B, 0x5495, 0x542C, 0x4E66))   # QingGuTingShu
-  $t2 = [string]::Join('', [char[]]@(0x6211, 0x7684, 0x4E66, 0x67B6))   # WoDeShuJia
+  $t1 = [string]::Join('', [char[]]@(0x8F7B, 0x5495, 0x542C, 0x4E66))
+  $t2 = [string]::Join('', [char[]]@(0x6211, 0x7684, 0x4E66, 0x67B6))
   AddCheck 'ui-business-text' (($ui -and $ui.Contains($t1)) -or ($ui -and $ui.Contains($t2))) ("contains title=$($ui.Contains($t1)) shelf=$($ui.Contains($t2))")
 } catch {
   AddCheck 'exception' $false $_.Exception.Message
