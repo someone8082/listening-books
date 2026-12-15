@@ -11,7 +11,7 @@ function Test-AvdHealthy([string]$AvdName, [string]$serial) {
   $am = (& $script:Adb -s $serial shell 'service check activity' 2>$null | Out-String).Trim()
   $sysui = (& $script:Adb -s $serial shell 'pidof com.android.systemui' 2>$null | Out-String).Trim()
   $sysuiOk = ($AvdName -ne 'qinggu_api36') -or ($sysui -ne '')
-  $ok = ($b -eq '1') -and ($sdk -eq $expectSdk) -and ($am -match 'found') -and $sysuiOk
+  $ok = ($b -eq '1') -and ($sdk -eq $expectSdk) -and ($am -eq 'Service activity: found') -and $sysuiOk
   Write-Host "[start-emulator] health: boot=$b sdk=$sdk am='$am' sysuiPid='$sysui' ok=$ok"
   return $ok
 }
@@ -60,23 +60,29 @@ try {
     Write-Host '[start-emulator] WARN: API37 without -DisableSystemUi will hit the known surfaceflinger crash loop'
   }
 
-  # record this launch's identity: emulator pid + qemu child pids + exe path + creation time
+  # record this launch's identity: PER-PID records (pid, role, exePath, creationDate, parentPid)
+  $procRecords = @()
   $emu = Get-CimInstance Win32_Process -Filter "ProcessId=$emuPid" -ErrorAction SilentlyContinue
-  $createdAt = (Get-Date -Format o)
-  try {
-    if ($emu -and $emu.CreationDate) {
-      if ($emu.CreationDate -is [datetime]) { $createdAt = $emu.CreationDate.ToString('o') }
-      else { $createdAt = [Management.ManagementDateTimeConverter]::ToDateTime([string]$emu.CreationDate).ToString('o') }
-    }
-  } catch { }
+  if ($emu) {
+    $cd = $null
+    try { $cd = if ($emu.CreationDate -is [datetime]) { $emu.CreationDate.ToString('o') } else { [Management.ManagementDateTimeConverter]::ToDateTime([string]$emu.CreationDate).ToString('o') } } catch { $cd = $null }
+    if ($cd) { $procRecords += [ordered]@{ pid = $emuPid; role = 'emulator'; exePath = $emu.ExecutablePath; creationDate = $cd; parentPid = $emu.ParentProcessId } }
+  }
+  $qemuProcs = Get-CimInstance Win32_Process -Filter "Name='qemu-system-x86_64-headless.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match ('-avd\s+"?' + [regex]::Escape($Avd) + '(?:"|\s|$)') }
   $qemuPids = @()
-  Get-CimInstance Win32_Process -Filter "Name='qemu-system-x86_64-headless.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -match ('-avd\s+"?' + [regex]::Escape($Avd) + '(?:"|\s|$)') } |
-    ForEach-Object { $qemuPids += $_.ProcessId }
+  foreach ($qp in $qemuProcs) {
+    $qcd = $null
+    try { $qcd = if ($qp.CreationDate -is [datetime]) { $qp.CreationDate.ToString('o') } else { [Management.ManagementDateTimeConverter]::ToDateTime([string]$qp.CreationDate).ToString('o') } } catch { $qcd = $null }
+    $qemuPids += $qp.ProcessId
+    if ($qcd) { $procRecords += [ordered]@{ pid = $qp.ProcessId; role = 'qemu'; exePath = $qp.ExecutablePath; creationDate = $qcd; parentPid = $qp.ParentProcessId } }
+  }
+  $createdAt = if ($procRecords.Count -gt 0 -and $procRecords[0].creationDate) { $procRecords[0].creationDate } else { (Get-Date -Format o) }
 
   $state = [ordered]@{
     avd = $Avd; serial = $serial; emulatorPid = $emuPid; qemuPids = @($qemuPids)
     exePath = $script:Emulator; createdAt = $createdAt
+    processes = @($procRecords)
     systemUiDisabled = $sysUiDisabled; startedAt = (Get-Date -Format o); log = $log
   }
   $state | ConvertTo-Json | Out-File -Encoding utf8 (Get-StateFile $Avd)

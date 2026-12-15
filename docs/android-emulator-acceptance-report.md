@@ -170,3 +170,41 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 - 证书：`tmp/mocktls/`（自签 CA `ca.pem` + server 证书 SAN `IP:10.0.2.2,DNS:localhost`；`openssl subject_hash_old=c51ce4c1`）。服务已起在 8443，`curl -k /__admin/ping` → `{"ok":true}`，chat/completions 自测返回 `{"choices":...}` 并记到请求日志。
 - **CA 装系统信任库：尝试但阻塞**。`adb root` 可用；`adb remount` 被拒 “bootloader unlocked”；带 `-writable-system` 启动 + `adb root/remount` 报 “Successfully disabled verity” 但 `[libfs_mgr] could not map scratch image` → `/system`(dm-5) 仍只读，`mount -o rw,remount /` 报 “/dev/block/dm-5 is read-only”。**方案待定**：需 (a) 带 networkSecurityConfig 允许 user CA 的标注测试 APK（需 apktool/build-tools 重新签名，单独标注差异），或 (b) 其它证书注入途径。**尚未验证 emulator 能 trust 此 CA**。
 - 备注：为试 writable-system 重启过 emulator（-writable-system），重启后 `smoke.ps1` 仍全 PASS（app 未卸载、数据保留）。
+
+---
+
+## 10. 阶段二 Batch 3.1 整改（2026-12-15 晚）
+
+### 10.1 P1-1 测试书重新设计（已被真实导入验证）
+
+- 旧设计 `[A-001-01]` 行首标记被 `scriptParser.ts` 的 `BRACKET_SPEAKER` 误判为结构化剧本 → 每行成了“角色”。**已重设计**：不再有行首方括号；正文为自然小说段落（含引号对白），唯一标记 `QG A 001 L 01` 嵌在句内。
+- 真实 `buildBookFromText()` 校验（`tests/android/validate-testdata.test.ts`，3 条测试 PASS）：
+  | 书 | 章 | 行 | 对白 | countNamedCharacters |
+  |---|---:|---:|---:|---:|
+  | A | 3 | 36 | 18 | 0 |
+  | B | 20 | 240 | 120 | 0 |
+  | C | 200 | 2400 | 1200 | 0 |
+  每书 `n*12` 个唯一标记，全部行 `withMarker==allLines.length`；无 `A-001-01` 式 speakerId。
+  旧设计角色数 61/401/4001 已消失（0）。
+
+### 10.2 P1-2 请求到达即登记 + 累计统计
+
+- `mock_llm_server.py` 重写：请求到达即建 entry（`id: rN`、start、path、kind、book/chapter/line、cred 位图、len、status=null、outcome=pending、active）；无论 200/401/403/429/500/504/timeout/302 均在 finally 填 end/durMs/status/outcome 并累计 `stats`（total/llm/tts/success/fail/status[…]/maxLLM/maxTTS active 峰值）；**累计计数不受日志 200 条截断影响**；`mock-requests.jsonl` + `mock-stats.json` 持久化到 logs/android-tests。
+- 自检 `tests/android/mock_selfcheck.py`：`admin_requires_token_403=true`；401 被记入 stats（total1 llm1 fail1 status{401:1}）；failSequence [429,429,200] → counts [3,1,2]；tts 200 wav 9644B；redirect-same → 302 `/v1/chat/completions?redirected=1`；target 9443 可达且 hasAuth=false。
+
+### 10.3 P1-3 凭据/监听/管理接口
+
+- 不再记录凭据原文/前缀：`cred_label()` 只回 `keyA`/`keyB`/`unknown`/空；`sk-test-A` 请求自检显示 cred=keyA；unknown 计入 unknownCreds。
+- 默认 `127.0.0.1` 绑定（8443 + 9443 双端口）；`/__admin/*` 必须 header `X-Admin-Token`，无 token → 403。
+
+### 10.4 P2-1 ~ P2-4
+
+- **P2-1**：场景 `timeout`（默认 sleep 130s，可 `timeoutSec` 配）→ 504；另有 `http504`；`redirect-cross` → Location `https://10.0.2.2:9443/redirect-target`，9443 有单独 target server 记录 hasAuth/cred；`redirect-same` → 302 固定终点。
+- **P2-2**：TTS 返回非静音正弦 WAV（16k、0.3s、频率按 voice 变化）；`audio.format` 仍始终 WAV（无 mp3 编码器，记为局限）。
+- **P2-3**：state 增加 `processes[]`（每 pid: role/pid/creationDate/exePath/parentPid）；stop 逐条核验 creationDate+exePath+命令行 `-avd <name>` 精确 token+parentPid，**任何一项缺/转换失败 → REFUSE**；实测 verified stop 停掉 emulator 81452 + qemu 89296，再 start 成功；`adb emu kill` 无效时补 `adb -s serial shell reboot -p` 兜底。
+- **P2-4**：`tests/android/inspect_apk.py` 纳入版本管理（env.ps1 引用它并缺文件即 throw）；health `$am -match 'found'` → `-eq 'Service activity: found'`（不再被 not found 命中）。
+
+### 10.5 未完成/未验证
+
+- 未做 `buildAnnotationMessages` Prompt 级回归断言；`delayMs`、`redirect-cross`（走10.0.2.2）未自检。
+- 未做「重复请求按书/章节/台词摘要统计」；未做 Batch 3.2 mockTest 构建变体；未做 Batch 3.3 最小业务闭环（示例书导入/播放页/HTTPS 闭环）。

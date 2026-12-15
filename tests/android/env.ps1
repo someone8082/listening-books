@@ -1,6 +1,7 @@
 # QingGu TTS Android emulator acceptance env (dot-source).
 # Usage: . "$PSScriptRoot\env.ps1"; Initialize-AndroidTestEnv
 $script:AndroidTestRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$script:InspectApk = Join-Path $PSScriptRoot 'inspect_apk.py'
 
 function Initialize-AndroidTestEnv {
   $root = $script:AndroidTestRoot
@@ -50,7 +51,8 @@ function Require-AvdSerial([string]$AvdName) {
 
 # Parse tmp/apk/inspect_apk.py output for an APK file -> @{ Pkg; VersionCode; VersionName; CertSha }
 function Get-ApkManifestInfo([string]$ApkPath) {
-  $tool = Join-Path $script:AndroidTestRoot 'tmp\apk\inspect_apk.py'
+  $tool = $script:InspectApk
+  if (-not (Test-Path $tool)) { throw "missing inspect_apk.py in tests/android" }
   $o = (& python $tool $ApkPath 2>$null | Out-String)
   $info = @{
     Pkg = [regex]::Match($o, 'MANIFEST package:\s*(\S+)').Groups[1].Value.Trim()

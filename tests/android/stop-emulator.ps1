@@ -6,47 +6,55 @@ Initialize-AndroidTestEnv
 
 if (-not $Avd) { Write-Error '[stop-emulator] -Avd is required (e.g. qinggu_api36)'; exit 1 }
 
+function Get-CimIsoDate($p) {
+  if (-not $p -or -not $p.CreationDate) { return $null }
+  try {
+    if ($p.CreationDate -is [datetime]) { return $p.CreationDate.ToString('o') }
+    return [Management.ManagementDateTimeConverter]::ToDateTime([string]$p.CreationDate).ToString('o')
+  } catch { return $null }
+}
+
 try {
   $state = Read-EmulatorState $Avd
   $serial = Get-AvdSerial $Avd
 
-  # Preferred: ask the emulator console of the explicit serial to quit.
   if ($serial) {
     & $script:Adb -s $serial emu kill 2>$null | Out-Null
     Write-Host "[stop-emulator] adb -s $serial emu kill"
   }
 
-  # Wait for the target serial to disappear (do not touch other devices).
   $deadline = (Get-Date).AddSeconds(15)
   while ((Get-Date) -lt $deadline -and (Get-AvdSerial $Avd)) { Start-Sleep -Seconds 1 }
 
-  # Fallback: only processes recorded in this AVD's state, after identity re-verification.
-  if ($state) {
-    $pids = @()
-    if ($state.emulatorPid) { $pids += [int]$state.emulatorPid }
-    if ($state.qemuPids) { $pids += @($state.qemuPids | ForEach-Object { [int]$_ }) }
-    foreach ($pid2 in $pids) {
-      $p = Get-CimInstance Win32_Process -Filter "ProcessId=$pid2" -ErrorAction SilentlyContinue
+  # Some emulator builds ignore the console emu kill: ask the guest to power off (same serial only).
+  if ((Get-AvdSerial $Avd) -and $serial) {
+    & $script:Adb -s $serial shell reboot -p 2>$null | Out-Null
+    $deadline2 = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline2 -and (Get-AvdSerial $Avd)) { Start-Sleep -Seconds 1 }
+  }
+
+  if ($state -and $state.processes) {
+    foreach ($rec in @($state.processes)) {
+      if (-not $rec.pid -or -not $rec.creationDate -or -not $rec.exePath -or -not $rec.role) {
+        Write-Host "[stop-emulator] REFUSE: incomplete identity record for pid $($rec.pid)"; continue
+      }
+      $p = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$rec.pid)" -ErrorAction SilentlyContinue
       if (-not $p) { continue }
-      $verified = $false
-      $cmdOk = $p.CommandLine -and ($p.CommandLine -match ('-avd\s+"?' + [regex]::Escape($Avd) + '(?:"|\s|$)'))
-      $exeOk = $p.ExecutablePath -and ($p.ExecutablePath -ieq $state.exePath -or ($p.ExecutablePath -match 'qemu-system-x86_64-headless\.exe$'))
-      $timeOk = $true
-      try {
-        if ($state.createdAt -and $p.CreationDate) {
-          $cd = [Management.ManagementDateTimeConverter]::ToDateTime($p.CreationDate).ToString('s')
-          $sc = ([datetime]$state.createdAt).ToString('s')
-          $timeOk = ($cd -eq $sc)
-        }
-      } catch { }
-      $verified = [bool]($cmdOk -and $exeOk -and $timeOk)
+      $cd = Get-CimIsoDate $p
+      $sameTime = $cd -and ($cd -eq [string]$rec.creationDate)
+      $sameExe = $p.ExecutablePath -and ($p.ExecutablePath -ieq [string]$rec.exePath)
+      $sameCmd = $p.CommandLine -and ($p.CommandLine -match ('-avd\s+"?' + [regex]::Escape($Avd) + '(?:"|\s|$)'))
+      $sameParent = ($null -eq $rec.parentPid) -or ([int]$p.ParentProcessId -eq [int]$rec.parentPid)
+      $verified = [bool]($cd -and $sameTime -and $sameExe -and $sameCmd -and $sameParent)
       if ($verified) {
-        Stop-Process -Id $pid2 -Force -ErrorAction SilentlyContinue
-        Write-Host "[stop-emulator] stopped verified pid $pid2 ($($p.Name))"
+        Stop-Process -Id ([int]$rec.pid) -Force -ErrorAction SilentlyContinue
+        Write-Host "[stop-emulator] stopped verified pid $($rec.pid) ($($p.Name))"
       } else {
-        Write-Host "[stop-emulator] REFUSE force-kill pid $pid2 ($($p.Name)): identity not verified"
+        Write-Host "[stop-emulator] REFUSE force-kill pid $($rec.pid): identity not verified (time=$sameTime exe=$sameExe cmd=$sameCmd parent=$sameParent)"
       }
     }
+  } elseif ($state) {
+    Write-Host '[stop-emulator] old state without per-PID identity: refusing any force-kill'
   }
 
   Start-Sleep -Seconds 2

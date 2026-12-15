@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Local HTTPS mock for QingGu TTS Android acceptance (LLM chat/completions + MiMo TTS + admin).
+"""Local HTTPS mock for QingGu TTS Android acceptance (LLM chat/completions + MiMo TTS).
 
-Run:  python tests/android/mock_llm_server.py --port 8443 --cert tmp/mocktls/server.pem --key tmp/mocktls/server.key
-Admin: GET /__admin/stats | POST /__admin/reset | POST /__admin/config {"scenario":"normal","delayMs":0}
+Features: per-interface scenario/delay/failSequence, requestId + start/end + final status,
+cumulative stats (never capped), per-kind concurrency, credential *labels*, admin token,
+dual-port for cross-origin redirect targets, persistent JSONL logs.
+
+Run: python tests/android/mock_llm_server.py --port 8443 --target-port 9443 \
+        --cert tmp/mocktls/server.pem --key tmp/mocktls/server.key --admin-token TOKEN \
+        --keys "keyA=sk-test-A,keyB=sk-test-B"
 """
 import argparse
 import base64
 import io
 import json
+import os
 import re
 import ssl
 import threading
@@ -16,165 +22,297 @@ import wave
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 LOCK = threading.Lock()
-STATE = {"scenario": "normal", "delayMs": 0, "requests": [], "active": 0, "maxActive": 0}
-MAXLOG = 2000
+ID = [0]
+STATE = {
+    "config": {"llm": {"scenario": "normal", "delayMs": 0}, "tts": {"scenario": "normal", "delayMs": 0}},
+    "seq": {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}},
+    "requests": [], "target": [],
+    "stats": {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
+              "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0, "unknownCreds": 0},
+    "keys": {}, "admin": "", "logdir": "", "timeoutSec": 130,
+}
 
 
-def wav_bytes(seconds=0.2, rate=8000):
+def tone_wav(voice):
+    """Non-silent tone; frequency varies by voice so narration vs characters differ."""
+    freq = 220 + (sum(voice.encode('utf-8')) % 7) * 70
+    rate = 16000
+    frames = []
+    n = int(rate * 0.3)
+    for i in range(n):
+        import math
+        v = int(8000 * math.sin(2 * math.pi * freq * i / rate))
+        frames.append(v.to_bytes(2, 'little', signed=True))
     buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
+    with wave.open(buf, 'wb') as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
-        frames = b"\x00\x00" * int(rate * seconds)
-        w.writeframes(frames)
+        w.writeframes(b''.join(frames))
     return buf.getvalue()
 
 
-WAV_B64 = base64.b64encode(wav_bytes()).decode()
+_TONE_CACHE = {}
 
 
-def log_req(entry):
-    with LOCK:
-        STATE["requests"].append(entry)
-        if len(STATE["requests"]) > MAXLOG:
-            STATE["requests"] = STATE["requests"][-MAXLOG:]
+def wav_b64_for(voice):
+    key = voice or 'default'
+    if key not in _TONE_CACHE:
+        _TONE_CACHE[key] = base64.b64encode(tone_wav(key)).decode()
+    return _TONE_CACHE[key]
 
 
-def guess_annotation(prompt_text):
-    """Build a minimal valid annotation JSON from numbered prompt lines."""
-    items = re.findall(r"(?m)^\s*(\d+)\s*[.、．:：]\s*(.+)$", prompt_text)
-    lines = []
-    names = set()
-    for idx, text in items:
-        speaker = "旁白"
-        for m in re.finditer(r"([\u4e00-\u9fff]{2,4})在|[\u201c\"]([^\u201d\"]{1,40})[\u201d\"]", text):
-            cand = m.group(1)
-            if cand and cand not in ("这是",):
-                speaker = cand
-                break
-        if speaker != "旁白":
-            names.add(speaker)
-        lines.append({"i": int(idx), "speaker": speaker, "tag": "", "hint": "", "skip": False})
-    chars = [{"name": n, "aliases": [], "gender": "neutral", "ageGroup": "youth", "voiceDescription": ""} for n in names]
-    return {"characters": chars, "lines": lines}
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def cred_label(handler):
+    """Return a label (keyA/keyB/unknown) - never the raw credential."""
+    raw = handler.headers.get('api-key') or handler.headers.get('Authorization') or ''
+    if raw.lower().startswith('bearer '):
+        raw = raw[7:]
+    raw = raw.strip()
+    if not raw:
+        return ''
+    for name, val in STATE["keys"].items():
+        if raw == val:
+            return name
+    return 'unknown'
+
+
+def persist(entry):
+    if not STATE["logdir"]:
+        return
+    try:
+        os.makedirs(STATE["logdir"], exist_ok=True)
+        with open(os.path.join(STATE["logdir"], 'mock-requests.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+        with open(os.path.join(STATE["logdir"], 'mock-stats.json'), 'w', encoding='utf-8') as f:
+            json.dump({"stats": STATE["stats"], "requests": STATE["requests"][-200:]}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def next_scenario(kind):
+    seq = STATE["seq"][kind]
+    if seq["list"]:
+        i = seq["i"]
+        if i < len(seq["list"]):
+            seq["i"] += 1
+            return seq["list"][i]
+    return STATE["config"][kind].get("scenario", "normal")
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    server_kind = 'primary'   # 'primary' or 'target'
 
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype="application/json", extra=None):
-        b = body if isinstance(body, bytes) else body.encode("utf-8")
+    def _send(self, code, body=b'', ctype="application/json", extra=None):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Content-Length", str(len(body)))
         if extra:
             for k, v in extra.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _admin_ok(self):
+        tok = self.headers.get('X-Admin-Token', '')
+        return STATE["admin"] and tok == STATE["admin"]
 
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(n) if n else b""
+        n = int(self.headers.get('Content-Length') or 0)
+        return self.rfile.read(n) if n else b''
 
     def do_GET(self):
-        if self.path.startswith("/__admin/stats"):
+        if self.path.startswith('/__admin/'):
+            if not self._admin_ok():
+                self._send(403, json.dumps({"error": "admin token required"})); return
+            if 'stats' in self.path:
+                with LOCK:
+                    self._send(200, json.dumps({"stats": STATE["stats"], "requests": STATE["requests"][-200:],
+                                                "target": STATE["target"], "config": STATE["config"]}))
+            elif 'ping' in self.path:
+                self._send(200, json.dumps({"ok": True}))
+            else:
+                self._send(404, json.dumps({"error": "unknown admin"}))
+            return
+        if self.server_kind == 'target':
             with LOCK:
-                self._send(200, json.dumps({"count": len(STATE["requests"]), "requests": STATE["requests"],
-                                            "scenario": STATE["scenario"], "delayMs": STATE["delayMs"],
-                                            "maxActive": STATE["maxActive"]}))
-        elif self.path.startswith("/__admin/ping"):
-            self._send(200, json.dumps({"ok": True}))
-        else:
-            self._send(404, json.dumps({"error": "not found"}))
+                STATE["target"].append({"t": now_ms(), "path": self.path, "method": "GET",
+                                         "hasAuth": bool(self.headers.get('Authorization') or self.headers.get('api-key')),
+                                         "auth": cred_label(self)})
+                self._send(200, json.dumps({"ok": True, "target": True}))
+            return
+        self._send(404, json.dumps({"error": "not found"}))
 
     def do_POST(self):
         body = self._body()
-        if self.path.startswith("/__admin/reset"):
-            with LOCK:
-                STATE["requests"].clear(); STATE["maxActive"] = 0; STATE["scenario"] = "normal"; STATE["delayMs"] = 0
-            self._send(200, json.dumps({"ok": True})); return
-        if self.path.startswith("/__admin/config"):
-            try:
-                c = json.loads(body or b"{}")
+        if self.path.startswith('/__admin/'):
+            if not self._admin_ok():
+                self._send(403, json.dumps({"error": "admin token required"})); return
+            if 'reset' in self.path:
                 with LOCK:
-                    if "scenario" in c: STATE["scenario"] = c["scenario"]
-                    if "delayMs" in c: STATE["delayMs"] = int(c["delayMs"])
-            except Exception as e:
-                self._send(400, json.dumps({"error": str(e)})); return
-            self._send(200, json.dumps({"ok": True, "scenario": STATE["scenario"], "delayMs": STATE["delayMs"]})); return
+                    STATE["requests"].clear(); STATE["target"].clear()
+                    STATE["stats"] = {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
+                                      "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0,
+                                      "unknownCreds": 0}
+                    STATE["seq"] = {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}}
+                    STATE["config"] = {"llm": {"scenario": "normal", "delayMs": 0},
+                                        "tts": {"scenario": "normal", "delayMs": 0}}
+                self._send(200, json.dumps({"ok": True})); return
+            if 'config' in self.path:
+                c = json.loads(body or b'{}')
+                with LOCK:
+                    for kind in ('llm', 'tts'):
+                        if kind in c and isinstance(c[kind], dict):
+                            for k in ('scenario', 'delayMs'):
+                                if k in c[kind]: STATE["config"][kind][k] = c[kind][k]
+                            if 'failSequence' in c[kind]:
+                                STATE["seq"][kind] = {"list": list(c[kind]['failSequence']), "i": 0}
+                    if 'timeoutSec' in c: STATE["timeoutSec"] = int(c['timeoutSec'])
+                self._send(200, json.dumps({"ok": True, "config": STATE["config"]})); return
+            self._send(404, json.dumps({"error": "unknown admin"})); return
 
-        text = body.decode("utf-8", "replace")
-        letters = re.findall(r"\[([ABC])-\d{3}-\d{2}\]", text)
-        book = letters[0] if letters else ""
-        chapters = re.findall(r"\[([ABC])-(\d{3})-(\d{2})\]", text)
-        entry = {"t": time.time(), "path": self.path, "len": len(body), "book": book,
-                 "chapter": chapters[0][1] if chapters else "", "line": chapters[0][2] if chapters else "",
-                 "auth": (self.headers.get("api-key") or self.headers.get("Authorization") or "")[:12],
-                 "active": 0}
+        if self.server_kind == 'target':
+            with LOCK:
+                STATE["target"].append({"t": now_ms(), "path": self.path, "method": "POST",
+                                         "hasAuth": bool(self.headers.get('Authorization') or self.headers.get('api-key')),
+                                         "auth": cred_label(self), "len": len(body)})
+            self._send(200, json.dumps({"ok": True, "target": True})); return
+
+        # ---- primary request: register immediately (P1-2) ----
+        text = body.decode('utf-8', 'replace')
+        try:
+            req = json.loads(text or '{}')
+        except Exception:
+            req = {}
+        kind = 'tts' if (isinstance(req, dict) and isinstance(req.get('audio'), dict)) else 'llm'
+        marks = re.findall(r'QG([ABC])\d{3}L\d{2}', text)
+        chapters = re.findall(r'QG([ABC])(\d{3})L(\d{2})', text)
         with LOCK:
-            STATE["active"] += 1
-            STATE["maxActive"] = max(STATE["maxActive"], STATE["active"])
-            entry["active"] = STATE["active"]
+            ID[0] += 1
+            rid = f'r{ID[0]}'
+            st = STATE["stats"]
+            st["total"] += 1
+            st[kind] += 1
+            st[f"active{kind.upper()}"] += 1
+            st[f"max{kind.upper()}"] = max(st[f"max{kind.upper()}"], st[f"active{kind.upper()}"])
+            lab = cred_label(self)
+            if lab == 'unknown': st["unknownCreds"] += 1
+            entry = {"id": rid, "start": now_ms(), "end": None, "path": self.path, "kind": kind,
+                     "book": (marks[0] if marks else (chapters[0][0] if chapters else '')),
+                     "chapter": (chapters[0][1] if chapters else ''), "line": (chapters[0][2] if chapters else ''),
+                     "cred": lab, "len": len(body), "status": None, "outcome": "pending",
+                     "durMs": None, "active": {"llm": st["activeLLM"], "tts": st["activeTTS"]}}
+            STATE["requests"].append(entry)
         try:
             with LOCK:
-                scen = STATE["scenario"]; delay = STATE["delayMs"]
-            if delay: time.sleep(delay / 1000.0)
-            if scen == "timeout":
-                time.sleep(30); self._send(504, json.dumps({"error": "timeout"})); return
-            if scen in ("401", "403", "429", "500"):
-                self._send(int(scen), json.dumps({"error": "mock " + scen}), extra={"Retry-After": "1"}); return
-            if scen == "redirect-cross":
-                self._send(302, b"", extra={"Location": "https://127.0.0.1:9443/redirect-target"}); return
-            if scen == "redirect-same":
-                self._send(302, b"", extra={"Location": "/v1/chat/completions"}); return
+                scen = next_scenario(kind)
+                delay = STATE["config"][kind].get("delayMs", 0) or 0
+            if delay:
+                time.sleep(delay / 1000.0)
+            status = 200
+            if scen in ('401', '403', '429', '500'):
+                status = int(scen); self._send(status, json.dumps({"error": "mock " + scen}),
+                                                extra={"Retry-After": "1"}); return
+            if scen == 'http504':
+                status = 504; self._send(504, json.dumps({"error": "mock 504"})); return
+            if scen == 'timeout':
+                time.sleep(STATE["timeoutSec"]); status = 504; self._send(504, json.dumps({"error": "timeout"})); return
+            if scen == 'redirect-cross':
+                self._send(302, b'', extra={"Location": f"https://10.0.2.2:{ARGS.target_port}/redirect-target"})
+                status = 302; return
+            if scen == 'redirect-same':
+                self._send(302, b'', extra={"Location": "/v1/chat/completions?redirected=1"}); status = 302; return
 
-            try:
-                req = json.loads(text or "{}")
-            except Exception:
-                req = {}
-            if isinstance(req, dict) and isinstance(req.get("audio"), dict):
-                # MiMo TTS-style: choices[0].message.audio.data
-                log_req(entry)
-                self._send(200, json.dumps({"choices": [{"message": {"audio": {"data": WAV_B64}}}]}))
-                return
-
-            prompt = ""
-            for m in (req.get("messages") or []):
-                if m.get("role") == "user":
-                    prompt += "\n" + (m.get("content") or "")
-            if scen == "empty":
-                self._send(200, json.dumps({"choices": [{"message": {"content": ""}}]})); return
-            if scen == "truncated":
-                self._send(200, json.dumps({"choices": [{"message": {"content": '{"lines":[{"i":0'}}]})); return
-            if scen == "missing":
-                self._send(200, json.dumps({"choices": [{"message": {"content": '{"characters":[],"lines":[]}'}}]})); return
-
-            ann = guess_annotation(prompt)
-            content = json.dumps(ann, ensure_ascii=False)
-            log_req(entry)
-            self._send(200, json.dumps({"choices": [{"message": {"content": content}}]}))
+            if kind == 'tts':
+                voice = ''
+                try: voice = str((req.get('audio') or {}).get('voice', ''))[:80]
+                except Exception: pass
+                self._send(200, json.dumps({"choices": [{"message": {"audio": {"data": wav_b64_for(voice)}}}]}))
+            elif scen == 'empty':
+                self._send(200, json.dumps({"choices": [{"message": {"content": ""}}]}))
+            elif scen == 'truncated':
+                self._send(200, json.dumps({"choices": [{"message": {"content": '{"lines":[{"i":0'}}]}))
+            elif scen == 'missing':
+                self._send(200, json.dumps({"choices": [{"message": {"content": '{"characters":[],"lines":[]}'}}]}))
+            else:
+                prompt = "\n".join(m.get('content') or '' for m in (req.get('messages') or [])
+                                   if m.get('role') == 'user')
+                self._send(200, json.dumps({"choices": [{"message": {"content": ann_for(prompt)}}]}))
         finally:
             with LOCK:
-                STATE["active"] -= 1
+                st = STATE["stats"]
+                st[f"active{kind.upper()}"] = max(0, st[f"active{kind.upper()}"] - 1)
+                entry["end"] = now_ms()
+                entry["durMs"] = entry["end"] - entry["start"]
+                entry["status"] = locals().get('status', 0) or 0
+                if entry["status"] == 200: st["success"] += 1; entry["outcome"] = "ok"
+                else: st["fail"] += 1; entry["outcome"] = f"http{entry['status']}"
+                st["status"][str(entry["status"])] = st["status"].get(str(entry["status"]), 0) + 1
+                persist(entry)
+
+
+def ann_for(prompt):
+    items = re.findall(r'(?m)^\s*(\d+)\s*[.、．:：]\s*(.+)$', prompt)
+    lines = []
+    for idx, text in items:
+        speaker = '旁白'
+        m = re.search(r'(林夏|陈默|顾川|沈月|陆沉|白芷)', text)
+        if m: speaker = m.group(1)
+        lines.append({"i": int(idx), "speaker": speaker, "tag": "", "hint": "", "skip": False})
+    return json.dumps({"characters": [], "lines": lines}, ensure_ascii=False)
+
+
+ARGS = argparse.Namespace(port=8443, target_port=9443)
+
+
+class TargetHandler(Handler):
+    server_kind = 'target'
+
+
+def serve(port, handler, cert, key):
+    srv = ThreadingHTTPServer(('127.0.0.1', port), handler)
+    if cert and key:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv
 
 
 def main():
+    global ARGS
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8443)
-    ap.add_argument("--cert", default="")
-    ap.add_argument("--key", default="")
-    a = ap.parse_args()
-    srv = ThreadingHTTPServer(("0.0.0.0", a.port), Handler)
-    if a.cert and a.key:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(a.cert, a.key)
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-    print("mock_llm_server listening on", a.port, flush=True)
-    srv.serve_forever()
+    ap.add_argument('--port', type=int, default=8443)
+    ap.add_argument('--target-port', type=int, default=9443)
+    ap.add_argument('--cert', default='')
+    ap.add_argument('--key', default='')
+    ap.add_argument('--admin-token', default='')
+    ap.add_argument('--keys', default='')
+    ap.add_argument('--logdir', default='')
+    AP = ap.parse_args()
+    ARGS = AP
+    STATE['admin'] = AP.admin_token
+    STATE['logdir'] = AP.logdir
+    for pair in AP.keys.split(','):
+        if '=' in pair:
+            k, v = pair.split('=', 1); STATE['keys'][k.strip()] = v.strip()
+    serve(AP.port, Handler, AP.cert, AP.key)
+    serve(AP.target_port, TargetHandler, AP.cert, AP.key)
+    print(f"mock_llm_server listening 127.0.0.1:{AP.port} (target {AP.target_port})", flush=True)
+    while True:
+        time.sleep(3600)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
