@@ -305,9 +305,13 @@ BOOK_CHARS = {
 def ann_for(prompt):
     """Deterministic annotation: quotes -> character, prose -> narrator; full characters list."""
     mbook = re.search(r'QG([ABC])\d{3}L\d{2}', prompt)
-    letter = mbook.group(1) if mbook else 'A'
-    chars = BOOK_CHARS.get(letter, BOOK_CHARS['A'])
     items = re.findall(r'(?m)^\s*(\d+)\s*[.、．:：]\s*(.+)$', prompt)
+    if not mbook:
+        # strict mode: never assume book A for unknown fixtures (sample book is connectivity-only)
+        lines = [{"i": int(idx), "speaker": "旁白", "skip": False} for idx, _ in items]
+        return json.dumps({"characters": [], "lines": lines, "unknown_fixture": True}, ensure_ascii=False)
+    letter = mbook.group(1)
+    chars = BOOK_CHARS.get(letter, BOOK_CHARS['A'])
     lines = []
     for idx, text in items:
         mk = re.search(r'QG([ABC])(\d{3})L(\d{2})', text)
