@@ -1,11 +1,11 @@
 # Android emulator smoke: serial-bound checks incl. exact version, signature fingerprint, cold/warm start, UI text.
 # Usage: powershell -ExecutionPolicy Bypass -File tests/android/smoke.ps1 [-Avd qinggu_api36] [-Apk tmp/apk/app-preview.apk]
-param([string]$Avd = 'qinggu_api36', [string]$Apk = '', [string]$ExpectedVersionCode = '', [string]$ExpectedVersionName = '')
+param([string]$Avd = 'qinggu_api36', [string]$Apk = '', [string]$Pkg = 'cn.qinggu.tts.preview', [string]$ExpectedVersionCode = '', [string]$ExpectedVersionName = '')
 . "$PSScriptRoot\env.ps1"
 Initialize-AndroidTestEnv
 
-$pkg = 'cn.qinggu.tts.preview'
-$act = 'cn.qinggu.tts.preview/cn.qinggu.tts.MainActivity'
+$pkg = $Pkg
+$act = "$Pkg/cn.qinggu.tts.MainActivity"
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $result = [ordered]@{ timestamp = (Get-Date -Format o); avd = $Avd; checks = @() }
 
@@ -54,10 +54,10 @@ try {
   Start-Sleep -Seconds 2
 
   $focus = & $script:Adb -s $serial shell "dumpsys window | grep mCurrentFocus" 2>$null | Out-String
-  AddCheck 'foreground-activity' ($focus -match 'cn\.qinggu\.tts\.preview') ($focus.Trim() -replace '\s+', ' ')
+  AddCheck 'foreground-activity' ($focus -match [regex]::Escape($Pkg)) ($focus.Trim() -replace '\s+', ' ')
 
   $psout = & $script:Adb -s $serial shell "ps -A | grep qinggu" 2>$null | Out-String
-  AddCheck 'app-process' ($psout -match 'cn\.qinggu\.tts\.preview') ($psout.Trim() -replace '\s+', ' ')
+  AddCheck 'app-process' ($psout -match [regex]::Escape($Pkg)) ($psout.Trim() -replace '\s+', ' ')
 
   $ui = ''
   for ($k = 0; $k -lt 20; $k++) {

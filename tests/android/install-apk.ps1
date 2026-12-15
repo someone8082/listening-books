@@ -1,6 +1,6 @@
 # Install an APK on a specific (AVD-bound) emulator; expected version derived from the APK itself.
 # Usage: powershell -File tests/android/install-apk.ps1 [-Avd qinggu_api36] [-Apk tmp/apk/app-preview.apk]
-param([string]$Avd = 'qinggu_api36', [string]$Apk = '', [string]$ExpectVersionCode = '', [string]$ExpectVersionName = '')
+param([string]$Avd = 'qinggu_api36', [string]$Apk = '', [string]$Pkg = 'cn.qinggu.tts.preview', [string]$ExpectVersionCode = '', [string]$ExpectVersionName = '')
 . "$PSScriptRoot\env.ps1"
 Initialize-AndroidTestEnv
 
@@ -14,7 +14,7 @@ try {
   Write-Host "[install-apk] $Avd -> $serial ; $Apk (expect code=$ExpectVersionCode name=$ExpectVersionName)"
   & $script:Adb -s $serial install -r $Apk | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "adb install failed (exit $LASTEXITCODE)" }
-  $d = & $script:Adb -s $serial shell dumpsys package cn.qinggu.tts.preview 2>$null | Out-String
+  $d = & $script:Adb -s $serial shell dumpsys package $Pkg 2>$null | Out-String
   $vc = [regex]::Match($d, 'versionCode=(\d+)').Groups[1].Value
   $vn = [regex]::Match($d, 'versionName=([^\s]+)').Groups[1].Value
   Write-Host "[install-apk] installed versionCode=$vc versionName=$vn on $serial"

@@ -208,3 +208,17 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 
 - 未做 `buildAnnotationMessages` Prompt 级回归断言；`delayMs`、`redirect-cross`（走10.0.2.2）未自检。
 - 未做「重复请求按书/章节/台词摘要统计」；未做 Batch 3.2 mockTest 构建变体；未做 Batch 3.3 最小业务闭环（示例书导入/播放页/HTTPS 闭环）。
+
+---
+
+## 11. 阶段二 Batch 3.1.1 整改（2026-12-15）
+
+- **P1-1 CI 断链**：新增 `tests/android/fixtures/testBooks.ts`（TS 版确定性生成器，不依赖 gitignored 的 tmp/testdata）；`validate-testdata.test.ts` 改用 fixture。全量 `npm test` → 28 文件 / 396 项通过（原 27/393 + 3），`tsc` 0 错。全新检出可直接 `npm test`。
+- **P1-2 Mock 旁白误判**：`ann_for()` 改为「有引号→角色（按书角色表），无引号→旁白」；返回完整 characters（gender/ageGroup/voiceDescription）并给对白行 tag/hint。自测：旁白句含人名仍返 旁白；引号句返 林夏；characters=[林夏:female,陈默:male]。
+- **P1-3 全标记统计**：`bookIds`/`chapterIds`/`markerCount`/`mixedBooks`/`sig` 全量记录；stats 加 `mixedBookRequests/unknownBookRequests/duplicateRequests/requestsByBook/requestsByChapter`；reset 清 `seen_sigs`。
+- **P2-1 自检硬断言**：`mock_selfcheck.py` 改 check()+失败 exit 1，15 项 PASS：admin 403、401、failSequence[429,429,200]/[3,1,2]、delayMs≥350ms、http504、tts wav 16000、redirect-same 302→target 200、target reachable、strict TLS(CA+hostname localhost) 200。
+- **P2-2 重定向**：`redirect-same` → `/redirect-same-target`（该路径直接 200）；cross→9443 独立 target 已记录 hasAuth。
+- **P2-3**：WAV 暂用（明确记 MP3 导出未验证）。
+- **P2-4**：stop-emulator — parentPid 缺失→REFUSE；reboot -p 前重核 serial 仍属该 AVD；停后确认进程退出；有 REFUSE 保留 state。
+- 同步：install-apk/smoke/stability 加 `-Pkg` 参数（默认 cn.qinggu.tts.preview），移除写死包名。
+- 未做：跨源重定向真实 Android 验证（需 mockTest）；Batch 3.2 mockTest 变体；Batch 3.3。

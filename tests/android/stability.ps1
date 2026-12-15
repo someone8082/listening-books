@@ -1,6 +1,6 @@
 # API36 stability observation with real Stopwatch timing + gap detection.
 # Usage: powershell -File tests/android/stability.ps1 -Avd qinggu_api36 -Minutes 15
-param([string]$Avd = 'qinggu_api36', [int]$Minutes = 15, [int]$MinSamples = 55, [int]$MaxGapSec = 30)
+param([string]$Avd = 'qinggu_api36', [string]$Pkg = 'cn.qinggu.tts.preview', [int]$Minutes = 15, [int]$MinSamples = 55, [int]$MaxGapSec = 30)
 . "$PSScriptRoot\env.ps1"
 Initialize-AndroidTestEnv
 
@@ -23,7 +23,7 @@ while ($sw.Elapsed.TotalSeconds -lt ($Minutes * 60)) {
     ss = (One 'pidof system_server')
     sf = (One 'pidof surfaceflinger')
     sysui = (One 'pidof com.android.systemui')
-    app = (One 'pidof cn.qinggu.tts.preview')
+    app = (One "pidof $Pkg")
     load = (One 'cat /proc/loadavg')
   }
   $row['valid'] = [bool]($row.boot -eq '1' -and $row.ss -ne '' -and $row.sf -ne '' -and $row.sysui -ne '')

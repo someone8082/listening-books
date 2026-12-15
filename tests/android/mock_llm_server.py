@@ -11,6 +11,7 @@ Run: python tests/android/mock_llm_server.py --port 8443 --target-port 9443 \
 """
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -23,12 +24,20 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 LOCK = threading.Lock()
 ID = [0]
+
+
+def blank_stats():
+    return {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
+            "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0, "unknownCreds": 0,
+            "mixedBookRequests": 0, "unknownBookRequests": 0, "duplicateRequests": 0,
+            "requestsByBook": {}, "requestsByChapter": {}}
+
+
 STATE = {
     "config": {"llm": {"scenario": "normal", "delayMs": 0}, "tts": {"scenario": "normal", "delayMs": 0}},
     "seq": {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}},
     "requests": [], "target": [],
-    "stats": {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
-              "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0, "unknownCreds": 0},
+    "stats": blank_stats(),
     "keys": {}, "admin": "", "logdir": "", "timeoutSec": 130,
 }
 
@@ -161,9 +170,8 @@ class Handler(BaseHTTPRequestHandler):
             if 'reset' in self.path:
                 with LOCK:
                     STATE["requests"].clear(); STATE["target"].clear()
-                    STATE["stats"] = {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
-                                      "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0,
-                                      "unknownCreds": 0}
+                    STATE.pop("seen_sigs", None)
+                    STATE["stats"] = blank_stats()
                     STATE["seq"] = {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}}
                     STATE["config"] = {"llm": {"scenario": "normal", "delayMs": 0},
                                         "tts": {"scenario": "normal", "delayMs": 0}}
@@ -195,8 +203,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             req = {}
         kind = 'tts' if (isinstance(req, dict) and isinstance(req.get('audio'), dict)) else 'llm'
-        marks = re.findall(r'QG([ABC])\d{3}L\d{2}', text)
-        chapters = re.findall(r'QG([ABC])(\d{3})L(\d{2})', text)
+        marks = re.findall(r'QG([ABC])(\d{3})L(\d{2})', text)
+        book_ids = sorted(set(m[0] for m in marks))
+        chapter_ids = sorted(set(f'{m[0]}{m[1]}' for m in marks))
+        mixed = len(book_ids) > 1
         with LOCK:
             ID[0] += 1
             rid = f'r{ID[0]}'
@@ -207,15 +217,25 @@ class Handler(BaseHTTPRequestHandler):
             st[f"max{kind.upper()}"] = max(st[f"max{kind.upper()}"], st[f"active{kind.upper()}"])
             lab = cred_label(self)
             if lab == 'unknown': st["unknownCreds"] += 1
+            if mixed: st["mixedBookRequests"] += 1
+            if not book_ids: st["unknownBookRequests"] += 1
+            for b in book_ids: st["requestsByBook"][b] = st["requestsByBook"].get(b, 0) + 1
+            for c in chapter_ids: st["requestsByChapter"][c] = st["requestsByChapter"].get(c, 0) + 1
+            sig = hashlib.sha256(text.encode('utf-8', 'ignore')).hexdigest()[:16]
+            seen = STATE.setdefault("seen_sigs", set())
+            if sig in seen: st["duplicateRequests"] += 1
+            else: seen.add(sig)
             entry = {"id": rid, "start": now_ms(), "end": None, "path": self.path, "kind": kind,
-                     "book": (marks[0] if marks else (chapters[0][0] if chapters else '')),
-                     "chapter": (chapters[0][1] if chapters else ''), "line": (chapters[0][2] if chapters else ''),
+                     "book": (book_ids[0] if book_ids else ''),
+                     "bookIds": book_ids, "chapterIds": chapter_ids, "markerCount": len(marks),
+                     "mixedBooks": mixed, "sig": sig,
+                     "chapter": (marks[0][1] if marks else ''), "line": (marks[0][2] if marks else ''),
                      "cred": lab, "len": len(body), "status": None, "outcome": "pending",
                      "durMs": None, "active": {"llm": st["activeLLM"], "tts": st["activeTTS"]}}
             STATE["requests"].append(entry)
         try:
             with LOCK:
-                scen = next_scenario(kind)
+                scen = 'normal' if 'redirect-same-target' in self.path else next_scenario(kind)
                 delay = STATE["config"][kind].get("delayMs", 0) or 0
             if delay:
                 time.sleep(delay / 1000.0)
@@ -231,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(302, b'', extra={"Location": f"https://10.0.2.2:{ARGS.target_port}/redirect-target"})
                 status = 302; return
             if scen == 'redirect-same':
-                self._send(302, b'', extra={"Location": "/v1/chat/completions?redirected=1"}); status = 302; return
+                self._send(302, b'', extra={"Location": "/redirect-same-target?step=final"}); status = 302; return
 
             if kind == 'tts':
                 voice = ''
@@ -261,15 +281,38 @@ class Handler(BaseHTTPRequestHandler):
                 persist(entry)
 
 
+BOOK_CHARS = {
+    'A': [('林夏', 'female', 'youth'), ('陈默', 'male', 'youth')],
+    'B': [('顾川', 'male', 'youth'), ('沈月', 'female', 'youth')],
+    'C': [('陆沉', 'male', 'middle'), ('白芷', 'female', 'youth')],
+}
+
+
 def ann_for(prompt):
+    """Deterministic annotation: quotes -> character, prose -> narrator; full characters list."""
+    mbook = re.search(r'QG([ABC])\d{3}L\d{2}', prompt)
+    letter = mbook.group(1) if mbook else 'A'
+    chars = BOOK_CHARS.get(letter, BOOK_CHARS['A'])
     items = re.findall(r'(?m)^\s*(\d+)\s*[.、．:：]\s*(.+)$', prompt)
     lines = []
     for idx, text in items:
+        is_dialogue = any(q in text for q in ('\u201c', '\u201d', '\u300c', '\u300d', '"'))
         speaker = '旁白'
-        m = re.search(r'(林夏|陈默|顾川|沈月|陆沉|白芷)', text)
-        if m: speaker = m.group(1)
-        lines.append({"i": int(idx), "speaker": speaker, "tag": "", "hint": "", "skip": False})
-    return json.dumps({"characters": [], "lines": lines}, ensure_ascii=False)
+        if is_dialogue:
+            for nm, _, _ in chars:
+                if nm in text:
+                    speaker = nm
+                    break
+            if speaker == '旁白':
+                speaker = chars[0][0]
+        rec = {"i": int(idx), "speaker": speaker, "skip": False}
+        if is_dialogue:
+            rec["tag"] = "(轻声)"
+            rec["hint"] = "语气舒缓"
+            rec["inlinetag"] = ""
+        lines.append(rec)
+    jchars = [{"name": nm, "aliases": [], "gender": g, "ageGroup": a, "voiceDescription": ""} for nm, g, a in chars]
+    return json.dumps({"characters": jchars, "lines": lines}, ensure_ascii=False)
 
 
 ARGS = argparse.Namespace(port=8443, target_port=9443)
