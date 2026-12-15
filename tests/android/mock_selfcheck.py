@@ -126,7 +126,8 @@ def main():
     _, b2 = admin('/__admin/stats')
     tg = json.loads(b2).get('target') or []
     check('target_reachable', st == 200, st)
-    check('target_hasAuth_false_selfcheck', all((x.get('hasAuth') is False) for x in tg) if tg else True, tg[-1:] if tg else None)
+    check('target_received_request', len(tg) > 0, tg[-1:] if tg else None)
+    check('target_hasAuth_false_selfcheck', len(tg) > 0 and all(x.get('hasAuth') is False for x in tg), tg[-1:] if tg else None)
 
     # strict TLS with CA + hostname verification (localhost)
     try:

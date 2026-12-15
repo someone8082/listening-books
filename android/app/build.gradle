@@ -39,6 +39,16 @@ android {
                 keyPassword System.getenv('QINGGU_KEY_PASSWORD') ?: (System.getenv('QINGGU_KEYSTORE_PASSWORD') ?: 'qinggu-test')
             }
         }
+        // mockTest 专用签名（单独 keystore；本地/CI 未提供时退回 debug 签名）
+        def mockTestKeystoreFile = file('qinggu-mocktest.keystore')
+        if (mockTestKeystoreFile.exists()) {
+            qingguMockTest {
+                storeFile mockTestKeystoreFile
+                storePassword System.getenv('QINGGU_MOCKTEST_KEYSTORE_PASSWORD') ?: 'qinggu-mocktest'
+                keyAlias System.getenv('QINGGU_MOCKTEST_KEY_ALIAS') ?: 'qinggu-mocktest'
+                keyPassword System.getenv('QINGGU_MOCKTEST_KEY_PASSWORD') ?: 'qinggu-mocktest'
+            }
+        }
     }
     buildTypes {
         debug {
@@ -52,6 +62,16 @@ android {
             applicationIdSuffix ".preview"
             versionNameSuffix "-preview"
             matchingFallbacks = ['debug']
+        }
+        // 自动化验收专用变体：包名 cn.qinggu.tts.mocktest，仅它信任本地测试 CA（src/mockTest/）
+        mockTest {
+            initWith debug
+            applicationIdSuffix ".mocktest"
+            versionNameSuffix "-mocktest"
+            matchingFallbacks = ['debug']
+            if (file('qinggu-mocktest.keystore').exists()) {
+                signingConfig signingConfigs.qingguMockTest
+            }
         }
         release {
             minifyEnabled false

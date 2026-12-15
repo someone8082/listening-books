@@ -30,6 +30,7 @@ def blank_stats():
     return {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
             "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0, "unknownCreds": 0,
             "mixedBookRequests": 0, "unknownBookRequests": 0, "duplicateRequests": 0,
+            "identicalRequestCount": 0, "retryCount": 0, "duplicateCompletedBatchCount": 0,
             "requestsByBook": {}, "requestsByChapter": {}}
 
 
@@ -169,6 +170,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, json.dumps({"error": "admin token required"})); return
             if 'reset' in self.path:
                 with LOCK:
+                    if STATE["stats"].get("activeLLM", 0) or STATE["stats"].get("activeTTS", 0):
+                        self._send(409, json.dumps({"error": "in-flight requests active; refuse reset"})); return
                     STATE["requests"].clear(); STATE["target"].clear()
                     STATE.pop("seen_sigs", None)
                     STATE["stats"] = blank_stats()
@@ -222,9 +225,12 @@ class Handler(BaseHTTPRequestHandler):
             for b in book_ids: st["requestsByBook"][b] = st["requestsByBook"].get(b, 0) + 1
             for c in chapter_ids: st["requestsByChapter"][c] = st["requestsByChapter"].get(c, 0) + 1
             sig = hashlib.sha256(text.encode('utf-8', 'ignore')).hexdigest()[:16]
-            seen = STATE.setdefault("seen_sigs", set())
-            if sig in seen: st["duplicateRequests"] += 1
-            else: seen.add(sig)
+            seen = STATE.setdefault("seen_sigs", {})
+            prev = seen.get(sig)
+            if prev is not None: st["identicalRequestCount"] += 1
+            if prev == 'ok': st["duplicateCompletedBatchCount"] += 1
+            elif prev == 'fail': st["retryCount"] += 1
+            seen[sig] = 'pending'
             entry = {"id": rid, "start": now_ms(), "end": None, "path": self.path, "kind": kind,
                      "book": (book_ids[0] if book_ids else ''),
                      "bookIds": book_ids, "chapterIds": chapter_ids, "markerCount": len(marks),
@@ -277,6 +283,8 @@ class Handler(BaseHTTPRequestHandler):
                 entry["status"] = locals().get('status', 0) or 0
                 if entry["status"] == 200: st["success"] += 1; entry["outcome"] = "ok"
                 else: st["fail"] += 1; entry["outcome"] = f"http{entry['status']}"
+                try: STATE.get("seen_sigs", {})[entry.get("sig")] = ('ok' if entry['status'] == 200 else 'fail')
+                except Exception: pass
                 st["status"][str(entry["status"])] = st["status"].get(str(entry["status"]), 0) + 1
                 persist(entry)
 
@@ -296,7 +304,8 @@ def ann_for(prompt):
     items = re.findall(r'(?m)^\s*(\d+)\s*[.、．:：]\s*(.+)$', prompt)
     lines = []
     for idx, text in items:
-        is_dialogue = any(q in text for q in ('\u201c', '\u201d', '\u300c', '\u300d', '"'))
+        mk = re.search(r'QG([ABC])(\d{3})L(\d{2})', text)
+        is_dialogue = bool(mk and int(mk.group(3)) % 2 == 0)
         speaker = '旁白'
         if is_dialogue:
             for nm, _, _ in chars:

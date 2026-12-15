@@ -222,3 +222,34 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 - **P2-4**：stop-emulator — parentPid 缺失→REFUSE；reboot -p 前重核 serial 仍属该 AVD；停后确认进程退出；有 REFUSE 保留 state。
 - 同步：install-apk/smoke/stability 加 `-Pkg` 参数（默认 cn.qinggu.tts.preview），移除写死包名。
 - 未做：跨源重定向真实 Android 验证（需 mockTest）；Batch 3.2 mockTest 变体；Batch 3.3。
+
+---
+
+## 12. 阶段二 Batch 3.1.2 整改 + Batch 3.2 mockTest（2026-12-15）
+
+### 12.1 P1 对白识别（真实 Prompt 已去引号）
+
+- `mock_llm_server.ann_for()` 与新增 TS `tests/android/fixtures/mockAnnotation.ts` 改为**按标记行号奇偶**判对白（奇数=旁白，偶数=对白）→ 不再依赖引号。
+- 新增 `tests/android/mock-annotation-regression.test.ts`：`buildBookFromText → buildAnnotationMessages → mockAnnotationForPrompt → normalizeAnnotation → applyAnnotationToLines`，3 书 × 普通/精标 = 6 条 PASS，wrong=0，narration=dialogue=chapters×6（A 18/18、B 120/120、C 1200/1200）。
+- 全量 npm test → **29 文件 / 402 项 PASS**，tsc 0。
+
+### 12.2 P2-1 测试书单源化
+
+- 删除 `gen-testdata.py`；新增 `tests/android/generate-testdata.ts`（`npx vite-node` 运行）以 `fixtures/testBooks.ts` 为唯一来源输出 `tmp/testdata/`：3 txt + `expected-annotations.json` + `fixture-manifest.json`（含 seed/sha256/chapters/line/narration/dialogue/characters）。
+
+### 12.3 P2-2 统计细化
+
+- stats 新增 `identicalRequestCount/retryCount/duplicateCompletedBatchCount`（区分完全同请求、失败后合理重试、已完成批次重复）；在途请求时 `__admin/reset` 返回 409；selfcheck 增加 target_received_request 非空断言。自检 16 项 PASS。
+
+### 12.4 Batch 3.2 mockTest 变体（本地源集 + CI）
+
+- `android/app/build.gradle`：`buildTypes.mockTest { initWith debug; applicationIdSuffix ".mocktest"; versionNameSuffix "-mocktest"; matchingFallbacks=['debug'] }`；可选 `signingConfigs.qingguMockTest`（qinggu-mocktest.keystore 存在时）。
+- `android/app/src/mockTest/`：`AndroidManifest.xml`（application networkSecurityConfig）、`res/xml/network_security_config.xml`（仅 10.0.2.2/localhost；base-config 系统证书；cleartext=false）、`res/raw/qinggu_mock_ca.crt`（**仅公钥**）、`res/values/strings.xml`（app_name 轻咕听书·自动化测试）。
+- CI：`assembleMockTest` 加入构建；verify mockTest 包名 `cn.qinggu.tts.mocktest` + 断言其 manifest 含 networkSecurityConfig，debug/preview 不含；新增 mockTest artifact 上传。
+- 脚本：`-Pkg` 参数化（install/smoke/stability）；install 前置比对 APK 包名==-Pkg；smoke 签名指纹按包名（preview 固定；mocktest 用 `QINGGU_MOCKTEST_CERT_SHA`，未配置则 FAIL 不跳过）。
+
+### 12.5 未做/未验证
+
+- **未本地编译 Android**（无 SDK）；mockTest 的 Gradle 构建/装机/HTTPS M01–M08 待云端 CI + 模拟器实跑。
+- mockTest 独立签名 keystore 未置入 CI secrets（当前回退 debug 的 qingguTest 签名）；需加 QINGGU_MOCKTEST_* secrets。
+- disconnected 统计、in-flight reset 自检未覆盖；Batch 3.3 未跑。

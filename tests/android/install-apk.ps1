@@ -9,6 +9,7 @@ try {
   if (-not $Apk) { $Apk = Join-Path $script:AndroidTestRoot 'tmp\apk\app-preview.apk' }
   if (-not (Test-Path $Apk)) { throw "APK not found: $Apk" }
   $info = Get-ApkManifestInfo $Apk
+  if ($info.Pkg -ne $Pkg) { throw "APK package '$($info.Pkg)' != target -Pkg '$Pkg' (refuse to install/verify mismatch)" }
   if (-not $ExpectVersionCode) { $ExpectVersionCode = $info.VersionCode }
   if (-not $ExpectVersionName) { $ExpectVersionName = $info.VersionName }
   Write-Host "[install-apk] $Avd -> $serial ; $Apk (expect code=$ExpectVersionCode name=$ExpectVersionName)"

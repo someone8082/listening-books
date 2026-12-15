@@ -18,6 +18,7 @@ function AddCheck($name, $ok, $detail) {
 try {
   if (-not $Apk) { $Apk = Join-Path $script:AndroidTestRoot 'tmp\apk\app-preview.apk' }
   $local = Get-ApkManifestInfo $Apk
+  AddCheck 'apk-package-match' ($local.Pkg -eq $Pkg) "apk=$($local.Pkg) target=$Pkg"
   if (-not $ExpectedVersionCode) { $ExpectedVersionCode = $local.VersionCode }
   if (-not $ExpectedVersionName) { $ExpectedVersionName = $local.VersionName }
   Write-Host "[smoke] expected: code=$ExpectedVersionCode name=$ExpectedVersionName (from $Apk)"
@@ -37,8 +38,9 @@ try {
   $pulled = Join-Path $script:LogDir "installed-apk-$ts.apk"
   & $script:Adb -s $serial pull $pmPath $pulled 2>$null | Out-Null
   $installed = Get-ApkManifestInfo $pulled
-  $certOk = ($installed.CertSha -ieq $script:ExpectedCertSha)
-  AddCheck 'signature-fingerprint' $certOk "cert=$($installed.CertSha)"
+  $expectedCert = Get-ExpectedCertSha $Pkg
+  $certOk = [bool]($expectedCert) -and ($installed.CertSha -ieq $expectedCert)
+  AddCheck 'signature-fingerprint' $certOk "cert=$($installed.CertSha) expected=$expectedCert"
   $localHash = (Get-FileHash -Algorithm SHA256 $Apk).Hash.ToLower()
   $installedHash = (Get-FileHash -Algorithm SHA256 $pulled).Hash.ToLower()
   AddCheck 'installed-apk-sha256-equal' ($localHash -eq $installedHash) "local=$localHash installed=$installedHash"

@@ -139,7 +139,7 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             export QINGGU_REQUIRE_FIXED_SIGNING=1
           fi
-          ./gradlew assembleDebug assemblePreview --no-daemon --stacktrace
+          ./gradlew assembleDebug assemblePreview assembleMockTest --no-daemon --stacktrace
 
       - name: Verify merged manifests and signing certificates
         env:
@@ -295,6 +295,19 @@ jobs:
 
           verify_apk "android/app/build/outputs/apk/debug/app-debug.apk" "cn.qinggu.tts"
           verify_apk "android/app/build/outputs/apk/preview/app-preview.apk" "cn.qinggu.tts.preview"
+          verify_apk "android/app/build/outputs/apk/mockTest/app-mockTest.apk" "cn.qinggu.tts.mocktest"
+          echo "--- mockTest networkSecurityConfig check ---"
+          MOCK_MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "android/app/build/outputs/apk/mockTest/app-mockTest.apk")
+          if ! echo "$MOCK_MANIFEST" | grep -qi "networkSecurityConfig"; then
+            echo "::error::mockTest APK 缺少 networkSecurityConfig"
+            exit 1
+          fi
+          for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
+            if "$AAPT2" dump xmltree --file AndroidManifest.xml "$AP" | grep -qi "networkSecurityConfig"; then
+              echo "::error::$AP 不应包含 networkSecurityConfig（测试 CA 仅 mockTest）"
+              exit 1
+            fi
+          done
 
       - name: Upload preview APK (side-by-side)
         uses: actions/upload-artifact@v4
@@ -309,5 +322,13 @@ jobs:
         with:
           name: qinggu-tts-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload mockTest APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: qinggu-tts-mocktest-apk
+          path: android/app/build/outputs/apk/mockTest/*.apk
           if-no-files-found: error
           retention-days: 30
