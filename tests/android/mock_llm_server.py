@@ -289,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         st["bizOk"] += 1
                 else: st["fail"] += 1; entry["outcome"] = f"http{entry['status']}"
-                try: STATE.get("seen_sigs", {})[entry.get("sig")] = ('ok' if entry['status'] == 200 else 'fail')
+                try: STATE.get("seen_sigs", {})[entry.get("sig")] = ('ok' if entry.get('outcome') == 'ok' else 'fail')
                 except Exception: pass
                 st["status"][str(entry["status"])] = st["status"].get(str(entry["status"]), 0) + 1
                 persist(entry)

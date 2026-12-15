@@ -225,6 +225,17 @@ powershell -ExecutionPolicy Bypass -File tests/android/stop-emulator.ps1
 
 ---
 
+## 13. Batch 3.3 首次业务执行（2026-12-15 晚，build 17 / mockTest）
+
+- 安装了 `cn.qinggu.tts.mocktest` (1.0.17-mocktest) → smoke 11 项 PASS（含独立签名 77:4D… / sha256 一致 / cold start 2179ms）。
+- 示例书导入：点「两章示例小说」→ 书架出现《灯下长街》2 章 / 1,148 字 → 打开本书 → 播放页（第一章 20 句）→ 正常。**示例书导入/本书/播放页 基础闭环 PASS**。
+- 用 WebView CDP（`tests/android/cdp_eval.py`，adb forward 9333 → webview_devtools_remote）设置 `localStorage['qinggu_tts_settings_v1']`：llm/mimo baseUrl=`https://10.0.2.2:8443/v1`, apiKey=sk-test-A, llm.model=mock-llm, mimo.outputFormat=wav → reload。
+- 点「AI 解析全书」→ **mock 收到 2 条 LLM HTTPS 200 请求（bizOk=2）** → UI「已解析 2/2 章」→ IndexedDB: books=1 chapters=2 characters=3（角色来自 mock 的 A 书角色表，因示例书无 QG 标记）。**后台 AnnotationWorker 通过 HTTPS 调 mock 成功**。
+- 未做/待续：M05 数据隔离实测、M06 前台 LLM/TTS、M08 preview 拒 CA、跨书解析隔离（需导入 A/B 带标书的 file picker 流程）、后台持续/锁屏/暂停/缓存对照。
+- 另：mock seen_sigs 改为按业务 outcome（P2-1）、workflow PR 无 mocktest secrets 条件跳过（P2-2）已改（未再 push）。
+
+---
+
 ## 12. 阶段二 Batch 3.1.2 整改 + Batch 3.2 mockTest（2026-12-15）
 
 ### 12.1 P1 对白识别（真实 Prompt 已去引号）

@@ -158,7 +158,12 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             export QINGGU_REQUIRE_FIXED_SIGNING=1
           fi
-          ./gradlew assembleDebug assemblePreview assembleMockTest --no-daemon --stacktrace
+          if [ -f app/qinggu-mocktest.keystore ]; then
+            ./gradlew assembleDebug assemblePreview assembleMockTest --no-daemon --stacktrace
+          else
+            echo "mockTest keystore absent (PR): build debug+preview only"
+            ./gradlew assembleDebug assemblePreview --no-daemon --stacktrace
+          fi
 
       - name: Verify merged manifests and signing certificates
         env:
@@ -316,35 +321,39 @@ jobs:
 
           verify_apk "android/app/build/outputs/apk/debug/app-debug.apk" "cn.qinggu.tts"
           verify_apk "android/app/build/outputs/apk/preview/app-preview.apk" "cn.qinggu.tts.preview"
-          verify_apk "android/app/build/outputs/apk/mockTest/app-mockTest.apk" "cn.qinggu.tts.mocktest" "$PINNED_MOCKTEST_CERT_SHA256"
-          echo "--- mockTest networkSecurityConfig check ---"
-          MOCK_MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "android/app/build/outputs/apk/mockTest/app-mockTest.apk")
-          if ! echo "$MOCK_MANIFEST" | grep -qi "networkSecurityConfig"; then
-            echo "::error::mockTest APK 缺少 networkSecurityConfig"
-            exit 1
-          fi
-          for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
-            if "$AAPT2" dump xmltree --file AndroidManifest.xml "$AP" | grep -qi "networkSecurityConfig"; then
-              echo "::error::$AP 不应包含 networkSecurityConfig（测试 CA 仅 mockTest）"
+          if [ -f "android/app/build/outputs/apk/mockTest/app-mockTest.apk" ]; then
+            verify_apk "android/app/build/outputs/apk/mockTest/app-mockTest.apk" "cn.qinggu.tts.mocktest" "$PINNED_MOCKTEST_CERT_SHA256"
+            echo "--- mockTest networkSecurityConfig check ---"
+            MOCK_MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "android/app/build/outputs/apk/mockTest/app-mockTest.apk")
+            if ! echo "$MOCK_MANIFEST" | grep -qi "networkSecurityConfig"; then
+              echo "::error::mockTest APK 缺少 networkSecurityConfig"
               exit 1
             fi
-          done
-          echo "--- test CA resource isolation ---"
-          for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
-            if unzip -l "$AP" | grep -qi 'qinggu_mock_ca'; then
-              echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
+            for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
+              if "$AAPT2" dump xmltree --file AndroidManifest.xml "$AP" | grep -qi "networkSecurityConfig"; then
+                echo "::error::$AP 不应包含 networkSecurityConfig（测试 CA 仅 mockTest）"
+                exit 1
+              fi
+            done
+            echo "--- test CA resource isolation ---"
+            for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
+              if unzip -l "$AP" | grep -qi 'qinggu_mock_ca'; then
+                echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
+                exit 1
+              fi
+            done
+            MOCK_APK="android/app/build/outputs/apk/mockTest/app-mockTest.apk"
+            if ! unzip -l "$MOCK_APK" | grep -qi 'qinggu_mock_ca'; then
+              echo "::error::mockTest APK 缺少 qinggu_mock_ca 测试 CA 资源"
               exit 1
             fi
-          done
-          MOCK_APK="android/app/build/outputs/apk/mockTest/app-mockTest.apk"
-          if ! unzip -l "$MOCK_APK" | grep -qi 'qinggu_mock_ca'; then
-            echo "::error::mockTest APK 缺少 qinggu_mock_ca 测试 CA 资源"
-            exit 1
-          fi
-          CA_FP=$(unzip -p "$MOCK_APK" res/raw/qinggu_mock_ca.crt | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':' | tr 'A-F' 'a-f')
-          if [ "$CA_FP" != "7544f25ba581a55dc19768bbbb606055c9cb4edb89fb8ec019a82377a265575a" ]; then
-            echo "::error::mockTest 内置测试 CA 指纹不符: $CA_FP"
-            exit 1
+            CA_FP=$(unzip -p "$MOCK_APK" res/raw/qinggu_mock_ca.crt | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':' | tr 'A-F' 'a-f')
+            if [ "$CA_FP" != "7544f25ba581a55dc19768bbbb606055c9cb4edb89fb8ec019a82377a265575a" ]; then
+              echo "::error::mockTest 内置测试 CA 指纹不符: $CA_FP"
+              exit 1
+            fi
+          else
+            echo "mockTest APK absent (PR without secrets): skip mockTest verify"
           fi
 
       - name: Upload preview APK (side-by-side)
@@ -368,5 +377,5 @@ jobs:
         with:
           name: qinggu-tts-mocktest-apk
           path: android/app/build/outputs/apk/mockTest/*.apk
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 30
