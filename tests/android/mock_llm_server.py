@@ -31,6 +31,7 @@ def blank_stats():
             "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0, "unknownCreds": 0,
             "mixedBookRequests": 0, "unknownBookRequests": 0, "duplicateRequests": 0,
             "identicalRequestCount": 0, "retryCount": 0, "duplicateCompletedBatchCount": 0,
+            "bizOk": 0, "bizInvalid": 0,
             "requestsByBook": {}, "requestsByChapter": {}}
 
 
@@ -281,7 +282,12 @@ class Handler(BaseHTTPRequestHandler):
                 entry["end"] = now_ms()
                 entry["durMs"] = entry["end"] - entry["start"]
                 entry["status"] = locals().get('status', 0) or 0
-                if entry["status"] == 200: st["success"] += 1; entry["outcome"] = "ok"
+                if entry["status"] == 200:
+                    st["success"] += 1; entry["outcome"] = "ok"
+                    if locals().get('scen', 'normal') in ('empty', 'truncated', 'missing'):
+                        entry["outcome"] = "biz_invalid"; st["bizInvalid"] += 1
+                    else:
+                        st["bizOk"] += 1
                 else: st["fail"] += 1; entry["outcome"] = f"http{entry['status']}"
                 try: STATE.get("seen_sigs", {})[entry.get("sig")] = ('ok' if entry['status'] == 200 else 'fail')
                 except Exception: pass

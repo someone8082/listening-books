@@ -56,6 +56,22 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/app/qinggu-test.keystore
           echo "keystore restored: $(stat -c%s android/app/qinggu-test.keystore) bytes"
 
+      - name: Restore mockTest keystore
+        env:
+          MOCKTEST_KEYSTORE_BASE64: ${{ secrets.ANDROID_MOCKTEST_KEYSTORE_BASE64 }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ -z "$MOCKTEST_KEYSTORE_BASE64" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              echo "PR build: skip mockTest keystore"
+              exit 0
+            fi
+            echo "::error::missing ANDROID_MOCKTEST_KEYSTORE_BASE64 (mockTest independent signing required)"
+            exit 1
+          fi
+          printf '%s' "$MOCKTEST_KEYSTORE_BASE64" | base64 -d > android/app/qinggu-mocktest.keystore
+          echo "mocktest keystore restored: $(stat -c%s android/app/qinggu-mocktest.keystore) bytes"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -132,6 +148,9 @@ jobs:
           QINGGU_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
           QINGGU_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
           QINGGU_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
+          QINGGU_MOCKTEST_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_MOCKTEST_KEYSTORE_PASSWORD }}
+          QINGGU_MOCKTEST_KEY_ALIAS: ${{ secrets.ANDROID_MOCKTEST_KEY_ALIAS }}
+          QINGGU_MOCKTEST_KEY_PASSWORD: ${{ secrets.ANDROID_MOCKTEST_KEY_PASSWORD }}
           QINGGU_VERSION_CODE: ${{ github.run_number }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -149,6 +168,7 @@ jobs:
           # 独立钉死已认可的公开证书 SHA-256 指纹（公开信息，非私钥）：
           # 即使 Secrets 中误换整份 keystore，校验也会立即拦截，防止出包无法覆盖升级。
           PINNED_CERT_SHA256: fb2ae5c5670ad45022d8c109da72a2e2fc7aed06ece8259bcdcc8f30971400d7
+          PINNED_MOCKTEST_CERT_SHA256: 774dbbf526878c5177c0edd9ce95e9b2b740ca333670b0fa8aad8a4d6b74176e
         run: |
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
@@ -170,6 +190,7 @@ jobs:
           verify_apk() {
             APK="$1"
             EXPECTED_PKG="$2"
+            local WANT_SHA="${3:-$EXPECTED_SHA}"
             echo "=== 校验 $APK (期望包名: $EXPECTED_PKG) ==="
             BADGING=$("$AAPT2" dump badging "$APK")
             echo "$BADGING" | grep -E "^package:|^uses-permission:|^application-debuggable" || true
@@ -280,10 +301,10 @@ jobs:
             fi
             CERTS=$("$APKSIGNER" verify --print-certs "$APK")
             echo "$CERTS"
-            if [ -n "$EXPECTED_SHA" ]; then
+            if [ -n "$WANT_SHA" ]; then
               ACTUAL_SHA=$(echo "$CERTS" | awk -F'SHA-256 digest: ' '/SHA-256 digest:/ {print tolower($2); exit}')
-              if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-                echo "::error::$APK 签名指纹 ($ACTUAL_SHA) 与固定 keystore ($EXPECTED_SHA) 不一致"
+              if [ "$ACTUAL_SHA" != "$WANT_SHA" ]; then
+                echo "::error::$APK 签名指纹 ($ACTUAL_SHA) 与期望指纹 ($WANT_SHA) 不一致"
                 exit 1
               fi
               if echo "$CERTS" | grep -q "CN=Android Debug"; then
@@ -295,7 +316,7 @@ jobs:
 
           verify_apk "android/app/build/outputs/apk/debug/app-debug.apk" "cn.qinggu.tts"
           verify_apk "android/app/build/outputs/apk/preview/app-preview.apk" "cn.qinggu.tts.preview"
-          verify_apk "android/app/build/outputs/apk/mockTest/app-mockTest.apk" "cn.qinggu.tts.mocktest"
+          verify_apk "android/app/build/outputs/apk/mockTest/app-mockTest.apk" "cn.qinggu.tts.mocktest" "$PINNED_MOCKTEST_CERT_SHA256"
           echo "--- mockTest networkSecurityConfig check ---"
           MOCK_MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "android/app/build/outputs/apk/mockTest/app-mockTest.apk")
           if ! echo "$MOCK_MANIFEST" | grep -qi "networkSecurityConfig"; then
@@ -308,6 +329,23 @@ jobs:
               exit 1
             fi
           done
+          echo "--- test CA resource isolation ---"
+          for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
+            if unzip -l "$AP" | grep -qi 'qinggu_mock_ca'; then
+              echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
+              exit 1
+            fi
+          done
+          MOCK_APK="android/app/build/outputs/apk/mockTest/app-mockTest.apk"
+          if ! unzip -l "$MOCK_APK" | grep -qi 'qinggu_mock_ca'; then
+            echo "::error::mockTest APK 缺少 qinggu_mock_ca 测试 CA 资源"
+            exit 1
+          fi
+          CA_FP=$(unzip -p "$MOCK_APK" res/raw/qinggu_mock_ca.crt | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':' | tr 'A-F' 'a-f')
+          if [ "$CA_FP" != "7544f25ba581a55dc19768bbbb606055c9cb4edb89fb8ec019a82377a265575a" ]; then
+            echo "::error::mockTest 内置测试 CA 指纹不符: $CA_FP"
+            exit 1
+          fi
 
       - name: Upload preview APK (side-by-side)
         uses: actions/upload-artifact@v4

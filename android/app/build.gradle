@@ -39,15 +39,13 @@ android {
                 keyPassword System.getenv('QINGGU_KEY_PASSWORD') ?: (System.getenv('QINGGU_KEYSTORE_PASSWORD') ?: 'qinggu-test')
             }
         }
-        // mockTest 专用签名（单独 keystore；本地/CI 未提供时退回 debug 签名）
+        // mockTest 专用签名（独立 keystore，必须由 CI secrets 恢复；缺失则 mockTest 构建失败，不回退）
         def mockTestKeystoreFile = file('qinggu-mocktest.keystore')
-        if (mockTestKeystoreFile.exists()) {
-            qingguMockTest {
-                storeFile mockTestKeystoreFile
-                storePassword System.getenv('QINGGU_MOCKTEST_KEYSTORE_PASSWORD') ?: 'qinggu-mocktest'
-                keyAlias System.getenv('QINGGU_MOCKTEST_KEY_ALIAS') ?: 'qinggu-mocktest'
-                keyPassword System.getenv('QINGGU_MOCKTEST_KEY_PASSWORD') ?: 'qinggu-mocktest'
-            }
+        qingguMockTest {
+            storeFile mockTestKeystoreFile
+            storePassword System.getenv('QINGGU_MOCKTEST_KEYSTORE_PASSWORD') ?: 'qinggu-mocktest'
+            keyAlias System.getenv('QINGGU_MOCKTEST_KEY_ALIAS') ?: 'qinggu-mocktest'
+            keyPassword System.getenv('QINGGU_MOCKTEST_KEY_PASSWORD') ?: 'qinggu-mocktest'
         }
     }
     buildTypes {
@@ -69,9 +67,7 @@ android {
             applicationIdSuffix ".mocktest"
             versionNameSuffix "-mocktest"
             matchingFallbacks = ['debug']
-            if (file('qinggu-mocktest.keystore').exists()) {
-                signingConfig signingConfigs.qingguMockTest
-            }
+            signingConfig signingConfigs.qingguMockTest
         }
         release {
             minifyEnabled false

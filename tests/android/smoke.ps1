@@ -15,16 +15,29 @@ function AddCheck($name, $ok, $detail) {
   if (-not $ok) { $script:result.failed = $true }
 }
 
+function FailFastCheck($name, $ok, $detail) {
+  AddCheck $name $ok $detail
+  if (-not $ok) {
+    $script:result | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 (Join-Path $script:LogDir "smoke-$ts.json")
+    Write-Host "[smoke] FATAL: $name failed -> stop (no further adb actions)"
+    exit 1
+  }
+}
+
 try {
+  if (@('cn.qinggu.tts.preview', 'cn.qinggu.tts.mocktest') -notcontains $Pkg) {
+    Write-Host "[smoke] REFUSE: target package '$Pkg' not in whitelist (preview/mocktest only)"
+    exit 1
+  }
   if (-not $Apk) { $Apk = Join-Path $script:AndroidTestRoot 'tmp\apk\app-preview.apk' }
   $local = Get-ApkManifestInfo $Apk
-  AddCheck 'apk-package-match' ($local.Pkg -eq $Pkg) "apk=$($local.Pkg) target=$Pkg"
+  FailFastCheck 'apk-package-match' ($local.Pkg -eq $Pkg) "apk=$($local.Pkg) target=$Pkg"
   if (-not $ExpectedVersionCode) { $ExpectedVersionCode = $local.VersionCode }
   if (-not $ExpectedVersionName) { $ExpectedVersionName = $local.VersionName }
   Write-Host "[smoke] expected: code=$ExpectedVersionCode name=$ExpectedVersionName (from $Apk)"
 
   $serial = Get-AvdSerial $Avd
-  AddCheck 'avd-identity' ($null -ne $serial) "avd=$Avd serial=$serial"
+  FailFastCheck 'avd-identity' ($null -ne $serial) "avd=$Avd serial=$serial"
   if (-not $serial) { throw "no serial for $Avd" }
   $result.serial = $serial
 
@@ -40,10 +53,10 @@ try {
   $installed = Get-ApkManifestInfo $pulled
   $expectedCert = Get-ExpectedCertSha $Pkg
   $certOk = [bool]($expectedCert) -and ($installed.CertSha -ieq $expectedCert)
-  AddCheck 'signature-fingerprint' $certOk "cert=$($installed.CertSha) expected=$expectedCert"
+  FailFastCheck 'signature-fingerprint' $certOk "cert=$($installed.CertSha) expected=$expectedCert"
   $localHash = (Get-FileHash -Algorithm SHA256 $Apk).Hash.ToLower()
   $installedHash = (Get-FileHash -Algorithm SHA256 $pulled).Hash.ToLower()
-  AddCheck 'installed-apk-sha256-equal' ($localHash -eq $installedHash) "local=$localHash installed=$installedHash"
+  FailFastCheck 'installed-apk-sha256-equal' ($localHash -eq $installedHash) "local=$localHash installed=$installedHash"
 
   & $script:Adb -s $serial shell am force-stop $pkg 2>$null | Out-Null
   Start-Sleep -Seconds 2
