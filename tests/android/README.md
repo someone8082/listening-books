@@ -54,3 +54,15 @@ powershell -ExecutionPolicy Bypass -NoProfile -File tests/android/stability.ps1 
 - 因为 API 37 上游 bug，模拟器只能以「禁用 SystemUI」方式稳定运行；**截图（screencap）与任务快照不可用**。
 - 若需要完整截图证据，建议改用 **Android 16（API 36）**镜像（`system-images;android-36;google_apis;x86_64`，官方稳定）。
 - 本次只完成到「环境搭建 + 应用启动 smoke」，A01–A15 / B01–B12 / P1 / C01–C06 / 升级验收**未执行**（见报告）。
+
+## Batch 4 验收小工具（2026-12-15）
+
+- `db_snapshot.py --phase before|running|after --fixture A|B|C --book-id <id> --strict --out x.json`
+  — G03 结构化 IndexedDB 快照。兼容 narrator/unknown（不再误报 dangling）；逐 QG 标记对照
+  `tmp/testdata/expected-annotations.json`；输出 expectedLoaded/expectedLines/matchedLines/
+  unmatchedLines/comparisonPerformed；标准答案缺失或无法比对 => UNVERIFIABLE + 非零退出。
+- `cdp_setfile.py --fixture A|B|C` — 用页面内 `File + DataTransfer + input.files + change`
+  走应用真实 TXT 导入流程（`DOM.setFileInputFiles` 在此 WebView 不生效）。
+- `cdp_book.py shelf|state|open --title T --expect-chapters N|tab --text 书架|buttons`
+  — 用 `article.book-card h3.book-title` 精确书名匹配，不按按钮 index 选书；进详情页后
+  再次核对 `h1.book-hero__title` 和章节数，不符即 exit 4。
