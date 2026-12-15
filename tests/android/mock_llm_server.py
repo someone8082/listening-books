@@ -32,6 +32,7 @@ def blank_stats():
             "mixedBookRequests": 0, "unknownBookRequests": 0, "duplicateRequests": 0,
             "identicalRequestCount": 0, "retryCount": 0, "duplicateCompletedBatchCount": 0,
             "bizOk": 0, "bizInvalid": 0,
+            "unknownFixture": 0, "mixedFixture": 0,
             "requestsByBook": {}, "requestsByChapter": {}}
 
 
@@ -286,6 +287,10 @@ class Handler(BaseHTTPRequestHandler):
                     st["success"] += 1; entry["outcome"] = "ok"
                     if locals().get('scen', 'normal') in ('empty', 'truncated', 'missing'):
                         entry["outcome"] = "biz_invalid"; st["bizInvalid"] += 1
+                    elif entry.get("mixedBooks"):
+                        entry["outcome"] = "mixed_fixture"; st["mixedFixture"] += 1
+                    elif not entry.get("bookIds"):
+                        entry["outcome"] = "unknown_fixture"; st["unknownFixture"] += 1
                     else:
                         st["bizOk"] += 1
                 else: st["fail"] += 1; entry["outcome"] = f"http{entry['status']}"

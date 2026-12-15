@@ -2,6 +2,8 @@
 # Usage: . "$PSScriptRoot\env.ps1"; Initialize-AndroidTestEnv
 $script:AndroidTestRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $script:InspectApk = Join-Path $PSScriptRoot 'inspect_apk.py'
+$script:PythonExe = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $script:PythonExe) { throw 'python not found in PATH (project baseline: Python 3.9.7 + Pillow 8.4.0)' }
 
 function Initialize-AndroidTestEnv {
   $root = $script:AndroidTestRoot

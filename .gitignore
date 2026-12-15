@@ -13,3 +13,7 @@ logs/
 coverage/
 # Vite 配置热重载临时文件
 vite.config.ts.timestamp-*
+
+__pycache__/
+*.py[cod]
+.pytest_cache/

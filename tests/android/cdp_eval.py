@@ -14,15 +14,18 @@ import socket
 import struct
 import sys
 import urllib.request
+from urllib.parse import urlsplit
 
 
 def pick_ws_url(port, target):
     r = urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5)
     pages = json.loads(r.read())
-    if target == 'annotation':
-        cand = [p for p in pages if 'annotation.html' in (p.get('url') or '')]
-    else:
-        cand = [p for p in pages if p.get('type') == 'page' and 'annotation.html' not in (p.get('url') or '')]
+    def matched(p):
+        if p.get('type') != 'page': return False
+        u = urlsplit(p.get('url') or '')
+        if u.scheme != 'https' or u.netloc != 'localhost': return False
+        return (u.path == '/annotation.html') if target == 'annotation' else (u.path in ('/', '/index.html'))
+    cand = [p for p in pages if matched(p)]
     if len(cand) == 0:
         print(f"[cdp] no matching page for target={target}; pages={[(p.get('url'),p.get('type')) for p in pages]}")
         sys.exit(2)
@@ -98,6 +101,9 @@ def main():
         msg = json.loads(recv_text(s))
         if msg.get("id") == 1:
             print(json.dumps(msg, ensure_ascii=False))
+            if 'error' in msg:
+                print("[cdp] top-level error: " + json.dumps(msg['error'], ensure_ascii=False))
+                sys.exit(4)
             if msg.get("result", {}).get("exceptionDetails"):
                 print("[cdp] JS exceptionDetails present")
                 sys.exit(3)
