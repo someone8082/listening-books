@@ -2,22 +2,23 @@
 
 > 任务来源：2026-12-16 Batch 4.1 审核（P0 数据安全 → P1 双缓存交接/离线 → 模拟器退出 → P2 缺口）。
 > 本轮改动仅本地提交，**未 push、未触发云端 Build 18**（等审核）。Build 17 仍是问题复现基线。
+> 2026-12-16 深夜 Batch 4.1.1 推送前整改见 `docs/android-batch4.1.1-pre-push-fix-report.md`（P1-1 Java 非法键 / P1-2 导入严格校验 / P1-3 非空损坏回退 / P2）。
 > 证据根目录 `logs/android-tests/batch4/`。
 
 ## 0. 结论总览（按 PASS / FAIL / INVALID / BLOCKED / UNVERIFIED 分级）
 
 | 工作项 | 状态 | 依据 |
 |---|---|---|
-| B10-X 复现矩阵 65 trials | **UNVERIFIED / 未复现（0/65）** | `B10-X/b10x-summary.json`。不能说已修复，原事件仍为最高危 |
-| B10-X 故障定性 | **UNVERIFIED（根因未定）** | `docs/b10x-data-safety-report.md` |
+| B10-X 复现矩阵 65 trials | **UNVERIFIED / 未复现（0/65，summary 已订正）** | `B10-X/b10x-summary.json`。不能说已修复，原事件仍为最高危 |
+| B10-X 故障定性 | **UNVERIFIED（根因未定）** | `docs/b10x-data-safety-report.md`（含 X02 500ms、X04 2/5 覆盖更正） |
 | 本地自动恢复备份设计 | 设计已交，**未实现** | 同文档 §5 |
-| 双缓存交接代码修复 | **已提交，待 Build 18 复测（BLOCKED）** | `a41200c`；TS 20 tests 新增 2 个；npm test 404/404 |
-| B07-X 四组离线对照 | **未执行（BLOCKED）** | 需 Build 18 重装后执行 |
+| 双缓存交接代码修复 | **已提交（a41200c），4.1.1 整改中，待 Build 18 复测** | 4.1.1 后 npm test 411/411（见 4.1.1 报告） |
+| B07-X 四组离线对照 | X01/X02 **PASS**；X03 **FAIL（缺陷确认）**；X04 沿用 B07-R **FAIL** | §6 后续 |
 | 模拟器退出专项 | 部分：矩阵期间无退出（0/65）；长 log 采集未做 | 详见 §3 |
-| A13 真客户端超时 | **UNVERIFIED** | 见 §4 |
-| A13 401/403 | 部分尝试，未能确认 | 见 §4 |
+| A13 真客户端超时 | **PASS（重做：121.6s 状态切换）** | §6 |
+| A13 401/403 | **PASS** | §6 |
 | db_snapshot 集合校验 | ✅ 已提交（3f5c8cb） | pending 唯一/存在/互补 + roundCompleted |
-| B12 多书隔离删除 / C05-C06 系统态 / 克隆音色性能 | **未执行** | 见 §4 |
+| B12 多书隔离删除 / C05-C06 系统态 / 克隆音色性能 | ✅ PASS（§6 后续） | §6 |
 
 ## 1. P0 B10-X 数据安全专项（本轮主项）
 
