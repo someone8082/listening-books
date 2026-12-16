@@ -25,10 +25,18 @@ import {
   type SleepTimerMode,
 } from '../core/playerEngine';
 import { audioBackend } from '../core/audioBackend';
-import { buildCacheKey, getCachedAudio, putCachedAudio } from '../core/audioCache';
+import {
+  buildCacheKey,
+  deleteIndexedDbCachedAudioOnly,
+  getAlternateCachedAudioSource,
+  getCachedAudio,
+  getCachedAudioWithSource,
+  putCachedAudio,
+  type CachedAudioSource,
+} from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
-import { getNativeIdleCacheBridge } from '../core/nativeIdleCache';
+import { deleteNativeCachedAudio, getNativeIdleCacheBridge } from '../core/nativeIdleCache';
 import {
   coalesceLines,
   lineAtRatio,
@@ -581,10 +589,13 @@ async function playSegmentWithAudio(
   const multi = segment.lines.length > 1;
   const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
 
-  let entry = await getCachedAudio(key);
+  const hit = await getCachedAudioWithSource(key);
+  let entry = hit?.entry;
+  let cacheSource: CachedAudioSource | undefined = hit?.source;
   if (!entry) {
     // 后台原生 Worker 可能正在合成同一段：等待其落盘，避免并发送两份请求
     entry = await waitForNativeInFlightSegment(key, aborter.signal);
+    if (entry) cacheSource = 'native';
   }
   const cached = Boolean(entry);
   if (!entry) {
@@ -597,6 +608,7 @@ async function playSegmentWithAudio(
       bytes: result.bytes,
       mimeType: result.mimeType,
     });
+    cacheSource = 'indexeddb';
   }
   if (aborter.signal.aborted) return;
 
@@ -635,11 +647,46 @@ async function playSegmentWithAudio(
   try {
     // 合成等待期间用户可能拖过倍速：开播时读最新值
     const liveRate = playerEngine.getSnapshot().rate;
-    await audioBackend.play(entry.blob, {
+    const playOptions = {
       rate: liveRate,
       startAtSec,
       startAtFraction: startFraction > 0 ? startFraction : undefined,
-    });
+    };
+    try {
+      logDiag('info', 'player.audio.started', { lineIndex, source: cacheSource ?? 'unknown', cacheKey: key.slice(0, 8) });
+      await audioBackend.play(entry.blob, playOptions);
+      logDiag('info', 'player.audio.ended', { lineIndex, source: cacheSource ?? 'unknown', cacheKey: key.slice(0, 8) });
+    } catch (error) {
+      if (aborter.signal.aborted) throw error;
+      logDiag('warn', 'player.audio.decode_failed', {
+        lineIndex,
+        source: cacheSource ?? 'unknown',
+        cacheKey: key.slice(0, 8),
+        bytes: entry.sizeBytes,
+        mimeType: entry.mimeType,
+        errorKind: error instanceof Error ? error.name : 'decode_error',
+      });
+      const alternate = cacheSource ? await getAlternateCachedAudioSource(key, cacheSource) : undefined;
+      if (!alternate) throw error;
+      // 只清已确认坏的单侧记录，绝不能用 deleteCachedAudio（会连另一侧有效副本一起删）
+      if (cacheSource === 'indexeddb') await deleteIndexedDbCachedAudioOnly(key);
+      else await deleteNativeCachedAudio(key);
+      entry = alternate.entry;
+      cacheSource = alternate.source;
+      logDiag('info', 'player.audio.started', {
+        lineIndex,
+        source: cacheSource,
+        cacheKey: key.slice(0, 8),
+        fallback: true,
+      });
+      await audioBackend.play(entry.blob, playOptions);
+      logDiag('info', 'player.audio.ended', {
+        lineIndex,
+        source: cacheSource,
+        cacheKey: key.slice(0, 8),
+        fallback: true,
+      });
+    }
   } finally {
     clearInterval(progressTimer);
     aborter.signal.removeEventListener('abort', onAbort);

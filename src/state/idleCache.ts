@@ -642,7 +642,8 @@ async function importIndexedDbAudioToNative(input: IdleCacheInput): Promise<numb
   for (const ch of payload.chapters) for (const seg of ch.segments) keys.push(seg.cacheKey);
   if (keys.length === 0) return 0;
   const inNative = await hasNativeCachedAudioBatch(keys);
-  let imported = 0;
+  const importedKeys: string[] = [];
+  const failures: Array<{ key: string; message: string }> = [];
   for (const key of keys) {
     if (inNative.has(key)) continue;
     try {
@@ -650,22 +651,42 @@ async function importIndexedDbAudioToNative(input: IdleCacheInput): Promise<numb
       if (!entry || !entry.blob || entry.blob.size <= 0) continue;
       const bytes = new Uint8Array(await entry.blob.arrayBuffer());
       if (bytes.byteLength === 0) continue;
-      await bridge.importCachedAudio({
+      const result = await bridge.importCachedAudio({
         key,
         bookId: entry.bookId || input.book.id,
         mimeType: entry.mimeType === 'audio/wav' ? 'audio/wav' : 'audio/mpeg',
         base64: bytesToBase64(bytes),
       });
-      imported += 1;
-    } catch {
-      // 单条导入失败不阻断其余；原生 worker 会在 claim 时再补
+      if (!result || result.stored !== true) {
+        throw new Error('importCachedAudio 未确认 stored=true');
+      }
+      importedKeys.push(key);
+    } catch (error) {
+      failures.push({ key, message: error instanceof Error ? error.message : String(error) });
     }
   }
-  if (imported > 0) {
-    const verified = await hasNativeCachedAudioBatch(keys);
-    logDiag('info', 'idle_cache.indexeddb_to_native', { imported, nativeHits: verified.size, total: keys.length });
+  if (importedKeys.length > 0) {
+    const verified = await hasNativeCachedAudioBatch(importedKeys);
+    const missing = importedKeys.filter((key) => !verified.has(key));
+    if (missing.length > 0) {
+      throw new Error(`音频缓存同步复核失败：${missing.length}/${importedKeys.length} 段未在原生缓存中确认`);
+    }
   }
-  return imported;
+  if (failures.length > 0) {
+    const storageShortage = failures.some((f) => /space|ENOSPC|存储空间|No space/i.test(f.message));
+    if (storageShortage) {
+      throw new Error('原生音频缓存存储空间不足，音频缓存同步失败；请清理空间后重试');
+    }
+    throw new Error(`音频缓存同步失败：${failures.length} 段导入原生缓存失败，请重试`);
+  }
+  if (importedKeys.length > 0) {
+    logDiag('info', 'idle_cache.indexeddb_to_native', {
+      imported: importedKeys.length,
+      verified: importedKeys.length,
+      total: keys.length,
+    });
+  }
+  return importedKeys.length;
 }
 
 function buildChapterEntry(
@@ -1237,15 +1258,12 @@ export async function resumeIdleCacheAsync(
   }
   await ensureNativeListeners();
   if (refresh) {
-    try {
-      const snap = (await bridge.getState()).state;
-      const pending = new Set((snap?.chapters ?? []).filter((c) => c.state !== 'done').map((c) => c.chapterId));
-      const allChapters = refresh.chapters ?? (await listChapters(refresh.book.id));
-      const chapters = pending.size > 0 ? allChapters.filter((c) => pending.has(c.id)) : allChapters;
-      await importIndexedDbAudioToNative({ ...refresh, chapters });
-    } catch {
-      // 同步失败不阻断继续；原生会在 claim 时补
-    }
+    const snap = (await bridge.getState()).state;
+    const pending = new Set((snap?.chapters ?? []).filter((c) => c.state !== 'done').map((c) => c.chapterId));
+    const allChapters = refresh.chapters ?? (await listChapters(refresh.book.id));
+    const chapters = pending.size > 0 ? allChapters.filter((c) => pending.has(c.id)) : allChapters;
+    // 同步失败不得悄悄继续 bridge.resume，否则原生会把已存在于 IndexedDB 的段再付费合成一次
+    await importIndexedDbAudioToNative({ ...refresh, chapters });
   }
   const res = await bridge.resume(
     refresh

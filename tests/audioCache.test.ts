@@ -7,9 +7,11 @@ import {
   getBookCacheStat,
   getCachedAudio,
   hashKey,
+  isValidAudioBytes,
   putCachedAudio,
 } from '../src/core/audioCache';
 import { openDb, resetDbCacheForTest } from '../src/storage/db';
+import { validMp3, validWav } from './audioFixtures';
 
 async function clearCacheStore(): Promise<void> {
   resetDbCacheForTest();
@@ -45,18 +47,19 @@ describe('hashKey / buildCacheKey', () => {
 describe('缓存 CRUD', () => {
   it('写入后可命中并保留 mime 与大小', async () => {
     const key = buildCacheKey({ engine: 'mimo_clone', voiceKey: 'v1', style: '', text: '夜色渐深。' });
+    const bytes = validWav(16);
     await putCachedAudio({
       key,
       bookId: 'book-1',
-      bytes: new Uint8Array([1, 2, 3, 4]),
-      mimeType: 'audio/mpeg',
+      bytes,
+      mimeType: 'audio/wav',
     });
 
     const hit = await getCachedAudio(key);
-    expect(hit?.mimeType).toBe('audio/mpeg');
-    expect(hit?.sizeBytes).toBe(4);
+    expect(hit?.mimeType).toBe('audio/wav');
+    expect(hit?.sizeBytes).toBe(bytes.byteLength);
     expect(hit?.bookId).toBe('book-1');
-    expect(hit?.blob.size).toBe(4);
+    expect(hit?.blob.size).toBe(bytes.byteLength);
   });
 
   it('未命中返回 undefined', async () => {
@@ -74,8 +77,8 @@ describe('缓存 CRUD', () => {
   });
 
   it('按书清理不影响其它书', async () => {
-    await putCachedAudio({ key: 'a', bookId: 'b1', bytes: new Uint8Array(4), mimeType: 'audio/mpeg' });
-    await putCachedAudio({ key: 'b', bookId: 'b2', bytes: new Uint8Array(4), mimeType: 'audio/mpeg' });
+    await putCachedAudio({ key: 'a', bookId: 'b1', bytes: validWav(16), mimeType: 'audio/wav' });
+    await putCachedAudio({ key: 'b', bookId: 'b2', bytes: validWav(16), mimeType: 'audio/wav' });
 
     await clearBookAudioCache('b1');
 
@@ -87,5 +90,24 @@ describe('缓存 CRUD', () => {
     await putCachedAudio({ key: 'x', bookId: 'b1', bytes: new Uint8Array(2), mimeType: 'audio/wav' });
     await deleteCachedAudio('x');
     expect(await getCachedAudio('x')).toBeUndefined();
+  });
+});
+
+describe('音频格式轻量校验（Batch 4.1.1 P1-3）', () => {
+  it('接受合法 WAV/MP3 魔数，拒绝垃圾数据与截断 WAV', () => {
+    expect(isValidAudioBytes(validWav(16), 'audio/wav')).toBe(true);
+    expect(isValidAudioBytes(validMp3(), 'audio/mpeg')).toBe(true);
+    expect(isValidAudioBytes(new Uint8Array([1, 2, 3, 4]), 'audio/mpeg')).toBe(false);
+    expect(isValidAudioBytes(new Uint8Array([1, 2, 3, 4]), 'audio/wav')).toBe(false);
+    const truncated = validWav(16).slice(0, 20);
+    expect(isValidAudioBytes(truncated, 'audio/wav')).toBe(false);
+    expect(isValidAudioBytes(validWav(16), 'audio/mpeg')).toBe(false);
+  });
+
+  it('非空垃圾和截断 WAV 的 IndexedDB 记录不再被 getCachedAudio 当作命中', async () => {
+    await putCachedAudio({ key: 'garbage', bookId: 'b1', bytes: new Uint8Array([1, 2, 3, 4]), mimeType: 'audio/mpeg' });
+    expect(await getCachedAudio('garbage')).toBeUndefined();
+    await putCachedAudio({ key: 'trunc', bookId: 'b1', bytes: validWav(16).slice(0, 20), mimeType: 'audio/wav' });
+    expect(await getCachedAudio('trunc')).toBeUndefined();
   });
 });

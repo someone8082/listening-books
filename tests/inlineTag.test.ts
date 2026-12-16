@@ -16,6 +16,7 @@ import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import { resetDbCacheForTest } from '../src/storage/db';
 import type { Book, ClonedVoice, ScriptLine } from '../src/types/models';
 import { NARRATOR_ID } from '../src/types/models';
+import { validWav } from './audioFixtures';
 
 describe('句内音频标签进入朗读正文', () => {
   it('normalizeAnnotation 从 hint 提取 [标签] 到 inlineTag 并清理 hint', () => {
@@ -258,8 +259,8 @@ describe('句内标签参与音频缓存键', () => {
     await putCachedAudio({
       key: plainKey,
       bookId: book.id,
-      bytes: new Uint8Array([1, 2, 3, 4]),
-      mimeType: 'audio/mpeg',
+      bytes: validWav(16),
+      mimeType: 'audio/wav',
     });
 
     expect(await getCachedAudio(plainKey)).toBeTruthy();

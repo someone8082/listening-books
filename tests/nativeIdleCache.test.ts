@@ -3,8 +3,11 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearBookAudioCache,
+  deleteIndexedDbCachedAudioOnly,
+  getAlternateCachedAudioSource,
   getBookCacheStat,
   getCachedAudio,
+  getCachedAudioWithSource,
   putCachedAudio,
 } from '../src/core/audioCache';
 import {
@@ -41,15 +44,19 @@ import {
 import { formatDiagnosticsAsync } from '../src/core/diagnostics';
 import {
   computeSegmentCacheKey,
+  pause as pausePlayer,
   planChapterExportSegments,
   planChapterSegments,
+  play as playPlayer,
   playerEngine,
   setVoiceResolver,
   synthesizeSegmentAudio,
   waitForNativeInFlightSegment,
 } from '../src/state/player';
+import { audioBackend } from '../src/core/audioBackend';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Chapter, ClonedVoice } from '../src/types/models';
+import { validWav } from './audioFixtures';
 
 const bookId = 'native-idle-book';
 const clonedVoice: ClonedVoice = {
@@ -787,12 +794,13 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
       resolveVoiceForLine({ ...baseInput, line }),
     );
     const key = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
-    await putCachedAudio({ key, bookId, bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/wav' });
+    const wav = validWav(16);
+    await putCachedAudio({ key, bookId, bytes: wav, mimeType: 'audio/wav' });
     expect(fake.audioFiles.has(key)).toBe(false);
     let imported = 0;
     (fake.bridge as unknown as { importCachedAudio?: (o: { key: string; bookId: string; mimeType: 'audio/wav' | 'audio/mpeg'; base64: string }) => Promise<{ stored: boolean }> }).importCachedAudio = async (o) => {
       imported += 1;
-      fake.audioFiles.set(o.key, { bookId: o.bookId, bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/wav' });
+      fake.audioFiles.set(o.key, { bookId: o.bookId, bytes: wav, mimeType: 'audio/wav' });
       return { stored: true };
     };
     fake.emit({ ...idleCacheProgress.get()!, status: 'paused', phase: 'paused', pausedForPlayback: true, recoverable: true });
@@ -805,10 +813,93 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     const fake = makeFakeNativeBridge();
     registerNativeIdleCacheBridgeForTest(fake.bridge);
     const key = 'bad-idb-key';
+    const wav = validWav(16);
     await putCachedAudio({ key, bookId, bytes: new Uint8Array([]), mimeType: 'audio/wav' });
-    fake.audioFiles.set(key, { bookId, bytes: new Uint8Array([9, 8, 7]), mimeType: 'audio/wav' });
+    fake.audioFiles.set(key, { bookId, bytes: wav, mimeType: 'audio/wav' });
     const hit = await getCachedAudio(key);
     expect(hit).toBeDefined();
-    expect(new Uint8Array(await hit!.blob.arrayBuffer())).toEqual(new Uint8Array([9, 8, 7]));
+    expect(new Uint8Array(await hit!.blob.arrayBuffer())).toEqual(wav);
   });
+  it('resume rejects when importCachedAudio reports stored != true (no silent paid re-synth)', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    await startIdleCacheAsync({ ...baseInput, chapters: [ch1, ch2] });
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) => resolveVoiceForLine({ ...baseInput, line }));
+    const key = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    (fake.bridge as unknown as { importCachedAudio?: () => Promise<{ stored: boolean }> }).importCachedAudio = async () => ({ stored: false });
+    fake.emit({ ...idleCacheProgress.get()!, status: 'paused', phase: 'paused', pausedForPlayback: true, recoverable: true });
+    await expect(resumeIdleCacheAsync({ book: baseInput.book, chapters: [ch1, ch2], characters: baseInput.characters, clonedVoices: baseInput.clonedVoices, settings: baseInput.settings })).rejects.toThrow(/音频缓存同步失败/);
+    expect(fake.resumeCalls).toHaveLength(0);
+  });
+
+  it('resume rejects when post-import native verification misses imported keys', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    await startIdleCacheAsync({ ...baseInput, chapters: [ch1, ch2] });
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) => resolveVoiceForLine({ ...baseInput, line }));
+    const key = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    (fake.bridge as unknown as { importCachedAudio?: () => Promise<{ stored: boolean }> }).importCachedAudio = async () => ({ stored: true });
+    fake.emit({ ...idleCacheProgress.get()!, status: 'paused', phase: 'paused', pausedForPlayback: true, recoverable: true });
+    await expect(resumeIdleCacheAsync({ book: baseInput.book, chapters: [ch1, ch2], characters: baseInput.characters, clonedVoices: baseInput.clonedVoices, settings: baseInput.settings })).rejects.toThrow(/复核失败/);
+    expect(fake.resumeCalls).toHaveLength(0);
+  });
+
+  it('resume reports native storage shortage instead of continuing to re-synthesize', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    await startIdleCacheAsync({ ...baseInput, chapters: [ch1, ch2] });
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) => resolveVoiceForLine({ ...baseInput, line }));
+    const key = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    (fake.bridge as unknown as { importCachedAudio?: () => Promise<never> }).importCachedAudio = async () => { throw new Error('No space left on device'); };
+    fake.emit({ ...idleCacheProgress.get()!, status: 'paused', phase: 'paused', pausedForPlayback: true, recoverable: true });
+    await expect(resumeIdleCacheAsync({ book: baseInput.book, chapters: [ch1, ch2], characters: baseInput.characters, clonedVoices: baseInput.clonedVoices, settings: baseInput.settings })).rejects.toThrow(/存储空间不足/);
+    expect(fake.resumeCalls).toHaveLength(0);
+  });
+
+  it('non-empty garbage IndexedDB record falls through to valid native source; single-side cleanup keeps native', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const key = 'garbage-idb-key';
+    const wav = validWav(16);
+    await putCachedAudio({ key, bookId, bytes: new Uint8Array([1, 2, 3, 4]), mimeType: 'audio/mpeg' });
+    fake.audioFiles.set(key, { bookId, bytes: wav, mimeType: 'audio/wav' });
+
+    const hit = await getCachedAudioWithSource(key);
+    expect(hit?.source).toBe('native');
+    expect(new Uint8Array(await hit!.entry.blob.arrayBuffer())).toEqual(wav);
+    const alt = await getAlternateCachedAudioSource(key, 'indexeddb');
+    expect(alt?.source).toBe('native');
+
+    await putCachedAudio({ key: 'both-key', bookId, bytes: wav, mimeType: 'audio/wav' });
+    fake.audioFiles.set('both-key', { bookId, bytes: wav, mimeType: 'audio/wav' });
+    const both = await getCachedAudioWithSource('both-key');
+    expect(both?.source).toBe('indexeddb');
+    await deleteIndexedDbCachedAudioOnly('both-key');
+    const after = await getCachedAudioWithSource('both-key');
+    expect(after?.source).toBe('native');
+  });
+
+  it('decode failure on a cached blob falls back to the alternate source and clears only the broken side', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) => resolveVoiceForLine({ ...baseInput, line }));
+    const key = computeSegmentCacheKey(plans[segments[0].startIndex], segments[0]);
+    const badWav = validWav(16);
+    const goodWav = validWav(24);
+    await putCachedAudio({ key, bookId, bytes: badWav, mimeType: 'audio/wav' });
+    fake.audioFiles.set(key, { bookId, bytes: goodWav, mimeType: 'audio/wav' });
+    const spy = vi.spyOn(audioBackend, 'play')
+      .mockRejectedValueOnce(new Error('音频播放失败，可能是格式不受支持'))
+      .mockResolvedValue(undefined);
+    playPlayer();
+    await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    pausePlayer();
+    expect(spy.mock.calls[1][0].size).toBe(goodWav.byteLength);
+    const hit = await getCachedAudioWithSource(key);
+    expect(hit?.source).toBe('native');
+  });
+
 });
