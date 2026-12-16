@@ -57,6 +57,7 @@ jobs:
           echo "keystore restored: $(stat -c%s android/app/qinggu-test.keystore) bytes"
 
       - name: Restore mockTest keystore
+        id: mocktest_keystore
         env:
           MOCKTEST_KEYSTORE_BASE64: ${{ secrets.ANDROID_MOCKTEST_KEYSTORE_BASE64 }}
           EVENT_NAME: ${{ github.event_name }}
@@ -64,6 +65,7 @@ jobs:
           if [ -z "$MOCKTEST_KEYSTORE_BASE64" ]; then
             if [ "$EVENT_NAME" = "pull_request" ]; then
               echo "PR build: skip mockTest keystore"
+              echo "available=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "::error::missing ANDROID_MOCKTEST_KEYSTORE_BASE64 (mockTest independent signing required)"
@@ -71,6 +73,7 @@ jobs:
           fi
           printf '%s' "$MOCKTEST_KEYSTORE_BASE64" | base64 -d > android/app/qinggu-mocktest.keystore
           echo "mocktest keystore restored: $(stat -c%s android/app/qinggu-mocktest.keystore) bytes"
+          echo "available=true" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -168,6 +171,7 @@ jobs:
       - name: Verify merged manifests and signing certificates
         env:
           EVENT_NAME: ${{ github.event_name }}
+          HAS_MOCKTEST: ${{ steps.mocktest_keystore.outputs.available }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
           # 独立钉死已认可的公开证书 SHA-256 指纹（公开信息，非私钥）：
@@ -321,7 +325,25 @@ jobs:
 
           verify_apk "android/app/build/outputs/apk/debug/app-debug.apk" "cn.qinggu.tts"
           verify_apk "android/app/build/outputs/apk/preview/app-preview.apk" "cn.qinggu.tts.preview"
-          if [ -f "android/app/build/outputs/apk/mockTest/app-mockTest.apk" ]; then
+
+          # debug / preview 不含测试 CA：必须独立核验，不能依赖 mockTest APK 是否存在
+          echo "--- debug/preview must not carry test CA (independent of mockTest) ---"
+          for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
+            if "$AAPT2" dump xmltree --file AndroidManifest.xml "$AP" | grep -qi "networkSecurityConfig"; then
+              echo "::error::$AP 不应包含 networkSecurityConfig（测试 CA 仅 mockTest）"
+              exit 1
+            fi
+            if unzip -l "$AP" | grep -qi 'qinggu_mock_ca'; then
+              echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
+              exit 1
+            fi
+          done
+
+          if [ "$HAS_MOCKTEST" = "true" ]; then
+            if [ ! -f "android/app/build/outputs/apk/mockTest/app-mockTest.apk" ]; then
+              echo "::error::mockTest signing was available but mockTest APK is missing"
+              exit 1
+            fi
             verify_apk "android/app/build/outputs/apk/mockTest/app-mockTest.apk" "cn.qinggu.tts.mocktest" "$PINNED_MOCKTEST_CERT_SHA256"
             echo "--- mockTest networkSecurityConfig check ---"
             MOCK_MANIFEST=$("$AAPT2" dump xmltree --file AndroidManifest.xml "android/app/build/outputs/apk/mockTest/app-mockTest.apk")
@@ -329,19 +351,6 @@ jobs:
               echo "::error::mockTest APK 缺少 networkSecurityConfig"
               exit 1
             fi
-            for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
-              if "$AAPT2" dump xmltree --file AndroidManifest.xml "$AP" | grep -qi "networkSecurityConfig"; then
-                echo "::error::$AP 不应包含 networkSecurityConfig（测试 CA 仅 mockTest）"
-                exit 1
-              fi
-            done
-            echo "--- test CA resource isolation ---"
-            for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
-              if unzip -l "$AP" | grep -qi 'qinggu_mock_ca'; then
-                echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
-                exit 1
-              fi
-            done
             MOCK_APK="android/app/build/outputs/apk/mockTest/app-mockTest.apk"
             if ! unzip -l "$MOCK_APK" | grep -qi 'qinggu_mock_ca'; then
               echo "::error::mockTest APK 缺少 qinggu_mock_ca 测试 CA 资源"
@@ -352,8 +361,11 @@ jobs:
               echo "::error::mockTest 内置测试 CA 指纹不符: $CA_FP"
               exit 1
             fi
-          else
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
             echo "mockTest APK absent (PR without secrets): skip mockTest verify"
+          else
+            echo "::error::mockTest keystore was not available for a non-PR build"
+            exit 1
           fi
 
       - name: Upload preview APK (side-by-side)
@@ -373,9 +385,10 @@ jobs:
           retention-days: 30
 
       - name: Upload mockTest APK
+        if: steps.mocktest_keystore.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: qinggu-tts-mocktest-apk
           path: android/app/build/outputs/apk/mockTest/*.apk
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
