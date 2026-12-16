@@ -80,3 +80,5 @@
 - B07-X03/X04、C05/C06 状态证据、克隆音色性能、5 次无事故交接仍未做（BUILD18 或时间原因）；未因本轮追加变更为已通过。
 
 - **C05/C06 系统态证据补充 PASS**：C05 重测 10min 16 个样本 mState=IDLE、mWakefulness=Asleep；C06 whitelist（user,cn.qinggu.tts.mocktest,10217）全程 mState=ACTIVE、mWakefulness=Asleep；两组计数 247/600s、24.8 句/min。证据 C05-doze-evidence/、C06-background-allowed-evidence/。
+
+- **C07/C08 全克隆音色性能对照 PASS**：C07 前台 135/600s=13.6句/min，p50 4447/p95 4454ms；C08 锁屏 136/600s=13.6句/min，p50 4428/p95 4451ms；均受 cloneMinIntervalMs=4000 主导（约预置 24.8 的55%），前后台无差异。证据 C07-clone-foreground/、C08-clone-lock-screen/。
