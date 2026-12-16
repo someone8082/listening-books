@@ -78,3 +78,5 @@
 - **A13-7 401/403 PASS**：单独 AI 解析本章 401→1条 fail，3s 后 total 仍1（不重试）；403 同样；UI 均提示「解析请求失败（HTTP 401/403），请检查配置后继续」。
 - **B12 多书隔离删除 PASS**：导入 testbook_A_3ch 后 2 本；删除 A 后仅 testbook_C_200ch 留存且 200/200 已解析不受影响。
 - B07-X03/X04、C05/C06 状态证据、克隆音色性能、5 次无事故交接仍未做（BUILD18 或时间原因）；未因本轮追加变更为已通过。
+
+- **C05/C06 系统态证据补充 PASS**：C05 重测 10min 16 个样本 mState=IDLE、mWakefulness=Asleep；C06 whitelist（user,cn.qinggu.tts.mocktest,10217）全程 mState=ACTIVE、mWakefulness=Asleep；两组计数 247/600s、24.8 句/min。证据 C05-doze-evidence/、C06-background-allowed-evidence/。
