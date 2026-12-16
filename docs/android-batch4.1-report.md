@@ -82,3 +82,5 @@
 - **C05/C06 系统态证据补充 PASS**：C05 重测 10min 16 个样本 mState=IDLE、mWakefulness=Asleep；C06 whitelist（user,cn.qinggu.tts.mocktest,10217）全程 mState=ACTIVE、mWakefulness=Asleep；两组计数 247/600s、24.8 句/min。证据 C05-doze-evidence/、C06-background-allowed-evidence/。
 
 - **C07/C08 全克隆音色性能对照 PASS**：C07 前台 135/600s=13.6句/min，p50 4447/p95 4454ms；C08 锁屏 136/600s=13.6句/min，p50 4428/p95 4451ms；均受 cloneMinIntervalMs=4000 主导（约预置 24.8 的55%），前后台无差异。证据 C07-clone-foreground/、C08-clone-lock-screen/。
+
+- **A13-4 真客户端超时 PASS（重做）**：timeoutSec=200（服务端挂起200s）下，启动 AI 解析本章后 121.6s 状态切「等待网络或系统调度，满足条件后自动继续」且此刻 stats activeLLM=1 success0（服务端仍未返回）→ HttpsURLConnection readTimeout=120000 客户端读超时确实触发。证据 A13-4-true-timeout/。
