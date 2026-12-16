@@ -70,3 +70,11 @@
 - `3f5c8cb` test(android): db_snapshot pendingReparse set validity
 - `86a4fd8` docs(android): B10-X data-loss reproduction matrix + diagnosis + backup design
 - 本报告随后单独提交。
+
+## 6. Goal round 1 同轮后续补充（2026-12-16 晚，同一 Build 17）
+
+- **B07-X01 纯原生缓存 PASS**：清缓存→idle cache 第1-2章 24/24 完成（24 TTS、offline0）→冷重启+飞行模式（ping 不可达）→第1章播放自动第2章 12/12（约10s），到第3章1/12 后手动暂停。播放期间 mock 统计保持24，0新增请求。
+- **B07-X02 纯 IndexedDB 路径 PASS**：清缓存→仅前台播放第1-2章 24 TTS，IDB audioCache 27（含预取3），native audio_cache 0→冷重启+飞行模式→重新播放自动第2章 12/12（15s），mock 统计保持27，0新增请求。
+- **A13-7 401/403 PASS**：单独 AI 解析本章 401→1条 fail，3s 后 total 仍1（不重试）；403 同样；UI 均提示「解析请求失败（HTTP 401/403），请检查配置后继续」。
+- **B12 多书隔离删除 PASS**：导入 testbook_A_3ch 后 2 本；删除 A 后仅 testbook_C_200ch 留存且 200/200 已解析不受影响。
+- B07-X03/X04、C05/C06 状态证据、克隆音色性能、5 次无事故交接仍未做（BUILD18 或时间原因）；未因本轮追加变更为已通过。
