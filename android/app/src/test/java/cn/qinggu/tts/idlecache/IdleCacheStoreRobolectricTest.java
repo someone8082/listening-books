@@ -10,6 +10,8 @@ import android.content.Context;
 import androidx.test.core.app.ApplicationProvider;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import org.json.JSONArray;
@@ -68,7 +70,7 @@ public class IdleCacheStoreRobolectricTest {
         writeState(legacyState(BOOK_ID, ENDPOINT_A, "key-A"));
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, "")); // endpoint 缺省，应回退本批 B
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "fedcba9876543210", false, "")); // endpoint 缺省，应回退本批 B
         store.enqueueChapters(BOOK_ID, "测试书", chapters, mimo(ENDPOINT_B, "key-B"), null);
 
         JSONObject state = readState();
@@ -87,7 +89,7 @@ public class IdleCacheStoreRobolectricTest {
         writeState(legacyState(BOOK_ID, ENDPOINT_A, "key-A"));
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, ""));
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "fedcba9876543210", false, ""));
         store.enqueueChapters(BOOK_ID, "测试书", chapters, mimo(ENDPOINT_B, "key-B"), null);
 
         // 真实 resume（不手改磁盘）解除等待态并允许领取
@@ -98,7 +100,7 @@ public class IdleCacheStoreRobolectricTest {
         assertEquals("key-A", first.mimo.optString("apiKey", ""));
         assertTrue(first.endpoint != null && first.endpoint.contains("a.example.com"));
 
-        store.markSegmentCompleted("c1", "k1", false);
+        store.markSegmentCompleted("c1", "0123456789abcdef", false);
 
         IdleCacheStore.NextSegmentTask second = store.claimNextPendingSegment();
         assertNotNull("完成 A 后应领取新段 B", second);
@@ -124,7 +126,7 @@ public class IdleCacheStoreRobolectricTest {
         writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", true));
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, ""));
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "fedcba9876543210", false, ""));
         store.enqueueChapters(BOOK_ID, "测试书", chapters, mimo(ENDPOINT_A, "key-A"), null);
 
         IdleCacheStore.FinishOutcome outcome = store.finishIfDrained();
@@ -154,7 +156,7 @@ public class IdleCacheStoreRobolectricTest {
         // running 队列：c1 已完成、c2 未完成
         JSONObject state = runningState(BOOK_ID, ENDPOINT_A, "key-A", true);
         JSONArray chapters = state.getJSONArray("chapters");
-        chapters.put(chapterJson("c2", "第二章", 1, 1, "k2", false, ""));
+        chapters.put(chapterJson("c2", "第二章", 1, 1, "fedcba9876543210", false, ""));
         writeState(state);
 
         IdleCacheStore store = IdleCacheStore.getInstance(context);
@@ -207,7 +209,16 @@ public class IdleCacheStoreRobolectricTest {
     @Test
     public void claimSkipsSegmentsAlreadyPresentInNativeAudioStore() throws Exception {
         writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", false));
-        NativeAudioCacheStore.getInstance(context).put("k1", BOOK_ID, "audio/wav", new byte[]{1, 2, 3});
+        String cacheKey = "0123456789abcdef";
+        assertTrue("cache key must satisfy the 16-hex production key rule", NativeAudioCacheStore.isValidKey(cacheKey));
+        byte[] wav = tinyWav();
+        NativeAudioCacheStore audioStore = NativeAudioCacheStore.getInstance(context);
+        audioStore.put(cacheKey, BOOK_ID, "audio/wav", wav);
+        NativeAudioCacheStore.AudioRecord record = audioStore.read(cacheKey);
+        assertNotNull("native audio record should exist and be readable", record);
+        assertEquals(wav.length, record.bytes.length);
+        assertEquals("audio/wav", record.mimeType);
+
         IdleCacheStore store = IdleCacheStore.getInstance(context);
         IdleCacheStore.NextSegmentTask task = store.claimNextPendingSegment();
         assertTrue("native-cached segment must not be claimed again", task == null);
@@ -275,7 +286,7 @@ public class IdleCacheStoreRobolectricTest {
         state.put("recoverable", true);
         state.put("mimo", mimo(baseUrl, apiKey));
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c1", "第一章", 0, 1, "k1", false, null));
+        chapters.put(chapterJson("c1", "第一章", 0, 1, "0123456789abcdef", false, null));
         state.put("chapters", chapters);
         return state;
     }
@@ -286,7 +297,7 @@ public class IdleCacheStoreRobolectricTest {
         state.put("phase", "synthesizing");
         state.put("recoverable", false);
         JSONArray chapters = new JSONArray();
-        chapters.put(chapterJson("c1", "第一章", 0, 1, "k1", firstDone, null));
+        chapters.put(chapterJson("c1", "第一章", 0, 1, "0123456789abcdef", firstDone, null));
         state.put("chapters", chapters);
         return state;
     }
@@ -297,6 +308,27 @@ public class IdleCacheStoreRobolectricTest {
 
     private JSONObject readState() throws Exception {
         return new JSONObject(new String(Files.readAllBytes(stateFile.toPath()), StandardCharsets.UTF_8));
+    }
+
+    /** 最小合法 PCM WAV fixture（44 字节头 + 16 字节 PCM 采样），用于验证音频缓存键与音频内容读取。 */
+    private static byte[] tinyWav() {
+        int dataSize = 16;
+        ByteBuffer b = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN);
+        b.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+        b.putInt(36 + dataSize);
+        b.put("WAVE".getBytes(StandardCharsets.US_ASCII));
+        b.put("fmt ".getBytes(StandardCharsets.US_ASCII));
+        b.putInt(16);
+        b.putShort((short) 1);
+        b.putShort((short) 1);
+        b.putInt(8000);
+        b.putInt(16000);
+        b.putShort((short) 2);
+        b.putShort((short) 16);
+        b.put("data".getBytes(StandardCharsets.US_ASCII));
+        b.putInt(dataSize);
+        for (int i = 0; i < dataSize; i++) b.put((byte) 0);
+        return b.array();
     }
 
     private static void writeText(File file, String text) throws Exception {

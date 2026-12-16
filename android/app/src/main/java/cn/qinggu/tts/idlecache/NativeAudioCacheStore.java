@@ -237,6 +237,11 @@ public final class NativeAudioCacheStore {
         if (bytes.length == 0) {
             throw new IllegalArgumentException("音频数据为空");
         }
+        String detected = detectSupportedAudioMime(bytes);
+        if (detected == null) {
+            throw new IllegalArgumentException("不支持的音频格式");
+        }
+        mimeType = detected;
         synchronized (lock) {
             ensureDir();
             String ext = extForMime(mimeType);
