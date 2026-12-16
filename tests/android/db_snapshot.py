@@ -204,6 +204,9 @@ def snapshot_book(b, all_books, chapters, chars, exp, manifest):
         'roundCompletedChapters': (pr or {}).get('completedChapters'),
         'roundTotalChapters': (pr or {}).get('totalChapters'),
         'roundRemainingChapters': len((pr or {}).get('remainingChapterIds', [])) if pr else None,
+        'pendingRemainingUnique': (len(set((pr or {}).get('remainingChapterIds', []))) == len((pr or {}).get('remainingChapterIds', []))) if pr else None,
+        'pendingRemainingAllExist': all(x in {c.get('id') for c in bch} for x in (pr or {}).get('remainingChapterIds', [])) if pr else None,
+        'pendingRemainingComplement': (len((pr or {}).get('remainingChapterIds', [])) + int((pr or {}).get('completedChapters') or 0) == len(bch)) if pr else None,
         'namedCharacters': len(named),
         'characterNames': [c.get('name') for c in bchar],
         'expectedCharacterNames': exp_names_sorted,
@@ -275,6 +278,9 @@ def build_checks(s, kind, phase, fixture, manifest):
             total = int(pr.get('totalChapters') or -1)
             add('pending_reparse_consistent', len(rem) + done == total and total == s['chapterCount'],
                 '%s+%s/%s (chapterCount=%s)' % (done, len(rem), total, s['chapterCount']))
+            add('pending_remaining_unique', s.get('pendingRemainingUnique') is True)
+            add('pending_remaining_all_exist', s.get('pendingRemainingAllExist') is True)
+            add('pending_remaining_complement', s.get('pendingRemainingComplement') is True)
             add('round_completed_matches_pending', s.get('roundCompletedChapters') == done, s.get('roundCompletedChapters'))
     else:
         add('no_pending_reparse', pr is None, json.dumps(pr, ensure_ascii=False)[:200])
