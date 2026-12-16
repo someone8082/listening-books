@@ -201,6 +201,9 @@ def snapshot_book(b, all_books, chapters, chars, exp, manifest):
         'partialChapters': partial_n,
         'unparsedChapters': unparsed_n,
         'pendingReparse': pr,
+        'roundCompletedChapters': (pr or {}).get('completedChapters'),
+        'roundTotalChapters': (pr or {}).get('totalChapters'),
+        'roundRemainingChapters': len((pr or {}).get('remainingChapterIds', [])) if pr else None,
         'namedCharacters': len(named),
         'characterNames': [c.get('name') for c in bchar],
         'expectedCharacterNames': exp_names_sorted,
@@ -262,7 +265,19 @@ def build_checks(s, kind, phase, fixture, manifest):
     add('no_missing_markers', s['missingMarkers'] == 0, s['missingMarkers'])
     add('no_duplicate_markers', s['duplicateMarkers'] == 0, s['duplicateMarkers'])
     add('ai_parsed_chapters_consistent', s['aiParsedChaptersConsistent'], s['aiParsedChapters'])
-    add('no_pending_reparse', s['pendingReparse'] is None, json.dumps(s['pendingReparse'], ensure_ascii=False)[:200])
+
+    pr = s.get('pendingReparse')
+    if phase in ('running', 'paused', 'resumed'):
+        add('pending_reparse_present', isinstance(pr, dict), json.dumps(pr, ensure_ascii=False)[:200])
+        if isinstance(pr, dict):
+            rem = pr.get('remainingChapterIds') or []
+            done = int(pr.get('completedChapters') or 0)
+            total = int(pr.get('totalChapters') or -1)
+            add('pending_reparse_consistent', len(rem) + done == total and total == s['chapterCount'],
+                '%s+%s/%s (chapterCount=%s)' % (done, len(rem), total, s['chapterCount']))
+            add('round_completed_matches_pending', s.get('roundCompletedChapters') == done, s.get('roundCompletedChapters'))
+    else:
+        add('no_pending_reparse', pr is None, json.dumps(pr, ensure_ascii=False)[:200])
 
     if phase == 'before':
         add('not_parsed_yet', s['completeChapters'] == 0 and s['partialChapters'] == 0 and s['aiParsedChapters'] == 0,
@@ -270,7 +285,7 @@ def build_checks(s, kind, phase, fixture, manifest):
         add('no_named_characters_yet', s['namedCharacters'] == 0, s['namedCharacters'])
         add('unknown_lines_equal_dialogue', s['unknownSpeakerLines'] == s['dialogueLines'],
             '%s/%s' % (s['unknownSpeakerLines'], s['dialogueLines']))
-    elif phase == 'running':
+    elif phase in ('running', 'paused', 'resumed'):
         add('judged_lines_all_correct', s['judgedWrongLines'] == 0 and s['judgedLines'] >= 0, s['judgedWrongLines'])
     elif phase == 'after':
         add('all_chapters_complete',
@@ -294,7 +309,7 @@ def main():
     ap.add_argument('--target', default='main')
     ap.add_argument('--expected', default=DEFAULT_EXPECTED)
     ap.add_argument('--manifest', default=DEFAULT_MANIFEST)
-    ap.add_argument('--phase', choices=['before', 'running', 'after'], default='after')
+    ap.add_argument('--phase', choices=['before', 'running', 'paused', 'resumed', 'after'], default='after')
     ap.add_argument('--fixture', choices=['A', 'B', 'C'], default=None)
     ap.add_argument('--book-id', default=None)
     ap.add_argument('--strict', action='store_true')

@@ -182,7 +182,10 @@ class Handler(BaseHTTPRequestHandler):
                                         "tts": {"scenario": "normal", "delayMs": 0}}
                 self._send(200, json.dumps({"ok": True})); return
             if 'config' in self.path:
-                c = json.loads(body or b'{}')
+                try:
+                    c = json.loads(body or b'{}')
+                except Exception as e:
+                    self._send(400, json.dumps({"error": "invalid json", "detail": str(e)[:200]})); return
                 with LOCK:
                     for kind in ('llm', 'tts'):
                         if kind in c and isinstance(c[kind], dict):
