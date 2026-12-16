@@ -779,4 +779,36 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     expect(manifest).toContain('.idlecache.IdleCacheActionReceiver');
     expect(manifest).toContain('android:exported="false"');
   });
+  it('resume syncs IndexedDB-hit audio into native cache before handing back to native worker', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    await startIdleCacheAsync({ ...baseInput, chapters: [ch1, ch2] });
+    const { segments, plans } = planChapterSegments(ch1.lines, (line) =>
+      resolveVoiceForLine({ ...baseInput, line }),
+    );
+    const key = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+    await putCachedAudio({ key, bookId, bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/wav' });
+    expect(fake.audioFiles.has(key)).toBe(false);
+    let imported = 0;
+    (fake.bridge as unknown as { importCachedAudio?: (o: { key: string; bookId: string; mimeType: 'audio/wav' | 'audio/mpeg'; base64: string }) => Promise<{ stored: boolean }> }).importCachedAudio = async (o) => {
+      imported += 1;
+      fake.audioFiles.set(o.key, { bookId: o.bookId, bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/wav' });
+      return { stored: true };
+    };
+    fake.emit({ ...idleCacheProgress.get()!, status: 'paused', phase: 'paused', pausedForPlayback: true, recoverable: true });
+    await resumeIdleCacheAsync({ book: baseInput.book, chapters: [ch1, ch2], characters: baseInput.characters, clonedVoices: baseInput.clonedVoices, settings: baseInput.settings });
+    expect(imported).toBeGreaterThan(0);
+    expect(fake.audioFiles.has(key)).toBe(true);
+  });
+
+  it('empty IndexedDB blob does not shadow a valid native cache entry', async () => {
+    const fake = makeFakeNativeBridge();
+    registerNativeIdleCacheBridgeForTest(fake.bridge);
+    const key = 'bad-idb-key';
+    await putCachedAudio({ key, bookId, bytes: new Uint8Array([]), mimeType: 'audio/wav' });
+    fake.audioFiles.set(key, { bookId, bytes: new Uint8Array([9, 8, 7]), mimeType: 'audio/wav' });
+    const hit = await getCachedAudio(key);
+    expect(hit).toBeDefined();
+    expect(new Uint8Array(await hit!.blob.arrayBuffer())).toEqual(new Uint8Array([9, 8, 7]));
+  });
 });

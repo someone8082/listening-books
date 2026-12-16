@@ -51,13 +51,17 @@ function wrapRequest<T>(request: IDBRequest<T>): Promise<T> {
 }
 
 export async function getCachedAudio(key: string): Promise<AudioCacheEntry | undefined> {
-  const db = await openDb();
-  const entry = await wrapRequest<AudioCacheEntry | undefined>(
-    db.transaction('audioCache').objectStore('audioCache').get(key) as IDBRequest<
-      AudioCacheEntry | undefined
-    >,
-  );
-  if (entry) return entry;
+  try {
+    const db = await openDb();
+    const entry = await wrapRequest<AudioCacheEntry | undefined>(
+      db.transaction('audioCache').objectStore('audioCache').get(key) as IDBRequest<
+        AudioCacheEntry | undefined
+      >,
+    );
+    if (entry && entry.blob && entry.blob.size > 0) return entry;
+  } catch {
+    // IndexedDB 读异常/记录损坏时继续回退原生文件缓存（双缓存共存时不能遮蔽原生有效音频）
+  }
   // Android 后台闲时缓存写入私有文件目录：IndexedDB 未命中时自动回退读取原生文件缓存，实现断网无缝播放与导出
   return readNativeCachedAudioEntry(key);
 }

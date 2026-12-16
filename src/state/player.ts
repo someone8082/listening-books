@@ -703,6 +703,8 @@ function schedulePrefetch(fromLineIndex: number): void {
     void (async () => {
       try {
         if (await getCachedAudio(key)) return;
+        // 预取也参与原生在途请求协调：原生 Worker 正在合成同一段时等待落盘，避免重复提交
+        if (await waitForNativeInFlightSegment(key, controller.signal)) return;
         const result = await requestSegmentSynthesis(key, job.plan, job.segment, controller.signal, {
           priority: 'prefetch',
         });

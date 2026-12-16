@@ -204,6 +204,17 @@ public class IdleCacheStoreRobolectricTest {
         assertEquals("evt44", arr.getJSONObject(arr.length() - 1).getString("event"));
     }
 
+    @Test
+    public void claimSkipsSegmentsAlreadyPresentInNativeAudioStore() throws Exception {
+        writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", false));
+        NativeAudioCacheStore.getInstance(context).put("k1", BOOK_ID, "audio/wav", new byte[]{1, 2, 3});
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        IdleCacheStore.NextSegmentTask task = store.claimNextPendingSegment();
+        assertTrue("native-cached segment must not be claimed again", task == null);
+        JSONObject state = readState();
+        assertEquals("done", state.getJSONArray("chapters").getJSONObject(0).getString("state"));
+    }
+
     // ---- helpers ----
 
     private JSONObject mimo(String baseUrl, String apiKey) throws Exception {

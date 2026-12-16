@@ -382,6 +382,30 @@ public final class IdleCacheNativePlugin extends Plugin {
         });
     }
 
+    /** 将 IndexedDB 已命中的音频导入原生文件缓存（双缓存交接一致性，避免原生再次合成） */
+    @PluginMethod
+    public void importCachedAudio(PluginCall call) {
+        String key = call.getString("key", "");
+        String bookId = call.getString("bookId", "");
+        String mimeType = call.getString("mimeType", "audio/wav");
+        String base64 = call.getString("base64", "");
+        if (key == null || key.isEmpty() || bookId == null || bookId.isEmpty() || base64 == null || base64.isEmpty()) {
+            call.reject("缺少 importCachedAudio 参数");
+            return;
+        }
+        runIo(call, () -> {
+            try {
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                NativeAudioCacheStore.getInstance(getContext()).put(key, bookId, mimeType, bytes);
+                JSObject ret = new JSObject();
+                ret.put("stored", true);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("importCachedAudio 失败: " + e.getMessage());
+            }
+        });
+    }
+
     @PluginMethod
     public void readCachedAudio(PluginCall call) {
         final String key = call.getString("key", "");

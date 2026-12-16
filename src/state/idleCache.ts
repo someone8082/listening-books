@@ -41,6 +41,8 @@ import {
   playerEngine,
 } from './player';
 import { createStore } from './signal';
+import { listChapters } from '../storage/db';
+import { bytesToBase64 } from '../core/voiceRecorder';
 
 const QUEUE_STORAGE_KEY = 'qinggu_idle_cache_queue_v1';
 
@@ -628,6 +630,44 @@ async function collectPreCachedKeys(input: IdleCacheInput): Promise<Set<string>>
   return preCached;
 }
 
+/**
+ * 双缓存交接修复：把 IndexedDB 已命中、但原生文件缓存尚不存在的音频导入原生缓存，
+ * 并核实原生已存在。避免“播放器前台合成 → 只写 IndexedDB → 继续闲时缓存 → 原生看不到 → 重复合成”。
+ */
+async function importIndexedDbAudioToNative(input: IdleCacheInput): Promise<number> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.importCachedAudio) return 0;
+  const payload = buildNativeEnqueuePayload(input);
+  const keys: string[] = [];
+  for (const ch of payload.chapters) for (const seg of ch.segments) keys.push(seg.cacheKey);
+  if (keys.length === 0) return 0;
+  const inNative = await hasNativeCachedAudioBatch(keys);
+  let imported = 0;
+  for (const key of keys) {
+    if (inNative.has(key)) continue;
+    try {
+      const entry = await getCachedAudio(key);
+      if (!entry || !entry.blob || entry.blob.size <= 0) continue;
+      const bytes = new Uint8Array(await entry.blob.arrayBuffer());
+      if (bytes.byteLength === 0) continue;
+      await bridge.importCachedAudio({
+        key,
+        bookId: entry.bookId || input.book.id,
+        mimeType: entry.mimeType === 'audio/wav' ? 'audio/wav' : 'audio/mpeg',
+        base64: bytesToBase64(bytes),
+      });
+      imported += 1;
+    } catch {
+      // 单条导入失败不阻断其余；原生 worker 会在 claim 时再补
+    }
+  }
+  if (imported > 0) {
+    const verified = await hasNativeCachedAudioBatch(keys);
+    logDiag('info', 'idle_cache.indexeddb_to_native', { imported, nativeHits: verified.size, total: keys.length });
+  }
+  return imported;
+}
+
 function buildChapterEntry(
   chapter: Chapter,
   ctx: Pick<IdleCacheInput, 'book' | 'characters' | 'clonedVoices' | 'settings'>,
@@ -1185,7 +1225,7 @@ export async function startIdleCacheAsync(input: IdleCacheInput): Promise<Append
 
 /** 跨端恢复已暂停或系统中断的闲时缓存队列 */
 export async function resumeIdleCacheAsync(
-  refresh?: Pick<IdleCacheInput, 'book' | 'characters' | 'clonedVoices' | 'settings'>,
+  refresh?: Pick<IdleCacheInput, 'book' | 'characters' | 'clonedVoices' | 'settings'> & { chapters?: readonly Chapter[] },
 ): Promise<void> {
   const bridge = getNativeIdleCacheBridge();
   if (!bridge) {
@@ -1196,6 +1236,17 @@ export async function resumeIdleCacheAsync(
     throw new Error('请先暂停播放再继续缓存');
   }
   await ensureNativeListeners();
+  if (refresh) {
+    try {
+      const snap = (await bridge.getState()).state;
+      const pending = new Set((snap?.chapters ?? []).filter((c) => c.state !== 'done').map((c) => c.chapterId));
+      const allChapters = refresh.chapters ?? (await listChapters(refresh.book.id));
+      const chapters = pending.size > 0 ? allChapters.filter((c) => pending.has(c.id)) : allChapters;
+      await importIndexedDbAudioToNative({ ...refresh, chapters });
+    } catch {
+      // 同步失败不阻断继续；原生会在 claim 时补
+    }
+  }
   const res = await bridge.resume(
     refresh
       ? {

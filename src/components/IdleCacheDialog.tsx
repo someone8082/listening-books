@@ -186,6 +186,7 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
     try {
       await resumeIdleCacheAsync({
         book: input.book,
+        chapters: input.chapters,
         characters: input.characters,
         clonedVoices: input.clonedVoices,
         settings: input.settings,

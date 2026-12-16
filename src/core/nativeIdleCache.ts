@@ -140,6 +140,13 @@ export interface NativeIdleCacheBridge {
     listener: (state: NativeIdleCacheStateSnapshot | null) => void,
   ): Promise<() => Promise<void> | void>;
   hasCachedAudioBatch(keys: string[]): Promise<Set<string>>;
+  /** 把 IndexedDB 已命中的音频导入原生文件缓存（双缓存交接一致性，防止原生重复合成） */
+  importCachedAudio?(options: {
+    key: string;
+    bookId: string;
+    mimeType: AudioMimeType;
+    base64: string;
+  }): Promise<{ stored?: boolean }>;
   readCachedAudio(key: string): Promise<NativeReadAudioResult>;
   deleteCachedAudio(key: string): Promise<void>;
   clearBookCache(bookId: string): Promise<void>;
@@ -204,6 +211,7 @@ interface CapacitorIdleCachePlugin {
     listenerFunc: (event: { ignoring: boolean }) => void,
   ): Promise<PluginListenerHandle>;
   hasCachedAudioBatch(options: { keys: string[] }): Promise<{ existingKeys: string[] }>;
+  importCachedAudio(options: { key: string; bookId: string; mimeType: AudioMimeType; base64: string }): Promise<{ stored?: boolean }>;
   readCachedAudio(options: { key: string }): Promise<NativeReadAudioResult>;
   deleteCachedAudio(options: { key: string }): Promise<void>;
   clearBookCache(options: { bookId: string }): Promise<void>;
@@ -264,6 +272,7 @@ function createAndroidBridge(): NativeIdleCacheBridge {
       const res = await holder.plugin.hasCachedAudioBatch({ keys });
       return new Set(Array.isArray(res?.existingKeys) ? res.existingKeys : []);
     },
+    importCachedAudio: (options) => holder.plugin.importCachedAudio(options),
     readCachedAudio: (key) => holder.plugin.readCachedAudio({ key }),
     deleteCachedAudio: (key) => holder.plugin.deleteCachedAudio({ key }),
     clearBookCache: (bookId) => holder.plugin.clearBookCache({ bookId }),
