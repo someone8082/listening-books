@@ -53,7 +53,7 @@ import {
   synthesizeSegmentAudio,
   waitForNativeInFlightSegment,
 } from '../src/state/player';
-import { audioBackend } from '../src/core/audioBackend';
+import { AudioPlaybackError, audioBackend } from '../src/core/audioBackend';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Chapter, ClonedVoice } from '../src/types/models';
 import { validWav } from './audioFixtures';
@@ -892,7 +892,7 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     await putCachedAudio({ key, bookId, bytes: badWav, mimeType: 'audio/wav' });
     fake.audioFiles.set(key, { bookId, bytes: goodWav, mimeType: 'audio/wav' });
     const spy = vi.spyOn(audioBackend, 'play')
-      .mockRejectedValueOnce(new Error('音频播放失败，可能是格式不受支持'))
+      .mockRejectedValueOnce(new AudioPlaybackError('decode', '音频解码失败'))
       .mockResolvedValue(undefined);
     playPlayer();
     await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2), { timeout: 5000 });

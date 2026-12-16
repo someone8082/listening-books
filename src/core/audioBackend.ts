@@ -11,11 +11,46 @@ export interface PlayAudioOptions {
   startAtSec?: number;
   /** 起播比例（0–1，基于整段时长），用于合并块内「从某一句中途开始」 */
   startAtFraction?: number;
+  /** 实际收到 HTMLAudioElement `playing` 事件时回调（区别于调用 play() 本身） */
+  onPlaying?: () => void;
 }
 
 export interface AudioBackendSnapshot {
   positionSec: number;
   durationSec: number;
+}
+
+/** 播放失败的明确分类：只有 decode 才允许进入「确认内容损坏」的坏缓存处理路径。 */
+export type AudioPlaybackFailureKind = 'decode' | 'unsupported' | 'interrupted' | 'permission' | 'unknown';
+
+export class AudioPlaybackError extends Error {
+  readonly kind: AudioPlaybackFailureKind;
+  constructor(kind: AudioPlaybackFailureKind, message: string) {
+    super(message);
+    this.name = 'AudioPlaybackError';
+    this.kind = kind;
+  }
+}
+
+function classifyPlayRejection(error: unknown): AudioPlaybackError {
+  if (error instanceof AudioPlaybackError) return error;
+  const name = error instanceof Error ? error.name : '';
+  if (name === 'NotAllowedError') {
+    return new AudioPlaybackError('permission', '音频播放被浏览器拒绝（权限不足或未获得用户手势）');
+  }
+  if (name === 'AbortError') return new AudioPlaybackError('interrupted', '音频播放被中断');
+  if (name === 'NotSupportedError') return new AudioPlaybackError('unsupported', '音频格式不受支持');
+  if (name === 'NotReadableError') return new AudioPlaybackError('unknown', '音频设备或系统读取失败');
+  return new AudioPlaybackError('unknown', error instanceof Error ? error.message : '音频播放失败');
+}
+
+function classifyMediaElementError(element: HTMLAudioElement): AudioPlaybackError {
+  const code = element.error?.code;
+  // MediaError: 1=MEDIA_ERR_ABORTED, 2=MEDIA_ERR_NETWORK, 3=MEDIA_ERR_DECODE, 4=MEDIA_ERR_SRC_NOT_SUPPORTED
+  if (code === 3) return new AudioPlaybackError('decode', '音频解码失败');
+  if (code === 4) return new AudioPlaybackError('unsupported', '音频格式不受支持');
+  if (code === 1) return new AudioPlaybackError('interrupted', '音频播放被中断');
+  return new AudioPlaybackError('unknown', '音频播放失败');
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -82,10 +117,14 @@ export class HtmlAudioBackend {
         let settled = false;
         /** 本次 play 注册的 loadedmetadata 监听（stop / 结算时必须摘除，否则会串味到下一句） */
         let seekListener: (() => void) | null = null;
+        const playingListener = (): void => {
+          options.onPlaying?.();
+        };
 
         function cleanup(): void {
           element.onended = null;
           element.onerror = null;
+          element.removeEventListener('playing', playingListener);
           if (seekListener) {
             element.removeEventListener('loadedmetadata', seekListener);
             seekListener = null;
@@ -105,13 +144,15 @@ export class HtmlAudioBackend {
 
         /** stop() 通过它结算：按「正常结束」返回，让调用方 finally 照常清理 */
         function settleFromStop(): void {
-          settle();
+          // 播放被 stop() 打断不是「自然结束」：用 interrupted 分类让调用方能区分
+          settle(new AudioPlaybackError('interrupted', '音频播放被中断'));
         }
 
         self.pendingResolve = settleFromStop;
 
         element.onended = () => settle();
-        element.onerror = () => settle(new Error('音频播放失败，可能是格式不受支持'));
+        element.onerror = () => settle(classifyMediaElementError(element));
+        element.addEventListener('playing', playingListener, { once: true });
 
         const startAt = options.startAtSec ?? 0;
         const startFraction = options.startAtFraction ?? 0;
@@ -140,7 +181,7 @@ export class HtmlAudioBackend {
         if (needsSeek && element.readyState < 1) element.muted = true;
 
         element.play().catch((error: unknown) => {
-          settle(error instanceof Error ? error : new Error('音频播放被浏览器拒绝'));
+          settle(classifyPlayRejection(error));
         });
       });
     } finally {

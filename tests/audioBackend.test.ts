@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { HtmlAudioBackend } from '../src/core/audioBackend';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AudioPlaybackError, HtmlAudioBackend } from '../src/core/audioBackend';
 
 class FakeAudioElement {
   static instances: FakeAudioElement[] = [];
@@ -12,6 +12,7 @@ class FakeAudioElement {
   paused = true;
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  error: { code: number } | null = null;
   private listeners = new Map<string, () => void>();
 
   constructor() {
@@ -72,7 +73,7 @@ describe('HtmlAudioBackend', () => {
     expect(backend.available).toBe(true);
     backend.stop();
 
-    await expect(promise).resolves.toBeUndefined();
+    await expect(promise).rejects.toMatchObject({ kind: 'interrupted' });
     expect(backend.available).toBe(false);
   });
 
@@ -112,7 +113,7 @@ describe('HtmlAudioBackend', () => {
 
   it('setRate 受 0.5–3.0 夹紧', () => {
     const backend = new HtmlAudioBackend();
-    void backend.play(new Blob(['x']), { rate: 1 });
+    void backend.play(new Blob(['x']), { rate: 1 }).catch(() => {});
     backend.setRate(5);
     expect(FakeAudioElement.instances[0]?.playbackRate).toBe(3);
     backend.setRate(0.2);
@@ -122,7 +123,7 @@ describe('HtmlAudioBackend', () => {
 
   it('seek 夹紧到 0..duration', () => {
     const backend = new HtmlAudioBackend();
-    void backend.play(new Blob(['x']), { rate: 1 });
+    void backend.play(new Blob(['x']), { rate: 1 }).catch(() => {});
     const element = FakeAudioElement.instances[0];
 
     backend.seek(-5);
@@ -139,7 +140,7 @@ describe('HtmlAudioBackend', () => {
     const first = backend.play(new Blob(['a']), { rate: 1, startAtSec: 4 });
     // 元数据还没加载就切句：监听必须被摘掉
     backend.stop();
-    await first;
+    await first.catch(() => {});
 
     const second = backend.play(new Blob(['b']), { rate: 1 });
     const element = FakeAudioElement.instances[0];
@@ -160,12 +161,59 @@ describe('HtmlAudioBackend', () => {
     const first = backend.play(new Blob(['a']), { rate: 1 });
     const second = backend.play(new Blob(['b']), { rate: 1 });
 
-    await first;
+    await first.catch(() => {});
     const element = FakeAudioElement.instances[0];
     expect(element?.src).toBe('blob:2');
     expect(backend.available).toBe(true);
 
     element?.onended?.();
     await second;
+  });
+
+  it('play() 被 NotAllowedError 拒绝时归类为 permission', async () => {
+    const backend = new HtmlAudioBackend();
+    const err = new Error('denied');
+    err.name = 'NotAllowedError';
+    vi.spyOn(FakeAudioElement.prototype, 'play').mockRejectedValueOnce(err);
+    await expect(backend.play(new Blob(['x']), { rate: 1 })).rejects.toMatchObject({ kind: 'permission' });
+  });
+
+  it('play() 被 AbortError 拒绝时归类为 interrupted', async () => {
+    const backend = new HtmlAudioBackend();
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    vi.spyOn(FakeAudioElement.prototype, 'play').mockRejectedValueOnce(err);
+    await expect(backend.play(new Blob(['x']), { rate: 1 })).rejects.toMatchObject({ kind: 'interrupted' });
+  });
+
+  it('onerror 的 MediaError code=3 归类为 decode，code=4 归类为 unsupported', async () => {
+    const backend = new HtmlAudioBackend();
+    const p1 = backend.play(new Blob(['x']), { rate: 1 });
+    const el = FakeAudioElement.instances[0];
+    el.error = { code: 3 };
+    el.onerror?.();
+    await expect(p1).rejects.toMatchObject({ kind: 'decode' });
+
+    const p2 = backend.play(new Blob(['x']), { rate: 1 });
+    const el2 = FakeAudioElement.instances[0];
+    el2.error = { code: 4 };
+    el2.onerror?.();
+    await expect(p2).rejects.toMatchObject({ kind: 'unsupported' });
+  });
+
+  it('自然结束 resolve，并且 onPlaying 只在收到 playing 事件时回调', async () => {
+    const backend = new HtmlAudioBackend();
+    let playing = 0;
+    const p = backend.play(new Blob(['x']), { rate: 1, onPlaying: () => { playing += 1; } });
+    const el = FakeAudioElement.instances[0];
+    expect(playing).toBe(0);
+    el.emit('playing');
+    expect(playing).toBe(1);
+    el.onended?.();
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it('AudioPlaybackError 保留明确 kind', () => {
+    expect(new AudioPlaybackError('decode', 'x').kind).toBe('decode');
   });
 });
