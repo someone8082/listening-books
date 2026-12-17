@@ -46,7 +46,7 @@ export interface BackupVoiceMeta {
   mimeType: ClonedVoice['mimeType'];
   durationSec: number;
   sizeBytes: number;
-  audioDigest: string;
+  audioDigest?: string;
   audioChunkKey: string;
   createdAt: number;
 }
@@ -239,12 +239,12 @@ export function splitClonedVoiceForBackup(voice: ClonedVoice): {
     gender: voice.gender,
     ageGroup: voice.ageGroup,
     tags: [...voice.tags],
-    styleMode: voice.styleMode,
+    ...(voice.styleMode !== undefined ? { styleMode: voice.styleMode } : {}),
     defaultStyle: voice.defaultStyle,
     mimeType: voice.mimeType,
     durationSec: voice.durationSec,
     sizeBytes: voice.sizeBytes,
-    audioDigest,
+    ...(voice.audioDigest !== undefined ? { audioDigest: voice.audioDigest } : {}),
     audioChunkKey,
     createdAt: voice.createdAt,
   };

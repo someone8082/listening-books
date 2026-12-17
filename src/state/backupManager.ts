@@ -578,13 +578,13 @@ async function loadAndVerifyManifestSnapshot(
       gender: vm.gender,
       ageGroup: vm.ageGroup,
       tags: vm.tags,
-      styleMode: vm.styleMode,
+      ...(vm.styleMode !== undefined ? { styleMode: vm.styleMode } : {}),
       defaultStyle: vm.defaultStyle,
       mimeType: vm.mimeType,
       base64Data,
       durationSec: vm.durationSec,
       sizeBytes: vm.sizeBytes,
-      audioDigest: vm.audioDigest,
+      ...(vm.audioDigest !== undefined ? { audioDigest: vm.audioDigest } : {}),
       createdAt: vm.createdAt,
     });
   }
