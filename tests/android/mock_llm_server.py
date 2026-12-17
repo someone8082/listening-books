@@ -45,9 +45,13 @@ STATE = {
 }
 
 
-def tone_wav(voice):
-    """Non-silent tone; frequency varies by voice so narration vs characters differ."""
-    freq = 220 + (sum(voice.encode('utf-8')) % 7) * 70
+def tone_wav(voice, serial=0):
+    """Non-silent tone; frequency varies by voice and request serial.
+
+    The serial term keeps the tone deterministic while making consecutive synthesis
+    requests for the same text/voice distinguishable (forced re-synthesis evidence).
+    """
+    freq = 220 + (sum(voice.encode('utf-8')) % 7) * 70 + (int(serial) % 13) * 40
     rate = 16000
     frames = []
     n = int(rate * 0.3)
@@ -65,10 +69,10 @@ def tone_wav(voice):
 _TONE_CACHE = {}
 
 
-def wav_b64_for(voice):
-    key = voice or 'default'
+def wav_b64_for(voice, serial=0):
+    key = (voice or 'default') + '|' + str(serial)
     if key not in _TONE_CACHE:
-        _TONE_CACHE[key] = base64.b64encode(tone_wav(key)).decode()
+        _TONE_CACHE[key] = base64.b64encode(tone_wav(voice or 'default', serial)).decode()
     return _TONE_CACHE[key]
 
 
@@ -283,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
                 voice = ''
                 try: voice = str((req.get('audio') or {}).get('voice', ''))[:80]
                 except Exception: pass
-                self._send(200, json.dumps({"choices": [{"message": {"audio": {"data": wav_b64_for(voice)}}}]}))
+                self._send(200, json.dumps({"choices": [{"message": {"audio": {"data": wav_b64_for(voice, entry['id'].lstrip('r'))}}}]}))
             elif scen == 'empty':
                 self._send(200, json.dumps({"choices": [{"message": {"content": ""}}]}))
             elif scen == 'truncated':
