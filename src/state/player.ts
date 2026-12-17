@@ -36,7 +36,7 @@ import {
 } from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
-import { deleteNativeCachedAudio, getNativeIdleCacheBridge } from '../core/nativeIdleCache';
+import { deleteNativeCachedAudioStrict, getNativeIdleCacheBridge } from '../core/nativeIdleCache';
 import {
   coalesceLines,
   lineAtRatio,
@@ -740,7 +740,7 @@ async function playSegmentWithAudio(
     try {
       // 只清已确认坏的单侧记录，绝不能用 deleteCachedAudio（会连另一侧有效副本一起删）
       if (failedSource === 'indexeddb') await deleteIndexedDbCachedAudioOnly(key);
-      else await deleteNativeCachedAudio(key);
+      else await deleteNativeCachedAudioStrict(key);
     } catch (cleanupError) {
       logDiag('warn', 'player.cache.cleanup_failed', {
         cacheKey: shortKey,

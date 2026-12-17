@@ -356,14 +356,25 @@ export async function hasNativeCachedAudioBatch(keys: string[]): Promise<Set<str
   }
 }
 
+/**
+ * 尽力清理单条原生音频缓存（供明确允许静默降级的维护路径使用）。
+ * 需要感知删除失败并记录诊断的调用方（如播放器坏缓存回退清理）请使用 {@link deleteNativeCachedAudioStrict}。
+ */
 export async function deleteNativeCachedAudio(key: string): Promise<void> {
   const bridge = getNativeIdleCacheBridge();
   if (!bridge) return;
   try {
     await bridge.deleteCachedAudio(key);
   } catch {
-    // 忽略单个清理失败
+    // 尽力清理路径忽略单个删除失败
   }
+}
+
+/** 严格删除单条原生音频缓存：底层桥接异常向上抛出，供播放器记录 player.cache.cleanup_failed */
+export async function deleteNativeCachedAudioStrict(key: string): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge) return;
+  await bridge.deleteCachedAudio(key);
 }
 
 export async function clearNativeBookAudioCache(bookId: string): Promise<void> {
