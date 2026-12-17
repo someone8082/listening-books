@@ -52,6 +52,7 @@ import {
   type AnnotationHostBackupSurface,
   type InMemoryEncryptedBackupTestHandle,
 } from '../src/core/nativeBackup';
+import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
 import {
   acknowledgeCurrentStateAndUnfreeze,
   backupStatusStore,
@@ -1656,5 +1657,61 @@ describe('M0-3 恢复失败且回滚失败后的再次恢复保护（D08-35 ~ D0
     expect(nextBackup.committed).toBe(true);
     expect(nextBackup.generation?.generation).toBe(3);
     expect(v1Digest).not.toBe(v2Digest);
+  });
+
+  it('D08-37b：旧恢复记录 superseded 更新失败不得静默忽略，必须记录诊断并保留原库快照与冻结保护状态', async () => {
+    clearDiagnostics();
+    await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1
+
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '第一章-v2' });
+    const v2Digest = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+    await runEncryptedBackupNow('character_binding', { fullRefresh: true }); // v2
+
+    // 先制造一次双重失败使 op1 留在 pending(rollback_failed)
+    injectRestoreFailurePhaseOnceForTest('verify_mismatch');
+    const origReadPre = backupHandle.bridge.readPreRestoreSnapshot.bind(backupHandle.bridge);
+    let rc = 0;
+    backupHandle.bridge.readPreRestoreSnapshot = async () => {
+      rc += 1;
+      if (rc === 2) throw new Error('模拟回滚失败');
+      return origReadPre();
+    };
+    try {
+      await expect(restoreFromBackupGeneration(1)).rejects.toThrow(/自动回滚原书库失败/);
+    } finally {
+      backupHandle.bridge.readPreRestoreSnapshot = origReadPre;
+    }
+
+    // 注入：在结清旧记录 phase='superseded' 时原生写盘失败
+    const origUpdateOp = backupHandle.bridge.updateOperationStatus.bind(backupHandle.bridge);
+    backupHandle.bridge.updateOperationStatus = async (opId, status, emptyIntent, phase) => {
+      if (phase === 'superseded') {
+        throw new Error('模拟旧恢复记录 superseded 写盘失败');
+      }
+      return origUpdateOp(opId, status, emptyIntent, phase);
+    };
+
+    try {
+      const retryRes = await restoreFromBackupGeneration(2);
+      expect(retryRes.generation).toBe(2);
+      expect(retryRes.contentDigest).toBe(v2Digest);
+    } finally {
+      backupHandle.bridge.updateOperationStatus = origUpdateOp;
+    }
+
+    // 断言：数据库已正确恢复为 v2，但绝不静默吞错：
+    // 1) 记录了 backup.restore.superseded_update_failed 与 backup.restore.superseded_cleanup_incomplete 诊断
+    // 2) pre-restore.enc 未被清理
+    // 3) 自动备份继续保持冻结且状态栏携带明确原因
+    expect(await computeSnapshotContentDigest(await exportBackupDbSnapshot())).toBe(v2Digest);
+    const diags = getDiagnostics();
+    expect(diags.some((d) => d.event === 'backup.restore.superseded_update_failed')).toBe(true);
+    expect(diags.some((d) => d.event === 'backup.restore.superseded_cleanup_incomplete')).toBe(true);
+    expect(backupHandle.getPreRestoreRaw()).not.toBeNull();
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect(backupStatusStore.get().autoBackupFrozen).toBe(true);
+    expect(backupStatusStore.get().freezeReason).toMatch(/旧恢复记录未能结清/);
   });
 });

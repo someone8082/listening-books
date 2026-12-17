@@ -1507,19 +1507,54 @@ export async function restoreFromBackupGeneration(
         targetSnapshot.books.length === 0 && targetSnapshot.clonedVoices.length === 0,
         'committed',
       );
+      const failedSuperseded: Array<{ opId: string; error: string }> = [];
       for (const prior of unresolvedPriorRestores) {
         if (prior.opId !== opId) {
-          await bridge
-            .updateOperationStatus(prior.opId, 'aborted', undefined, 'superseded')
-            .catch(() => {});
+          try {
+            await bridge.updateOperationStatus(prior.opId, 'aborted', undefined, 'superseded');
+          } catch (supersededErr) {
+            const errMsg = supersededErr instanceof Error ? supersededErr.message : String(supersededErr);
+            failedSuperseded.push({ opId: prior.opId, error: errMsg });
+            logDiag('warn', 'backup.restore.superseded_update_failed', {
+              opId,
+              priorOpId: prior.opId,
+              error: errMsg,
+            });
+          }
         }
       }
-      if (preRestoreSaved) {
-        await bridge.clearPreRestoreSnapshot().catch(() => {});
+      if (failedSuperseded.length > 0) {
+        const cleanupFreezeMsg = `数据已恢复，但有 ${failedSuperseded.length} 条旧恢复记录未能结清，已保留原库恢复前快照并冻结自动备份，重启后将重新对账`;
+        autoBackupFrozen = true;
+        freezeReason = cleanupFreezeMsg;
+        recoveryPromptStore.set(null);
+        backupStatusStore.set((prev) => ({
+          ...prev,
+          autoBackupFrozen: true,
+          freezeReason: cleanupFreezeMsg,
+          lastError: cleanupFreezeMsg,
+        }));
+        logDiag('warn', 'backup.restore.superseded_cleanup_incomplete', {
+          opId,
+          failedCount: failedSuperseded.length,
+          preRestorePreserved: preRestoreSaved,
+        });
+        runtimeHooks.notify?.(cleanupFreezeMsg, 'error');
+      } else {
+        if (preRestoreSaved) {
+          try {
+            await bridge.clearPreRestoreSnapshot();
+          } catch (clearErr) {
+            logDiag('warn', 'backup.pre_restore.clear_failed', {
+              opId,
+              error: clearErr instanceof Error ? clearErr.message : String(clearErr),
+            });
+          }
+        }
+        autoBackupFrozen = false;
+        freezeReason = null;
+        recoveryPromptStore.set(null);
       }
-      autoBackupFrozen = false;
-      freezeReason = null;
-      recoveryPromptStore.set(null);
       invalidateIncrementalCache();
       lastSyncedGeneration = targetGen;
 
