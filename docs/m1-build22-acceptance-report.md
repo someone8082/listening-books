@@ -71,3 +71,5 @@ Build 22：GitHub Actions run [`50046546444`](https://github.com/someone8082/lis
 - 本报告所在提交：docs: record Build 22 M1 acceptance and remediation report
 
 `feat/aooguu-clone` 现领先 origin 3 个本地提交，**未推送**（按要求等本地审核）。
+
+> 后续：上述 3 个提交已推送并构建 Build 23。复测与真实 API 验收见 [m1-build23-acceptance-report.md](m1-build23-acceptance-report.md)。
