@@ -52,6 +52,15 @@ import {
   restoreLocalBackup,
   retryRestoreSettings,
 } from '../core/backup';
+import {
+  backupStatusStore,
+  refreshBackupStatus,
+  restoreFromBackupGeneration,
+  runEncryptedBackupNow,
+  verifyBackupGeneration,
+  type BackupStatusView,
+} from '../state/backupManager';
+import type { BackupGenerationMeta } from '../core/nativeBackup';
 import { ConfirmDialog } from '../components/Overlay';
 import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
 import {
@@ -114,9 +123,36 @@ const STORE_LABELS: Record<StoreStat['name'], string> = {
 };
 
 function formatKb(bytes: number): string {
+  if (bytes <= 0) return '0 KB';
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
+
+function formatBackupTime(ms: number | null): string {
+  if (!ms) return '尚未备份';
+  const d = new Date(ms);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  );
+}
+
+const BACKUP_REASON_LABEL: Record<string, string> = {
+  manual: '手动备份',
+  import_book: '导入小说',
+  voice_changed: '音色变更',
+  character_binding: '角色配音变更',
+  ai_annotation: 'AI 解析',
+  ai_annotation_batch: 'AI 批量解析',
+  ai_background_batch: '后台 AI 解析',
+  ai_background_finish: '后台 AI 完成',
+  reading_progress: '阅读进度',
+  delete_book: '删除书籍',
+  delete_voice: '删除音色',
+  clear_library: '清空书库',
+  auto: '自动保护',
+};
 
 export function SettingsPage() {
   const settings = useAppStore((state) => state.settings);
@@ -142,6 +178,8 @@ export function SettingsPage() {
   const [pendingSettingsRetry, setPendingSettingsRetryView] = useState(
     pendingSettingsRetryStore.get,
   );
+  const [backupStatus, setBackupStatus] = useState<BackupStatusView>(backupStatusStore.get);
+  const [pendingNativeRestoreGen, setPendingNativeRestoreGen] = useState<BackupGenerationMeta | null>(null);
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
@@ -150,6 +188,13 @@ export function SettingsPage() {
     const sync = (): void => setPendingSettingsRetryView(pendingSettingsRetryStore.get());
     const unsub = pendingSettingsRetryStore.subscribe(sync);
     sync();
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    const sync = (): void => setBackupStatus(backupStatusStore.get());
+    const unsub = backupStatusStore.subscribe(sync);
+    void refreshBackupStatus();
     return unsub;
   }, []);
 
@@ -300,6 +345,55 @@ export function SettingsPage() {
       showToast('设置已单独恢复成功', 'success');
     } catch (error) {
       showToast(error instanceof Error ? error.message : '重试恢复设置失败', 'error');
+    }
+  };
+
+  const handleManualNativeBackup = async (): Promise<void> => {
+    try {
+      const res = await runEncryptedBackupNow('manual', { fullRefresh: true, bypassFreeze: true });
+      if (res.committed && res.generation) {
+        showToast(
+          `已加密备份 v${res.generation.generation}（${res.generation.summary.bookCount} 书 · ${res.generation.summary.clonedVoiceCount} 音色）`,
+          'success',
+        );
+      } else {
+        showToast('当前无可写入或备份暂不可用', 'info');
+      }
+      await loadStats();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '立即备份失败', 'error');
+    }
+  };
+
+  const handleVerifyNativeBackup = async (): Promise<void> => {
+    try {
+      const report = await verifyBackupGeneration();
+      if (report.valid) {
+        showToast(
+          `备份 v${report.generation} 校验通过（已验证 ${report.verifiedChunks ?? 0} 个加密分片）`,
+          'success',
+        );
+      } else {
+        showToast(report.error || `备份 v${report.generation} 校验未通过`, 'error');
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '验证备份失败', 'error');
+    }
+  };
+
+  const confirmRestoreNativeGeneration = async (): Promise<void> => {
+    const target = pendingNativeRestoreGen;
+    setPendingNativeRestoreGen(null);
+    if (!target) return;
+    try {
+      const result = await restoreFromBackupGeneration(target.generation);
+      await loadStats();
+      showToast(
+        `已恢复至版本 v${result.generation}（${result.summary.bookCount} 本书、${result.summary.clonedVoiceCount} 个音色）`,
+        'success',
+      );
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '恢复历史版本失败', 'error');
     }
   };
 
@@ -1332,18 +1426,148 @@ export function SettingsPage() {
           </button>
         </section>
 
-        {/* 4.5 数据备份与恢复 */}
-        <section class="settings-card">
+        {/* 4.5 数据保护与恢复 */}
+        <section class="settings-card" data-testid="data-protection-section">
           <div class="settings-card__head">
             <div>
-              <h2 class="settings-card__title">数据备份与恢复</h2>
+              <h2 class="settings-card__title">数据保护与恢复</h2>
               <p class="settings-card__sub">
-                导出/恢复书架、角色绑定、克隆音色库与偏好设置（不含可重新合成的音频缓存）
+                Android Keystore + AES-GCM 本地自动加密备份（独立于 WebView），不含 API Key 与音频缓存
               </p>
             </div>
+            <span
+              class={`chip${
+                !backupStatus.available
+                  ? ''
+                  : !backupStatus.keystoreHealthy || backupStatus.autoBackupFrozen
+                    ? ' chip--warn'
+                    : ' chip--accent'
+              }`}
+            >
+              {!backupStatus.available
+                ? '仅 Android 端启用'
+                : !backupStatus.keystoreHealthy
+                  ? '密钥异常'
+                  : backupStatus.autoBackupFrozen
+                    ? '保护已冻结'
+                    : '自动加密保护中'}
+            </span>
           </div>
 
           <div class="field-stack">
+            {backupStatus.available ? (
+              <>
+                <div class="stat-grid">
+                  <div class="stat-cell">
+                    <span class="stat-cell__num">
+                      {backupStatus.generations[0]?.summary.bookCount ?? 0}
+                    </span>
+                    <span class="stat-cell__label">已保护书籍</span>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-cell__num">
+                      {backupStatus.generations[0]?.summary.chapterCount ?? 0}
+                    </span>
+                    <span class="stat-cell__label">已保护章节</span>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-cell__num">
+                      {backupStatus.generations[0]?.summary.clonedVoiceCount ?? 0}
+                    </span>
+                    <span class="stat-cell__label">克隆音色</span>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-cell__num">{formatKb(backupStatus.storageBytes)}</span>
+                    <span class="stat-cell__label">本地备份占用</span>
+                  </div>
+                </div>
+
+                <div class="backup-meta-line">
+                  <span>最近保护时间：{formatBackupTime(backupStatus.lastBackupAt)}</span>
+                  <span>保留版本：{backupStatus.generations.length} 个（不可变加密分片）</span>
+                </div>
+
+                {!backupStatus.keystoreHealthy || backupStatus.autoBackupFrozen || backupStatus.lastError ? (
+                  <div class="cooldown-banner" role="alert">
+                    <span>
+                      {backupStatus.freezeReason ||
+                        backupStatus.lastError ||
+                        '加密密钥状态异常，已保留现有历史备份文件，不会覆盖。'}
+                    </span>
+                  </div>
+                ) : null}
+
+                {backupStatus.lastVerifyReport ? (
+                  <p class="field__hint" style={{ margin: 0 }}>
+                    上次验证（v{backupStatus.lastVerifyReport.generation}）：
+                    {backupStatus.lastVerifyReport.valid
+                      ? `完整通过（${backupStatus.lastVerifyReport.verifiedChunks ?? 0} 个加密分片）`
+                      : `失败（${backupStatus.lastVerifyReport.error || '分片校验异常'}）`}
+                  </p>
+                ) : null}
+
+                <div class="pill-row">
+                  <button
+                    type="button"
+                    class="btn btn--primary"
+                    disabled={backupStatus.busy || !backupStatus.keystoreHealthy}
+                    onClick={() => void handleManualNativeBackup()}
+                  >
+                    {backupStatus.busy ? '处理中…' : '立即备份'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn--ghost"
+                    disabled={backupStatus.busy || backupStatus.generations.length === 0}
+                    onClick={() => void handleVerifyNativeBackup()}
+                  >
+                    验证备份
+                  </button>
+                </div>
+
+                {backupStatus.generations.length > 0 ? (
+                  <div class="field">
+                    <span class="field__label">最近可恢复的历史版本（保留最近 ≥ 2 版）</span>
+                    <div class="backup-version-list">
+                      {backupStatus.generations.slice(0, 3).map((gen) => (
+                        <div key={gen.generation} class="backup-version-item">
+                          <div class="backup-version-item__info">
+                            <strong>
+                              版本 v{gen.generation} · {formatBackupTime(gen.createdAt)}
+                            </strong>
+                            <span class="field__hint">
+                              {gen.summary.bookCount} 本书 · {gen.summary.chapterCount} 章 ·{' '}
+                              {gen.summary.clonedVoiceCount} 个音色 ·{' '}
+                              {BACKUP_REASON_LABEL[gen.reason] ?? gen.reason}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            class="btn btn--ghost btn--sm"
+                            disabled={backupStatus.busy}
+                            onClick={() => setPendingNativeRestoreGen(gen)}
+                          >
+                            恢复历史版本
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p class="field__hint" style={{ margin: 0 }}>
+                    尚无本地加密快照；导入书籍或点击「立即备份」后会自动生成。
+                  </p>
+                )}
+
+                <hr class="backup-divider" />
+              </>
+            ) : (
+              <p class="field__hint" style={{ margin: 0 }}>
+                当前运行在 Web 浏览器环境，Android 原生自动加密备份仅在 Android App 中启用；下方仍可使用口令加密导出/导入完整备份文件。
+              </p>
+            )}
+
+            <span class="field__label">导出用户口令加密备份 / 跨设备迁移</span>
             <label class="check-row">
               <input
                 type="checkbox"
@@ -1367,20 +1591,20 @@ export function SettingsPage() {
               </label>
             ) : (
               <p class="field__hint">
-                默认不导出 API Key；恢复不含 Key 的备份时，会保留本机已填写的 Key。
+                默认不导出 API Key；若需换机或重装迁移，建议勾选并设置口令加密导出。
               </p>
             )}
 
             <div class="pill-row">
               <button
                 type="button"
-                class="btn btn--primary btn--sm"
+                class="btn btn--primary"
                 disabled={backupBusy}
                 onClick={() => void exportBackup()}
               >
-                {backupBusy ? '处理中…' : backupIncludeKeys ? '导出加密备份' : '导出备份'}
+                {backupBusy ? '处理中…' : backupIncludeKeys ? '导出用户口令加密备份' : '导出备份文件'}
               </button>
-              <label class="btn btn--ghost btn--sm" style={{ cursor: 'pointer' }}>
+              <label class="btn btn--ghost" style={{ cursor: 'pointer' }}>
                 从备份文件恢复
                 <input
                   type="file"
@@ -1504,6 +1728,22 @@ export function SettingsPage() {
           onCancel={() => setPendingDelete(null)}
         >
           该克隆参考音频将从本机移除；绑定该音色的角色后续会自动回退到默认或预置音色。
+        </ConfirmDialog>
+      ) : null}
+
+      {pendingNativeRestoreGen ? (
+        <ConfirmDialog
+          title={`恢复至历史备份 v${pendingNativeRestoreGen.generation}？`}
+          confirmText="确认恢复"
+          onConfirm={() => void confirmRestoreNativeGeneration()}
+          onCancel={() => setPendingNativeRestoreGen(null)}
+        >
+          将把本地书架、章节正文、角色绑定与克隆音色精确恢复到{' '}
+          {formatBackupTime(pendingNativeRestoreGen.createdAt)}（
+          {pendingNativeRestoreGen.summary.bookCount} 本书 ·{' '}
+          {pendingNativeRestoreGen.summary.chapterCount} 章 ·{' '}
+          {pendingNativeRestoreGen.summary.clonedVoiceCount} 个音色）。恢复前会自动保存当前状态快照；
+          本机设置与 API Key 保持不变。
         </ConfirmDialog>
       ) : null}
     </>

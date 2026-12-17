@@ -10,6 +10,7 @@ import { SettingsPage } from './pages/SettingsPage';
 import { TabBar, type TabKey } from './components/TabBar';
 import { FloatingPlayer } from './components/FloatingPlayer';
 import { ToastHost } from './components/Overlay';
+import { RecoveryPromptModal } from './components/RecoveryPromptModal';
 import { MoonIcon, SunIcon } from './components/icons';
 import { openBook, refreshBooks, toggleTheme, useAppStore } from './state/store';
 import {
@@ -144,6 +145,7 @@ export function App() {
       <FloatingPlayer hidden={tab === 'player'} onOpen={() => setTab('player')} />
 
       <TabBar active={tab} onChange={setTab} />
+      <RecoveryPromptModal />
       <ToastHost />
     </div>
   );

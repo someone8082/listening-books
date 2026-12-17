@@ -2707,3 +2707,112 @@ body {
     height: 52px;
   }
 }
+
+/* ================================================================
+ * 数据保护与异常恢复（Batch 4.2）
+ * ================================================================ */
+
+.chip--warn {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 42%, var(--border-hairline));
+}
+
+.backup-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+}
+
+.backup-version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.backup-version-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.backup-version-item__info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--fs-ui);
+  color: var(--text-primary);
+}
+
+.backup-version-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.backup-version-pick.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.backup-divider {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 4px 0;
+}
+
+.recovery-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: var(--fs-ui);
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.recovery-detail-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
+.recovery-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recovery-issue-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--fs-meta);
+  color: var(--warning);
+  line-height: 1.5;
+}
