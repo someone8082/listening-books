@@ -53,6 +53,7 @@ import {
   type InMemoryEncryptedBackupTestHandle,
 } from '../src/core/nativeBackup';
 import {
+  acknowledgeCurrentStateAndUnfreeze,
   backupStatusStore,
   checkStartupRecovery,
   flushPendingAutoBackup,
@@ -69,6 +70,7 @@ import {
   restoreFromBackupGeneration,
   runEncryptedBackupNow,
   runTrackedBookDeletion,
+  setBeforeCommitHookForTest,
   setStaleCacheGenerationForTest,
   verifyBackupGeneration,
   waitForBackupIdle,
@@ -1145,5 +1147,359 @@ describe('Batch 4.2.1 推送前数据安全整改回归（D08-15 ~ D08-26）', (
       });
       resetDbCacheForTest();
     }
+  });
+});
+
+describe('Batch 4.2.2 数据安全最终防线回归（D08-27 ~ D08-34）', () => {
+  it('D08-27：后台解析期间整本 A 书意外消失 → 真实 AnnotationHost 连续提交均被原生防覆盖拦截，不淘汰包含 A 的完整版本', async () => {
+    // 1) 前台建立包含 A + B 两本书的完整备份 v1 & v2
+    await seedStandardLibrary(3); // book-main (A)
+    const bookB = makeSyntheticBook('book-b', '书籍B', 4, 'v-2');
+    await saveBookWithChapters(bookB.book, bookB.chapters, bookB.characters);
+    const fullSnapBefore = await exportBackupDbSnapshot();
+    const fullDigest = await computeSnapshotContentDigest(fullSnapBefore);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1 (A+B)
+    const chB0 = (await listChapters('book-b'))[0];
+    await putChapter({ ...chB0, title: '书籍B-第1章-已解析' });
+    await runEncryptedBackupNow('ai_annotation', { fullRefresh: true }); // v2 (A+B)
+    const fullDigestV2 = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+
+    // 2) 模拟 IndexedDB 意外丢失 book-main(A)，而 book-b(B) 仍内部完整
+    await deleteBook('book-main');
+    expect((await inspectDatabaseIntegrity()).status).toBe('healthy');
+
+    // 3) 构造严格遵循 AnnotationWorker.java 协议的同步后台宿主（委托到真实加密存储）
+    //    注意：此处故意模拟原生层提交校验（先将待写分片同步给底层，commitGeneration 在原生层拒绝 UNEXPECTED_DATA_LOSS）
+    const backing = backupHandle.bridge;
+    const preStatus = await backing.getStatus();
+    const pendingChunks: Array<{ category: 'books' | 'voices' | 'progress'; key: string; text: string; sha: string }> = [];
+    let reportedBgError: string | null = null;
+    const prevManifestV2 = await backing.readGenerationManifest(2);
+    const prevBookIds = new Set(prevManifestV2.books.map((b) => b.bookId));
+
+    const hostSurface: AnnotationHostBackupSurface = {
+      isRestoreInProgress: () => false,
+      getRestoreEpoch: () => preStatus.restoreEpoch,
+      backupGetStatus: () =>
+        JSON.stringify({
+          ...preStatus,
+          lastError: reportedBgError ?? preStatus.lastError,
+        }),
+      backupHasChunks: () => JSON.stringify({ ok: true, existingKeys: [] }),
+      backupPutChunk: (category, key, text, sha) => {
+        pendingChunks.push({
+          category: category as 'books' | 'voices' | 'progress',
+          key,
+          text,
+          sha,
+        });
+        return JSON.stringify({ ok: true, sha256: sha, sizeBytes: text.length });
+      },
+      backupCommitGeneration: (manifestJson) => {
+        const parsed = JSON.parse(manifestJson) as { books: Array<{ bookId: string }> };
+        const nextIds = new Set(parsed.books.map((b) => b.bookId));
+        for (const id of prevBookIds) {
+          if (!nextIds.has(id)) {
+            return JSON.stringify({
+              ok: false,
+              code: 'UNEXPECTED_DATA_LOSS',
+              error: `原生防覆盖保护：检测到书籍 ${id} 意外消失（无正常删除或恢复记录），已拒绝覆盖历史备份`,
+            });
+          }
+        }
+        return JSON.stringify({ ok: false, error: 'unexpected_pass' });
+      },
+      backupSetEmptyLibraryIntent: () => JSON.stringify({ ok: true }),
+      backupReportFailure: (detail) => {
+        reportedBgError = detail;
+      },
+    };
+
+    registerNativeBackupBridgeForTest(createAnnotationHostBridge(hostSurface));
+    // 后台解析 B 连续触发 3 次自动备份（含模拟 WorkManager 重启后全新 WebView 进程）：全部被拦截，绝不产出新世代淘汰 A+B！
+    await putChapter({ ...chB0, title: '书籍B-后台第0轮' });
+    notifyAiChapterAnnotated('book-b');
+    const bg0 = await flushPendingAutoBackup('ai_background_batch');
+    expect(bg0.committed).toBe(false);
+    expect(bg0.skippedReason).toBe('unexpected_missing_protected');
+    expect(isAutoBackupFrozen()).toBe(true);
+
+    // 同进程第二次触发：直接被本地冻结态拦截
+    await putChapter({ ...chB0, title: '书籍B-后台第1轮' });
+    notifyAiChapterAnnotated('book-b');
+    const bg1 = await flushPendingAutoBackup('ai_background_batch');
+    expect(bg1.committed).toBe(false);
+    expect(bg1.skippedReason).toBe('auto_backup_frozen');
+
+    // 模拟 WorkManager 重启全新的后台 WebView（内存冻结标志清空）：仍被原生 commitGeneration 拦截！
+    resetBackupManagerForTest();
+    await putChapter({ ...chB0, title: '书籍B-后台第2轮' });
+    notifyAiChapterAnnotated('book-b');
+    const bg2 = await flushPendingAutoBackup('ai_background_batch');
+    expect(bg2.committed).toBe(false);
+    expect(bg2.skippedReason).toBe('unexpected_missing_protected');
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect(reportedBgError).toContain('book-main');
+
+    // 切回完整桥接：原生 v1 & v2 仍完好，且可完整恢复 A + B 两本书
+    registerNativeBackupBridgeForTest(backing);
+    const listed = await backing.listGenerations();
+    expect(listed.generations.map((g) => g.generation)).toEqual([2, 1]);
+    await clearAllStores();
+    const restored = await restoreFromBackupGeneration(2);
+    expect(restored.contentDigest).toBe(fullDigestV2);
+    expect((await listBooks()).map((b) => b.id).sort()).toEqual(['book-b', 'book-main']);
+    expect(fullDigest).not.toBe('');
+  });
+
+  it('D08-28：冻结后点击「立即备份」不得静默解除保护；仅独立显式确认基线才允许解除冻结', async () => {
+    await seedStandardLibrary(3);
+    const bookB = makeSyntheticBook('book-b', '书籍B', 2, 'v-2');
+    await saveBookWithChapters(bookB.book, bookB.chapters, bookB.characters);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1 (A+B)
+
+    // 模拟 book-b 意外消失，触发冻结
+    await deleteBook('book-b');
+    const prompt = await checkStartupRecovery();
+    expect(prompt).not.toBeNull();
+    expect(isAutoBackupFrozen()).toBe(true);
+
+    // 模拟用户在设置页点击普通「立即备份」（与 SettingsPage.tsx 完全一致的调用）
+    const manualRes = await runEncryptedBackupNow('manual', { fullRefresh: true });
+    expect(manualRes.committed).toBe(false);
+    expect(manualRes.skippedReason).toBe('auto_backup_frozen');
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect((await backupHandle.bridge.listGenerations()).generations).toHaveLength(1);
+
+    // 即使在未预冻结情况下，普通「立即备份」也会被缺失保护拦截，不会覆盖历史备份
+    resetBackupManagerForTest();
+    const manualDirect = await runEncryptedBackupNow('manual', { fullRefresh: true });
+    expect(manualDirect.committed).toBe(false);
+    expect(manualDirect.skippedReason).toBe('unexpected_missing_protected');
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect((await backupHandle.bridge.listGenerations()).generations).toHaveLength(1);
+
+    // 只有在独立显式确认流程中调用 acknowledgeCurrentStateAndUnfreeze()，才允许以当前健康书库建立新基线并解冻
+    const ackRes = await acknowledgeCurrentStateAndUnfreeze();
+    expect(ackRes.committed).toBe(true);
+    expect(ackRes.generation?.generation).toBe(2);
+    expect(isAutoBackupFrozen()).toBe(false);
+    // 且 v1 (A+B) 仍保留在双版本历史中
+    expect((await verifyBackupGeneration(1)).valid).toBe(true);
+  });
+
+  it('D08-29：恢复落盘后校验失败且回滚再次失败 → 保留 pending(rollback_failed)、恢复前快照及冻结状态，启动继续对账', async () => {
+    await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1
+
+    // 当前库新增一本书，确保恢复前快照会被保存
+    const curBook = makeSyntheticBook('book-current', '当前新增书', 2, 'v-2');
+    await saveBookWithChapters(curBook.book, curBook.chapters, curBook.characters);
+
+    // 注入双重失败：1) restoreExactSnapshot 后摘要校验失败；2) 回滚读取恢复前快照时再次失败
+    injectRestoreFailurePhaseOnceForTest('verify_mismatch');
+    // savePreRestoreSnapshot 写后回读会先读一次（通过），真正回滚时 readPreRestoreSnapshot 才会失败
+    const origReadPre = backupHandle.bridge.readPreRestoreSnapshot.bind(backupHandle.bridge);
+    let preReadCount = 0;
+    backupHandle.bridge.readPreRestoreSnapshot = async () => {
+      preReadCount += 1;
+      if (preReadCount >= 2) {
+        throw new Error('模拟回滚读取恢复前快照失败（磁盘 I/O 错误）');
+      }
+      return origReadPre();
+    };
+
+    try {
+      await expect(restoreFromBackupGeneration(1)).rejects.toThrow(/自动回滚原书库失败/);
+    } finally {
+      backupHandle.bridge.readPreRestoreSnapshot = origReadPre;
+    }
+
+    // 关键断言 1：操作日志绝不能标为 rolled_back，必须保持 pending + phase=rollback_failed！
+    const opLog = await backupHandle.bridge.getOperationLog();
+    const restoreOp = opLog.operations.find((o) => o.type === 'restore_generation');
+    expect(restoreOp?.status).toBe('pending');
+    expect(restoreOp?.phase).toBe('rollback_failed');
+
+    // 关键断言 2：恢复前快照必须完整保留、自动备份必须冻结、用户恢复提示必须弹出
+    expect(backupHandle.getPreRestoreRaw()).not.toBeNull();
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect(recoveryPromptStore.get()).not.toBeNull();
+
+    // 关键断言 3：模拟数据被污染导致与目标和原库摘要均不一致，下次启动对账仍冻结并提示恢复
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '半损坏残留状态' });
+    const startupPrompt = await checkStartupRecovery();
+    expect(startupPrompt).not.toBeNull();
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect(backupHandle.getPreRestoreRaw()).not.toBeNull();
+  });
+
+  it('D08-30：删除 A 中断后 A、B 全部消失 → 启动对账绝不认定正常清空，必须冻结并提示异常恢复', async () => {
+    await seedStandardLibrary(3); // book-main (A)
+    const bookB = makeSyntheticBook('book-b', '书籍B', 3, 'v-2');
+    await saveBookWithChapters(bookB.book, bookB.chapters, bookB.characters);
+    const fullDigest = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1 (A+B)
+
+    // 模拟用户仅请求删除 book-main(A)，写入 pending 操作记录（含操作前集合 A+B），但中途应用崩溃且 IndexedDB 整库损坏清空！
+    await backupHandle.bridge.recordOperation('op-del-a-crash', 'delete_book', 'book-main', {
+      preBookIds: ['book-main', 'book-b'],
+      preVoiceIds: ['v-1', 'v-2', 'v-3'],
+    });
+    await clearAllStores(); // A、B 与全部音色均消失
+
+    const prompt = await checkStartupRecovery();
+    expect(prompt).not.toBeNull();
+    expect(isAutoBackupFrozen()).toBe(true);
+    expect(prompt?.issues.some((i) => i.includes('book-b'))).toBe(true);
+
+    // 关键断言：emptyLibraryIntent 绝不能被设为 true，删除操作绝不能被标为 committed！
+    const status = await backupHandle.bridge.getStatus();
+    expect(status.emptyLibraryIntent).toBe(false);
+    const op = (await backupHandle.bridge.getOperationLog()).operations.find(
+      (o) => o.opId === 'op-del-a-crash',
+    );
+    expect(op?.status).toBe('pending');
+
+    // 用户确认恢复后，A 与 B 完整找回
+    const restored = await restoreFromBackupGeneration(1);
+    expect(restored.contentDigest).toBe(fullDigest);
+    expect((await listBooks()).map((b) => b.id).sort()).toEqual(['book-b', 'book-main']);
+  });
+
+  it('D08-31：删除对账时数据库读取异常（read_error）→ 绝不标记正常删除或主动清空', async () => {
+    await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true });
+
+    await backupHandle.bridge.recordOperation('op-del-readerr', 'delete_book', 'book-main', {
+      preBookIds: ['book-main'],
+      preVoiceIds: ['v-1', 'v-2', 'v-3'],
+    });
+
+    const origIndexedDb = globalThis.indexedDB;
+    resetDbCacheForTest();
+    Object.defineProperty(globalThis, 'indexedDB', {
+      value: {
+        open: () => {
+          throw new Error('IndexedDB read_error during delete reconcile');
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const prompt = await checkStartupRecovery();
+      expect(prompt?.anomalyKind).toBe('read_error');
+      expect(isAutoBackupFrozen()).toBe(true);
+
+      const status = await backupHandle.bridge.getStatus();
+      expect(status.emptyLibraryIntent).toBe(false);
+      const op = (await backupHandle.bridge.getOperationLog()).operations.find(
+        (o) => o.opId === 'op-del-readerr',
+      );
+      expect(op?.status).toBe('pending');
+    } finally {
+      Object.defineProperty(globalThis, 'indexedDB', {
+        value: origIndexedDb,
+        configurable: true,
+        writable: true,
+      });
+      resetDbCacheForTest();
+    }
+  });
+
+  it('D08-32：后台备份计算期间前台完成恢复 → 原生 restoreEpoch 屏障拒绝旧备份提交并丢弃过期缓存', async () => {
+    await seedStandardLibrary(3);
+    const { digest: v1Digest } = { digest: await computeSnapshotContentDigest(await exportBackupDbSnapshot()) };
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1
+
+    // 制造变更，准备启动后台备份
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '旧状态未提交内容' });
+
+    // 在后台完成清单构建、准备 commitGeneration 前，模拟前台执行并完成了一次完整恢复（推进原生 restoreEpoch）
+    setBeforeCommitHookForTest(async () => {
+      await backupHandle.bridge.beginRestore();
+      await backupHandle.bridge.endRestore();
+    });
+
+    const bgRes = await runEncryptedBackupNow('ai_background_batch', { fullRefresh: true });
+    expect(bgRes.committed).toBe(false);
+    expect(bgRes.skippedReason).toBe('restore_epoch_changed');
+
+    // 原生备份中绝不应出现被拒绝的旧世代 v2
+    const listed = await backupHandle.bridge.listGenerations();
+    expect(listed.generations).toHaveLength(1);
+    expect(listed.generations[0].generation).toBe(1);
+    expect(listed.generations[0].contentDigest).toBe(v1Digest);
+  });
+
+  it('D08-33：v2 分片损坏且索引丢失，重扫区分最高已分配世代与最新可恢复世代后创建 v3 成功，且 v1 仍可恢复', async () => {
+    const { digest: v1Digest } = await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1
+
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '第一章-v2' });
+    await runEncryptedBackupNow('character_binding', { fullRefresh: true }); // v2
+
+    // 破坏 v2 独有的章节分片 + 破坏 index.enc
+    const m2 = await backupHandle.bridge.readGenerationManifest(2);
+    backupHandle.corruptChunk('books', m2.books[0].chapters[0].key, true);
+    backupHandle.corruptIndex();
+
+    const listed = await backupHandle.bridge.listGenerations();
+    expect(listed.rescanned).toBe(true);
+    expect(listed.latestAllocatedGeneration).toBe(2);
+    expect(listed.latestRecoverableGeneration).toBe(1);
+    expect(listed.generations.map((g) => g.generation)).toEqual([1]);
+
+    // 继续产生新内容并备份：应一次成功生成 v3，不陷入 STALE_GENERATION 死循环
+    await putChapter({ ...ch0, title: '第一章-v3' });
+    const v3Res = await runEncryptedBackupNow('character_binding', { fullRefresh: true });
+    expect(v3Res.committed).toBe(true);
+    expect(v3Res.generation?.generation).toBe(3);
+
+    expect((await verifyBackupGeneration(3)).valid).toBe(true);
+    expect((await verifyBackupGeneration(1)).valid).toBe(true);
+
+    // 验证 v1 仍可完整恢复
+    await clearAllStores();
+    const restoredV1 = await restoreFromBackupGeneration(1);
+    expect(restoredV1.contentDigest).toBe(v1Digest);
+  });
+
+  it('D08-34：用户主动从 A+B 恢复至只有 A 的旧版本 → 后续正常备份成功且不误报 B 意外丢失，但 A 若意外消失仍会拦截', async () => {
+    // v1：仅包含 book-main (A)
+    await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1 (A)
+
+    // v2：新增 book-b (A+B)
+    const bookB = makeSyntheticBook('book-b', '书籍B', 2, 'v-2');
+    await saveBookWithChapters(bookB.book, bookB.chapters, bookB.characters);
+    await runEncryptedBackupNow('import_book', { fullRefresh: true }); // v2 (A+B)
+
+    // 用户主动恢复到只有 A 的 v1
+    const restored = await restoreFromBackupGeneration(1);
+    expect(restored.generation).toBe(1);
+    expect((await listBooks()).map((b) => b.id)).toEqual(['book-main']);
+
+    // 恢复后对 A 进行正常编辑并触发自动/手动备份：必须成功生成 v3，绝不误报 book-b 意外丢失！
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '恢复A后的正常更新' });
+    const afterRestoreBackup = await runEncryptedBackupNow('character_binding', { fullRefresh: true });
+    expect(afterRestoreBackup.committed).toBe(true);
+    expect(afterRestoreBackup.generation?.generation).toBe(3);
+    expect(isAutoBackupFrozen()).toBe(false);
+
+    // 启动自检同样不会误报 book-b 丢失
+    const startupPrompt = await checkStartupRecovery();
+    expect(startupPrompt).toBeNull();
+
+    // 但如果之后 book-main (A) 意外消失（无删除记录），仍然必须拦截冻结！
+    await deleteBook('book-main');
+    const guardRes = await runEncryptedBackupNow('auto');
+    expect(guardRes.committed).toBe(false);
+    expect(isAutoBackupFrozen()).toBe(true);
   });
 });

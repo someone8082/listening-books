@@ -130,18 +130,22 @@ jobs:
         working-directory: android
         run: |
           python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET, sys
+          import glob, os, xml.etree.ElementTree as ET, sys
           files = glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
           total = failures = errors = skipped = 0
+          backup_tests = 0
           for f in files:
               r = ET.parse(f).getroot()
-              total += int(r.get('tests', 0))
+              t = int(r.get('tests', 0))
+              total += t
               failures += int(r.get('failures', 0))
               errors += int(r.get('errors', 0))
               skipped += int(r.get('skipped', 0))
-          print(f"robolectric tests={total} failures={failures} errors={errors} skipped={skipped} files={len(files)}")
-          if len(files) == 0 or total < 19 or skipped != 0 or failures != 0 or errors != 0:
-              print("::error::Android 单测不足 19 条或存在跳过/失败")
+              if 'BackupStoreRobolectricTest' in os.path.basename(f):
+                  backup_tests += t
+          print(f"robolectric tests={total} backup_tests={backup_tests} failures={failures} errors={errors} skipped={skipped} files={len(files)}")
+          if len(files) == 0 or total < 25 or backup_tests < 15 or skipped != 0 or failures != 0 or errors != 0:
+              print("::error::Android 单测总数不足 25 条、BackupStoreRobolectricTest 不足 15 条或存在跳过/失败")
               sys.exit(1)
           PY
 
