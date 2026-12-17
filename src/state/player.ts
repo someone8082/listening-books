@@ -8,6 +8,7 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import type {
+  AudioCacheEntry,
   Chapter,
   CloneSceneMode,
   ClonedVoice,
@@ -30,11 +31,13 @@ import {
   getAlternateCachedAudioSource,
   getCachedAudio,
   getCachedAudioWithSource,
-  putCachedAudio,
+  isValidAudioBytes,
+  putCachedAudioIfCurrent,
   type CachedAudioHit,
   type CachedAudioSource,
 } from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
+import { validateAudioBlobPlayable } from '../core/audioBackend';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
 import { deleteNativeCachedAudioStrict, getNativeIdleCacheBridge } from '../core/nativeIdleCache';
 import {
@@ -205,6 +208,37 @@ let audioLineActive = false;
 let systemFallback = false;
 /** 当前正在播放的合并段上下文（供 skipBy 按段边界精确结算） */
 let activePlayback: { segments: LineSegment[]; segmentIndex: number } | null = null;
+
+/** Cache-key write generations prevent older normal work from overwriting forced corrections. */
+const cacheWriteEpoch = new Map<string, number>();
+
+function readCacheWriteEpoch(key: string): number {
+  return cacheWriteEpoch.get(key) ?? 0;
+}
+
+function advanceCacheWriteEpoch(key: string): number {
+  const epoch = readCacheWriteEpoch(key) + 1;
+  cacheWriteEpoch.set(key, epoch);
+  return epoch;
+}
+
+function ephemeralAudioEntry(key: string, bookId: string, audio: SynthResult): AudioCacheEntry {
+  const blob = audioBlob(audio.bytes, audio.mimeType);
+  return {
+    key,
+    bookId,
+    mimeType: audio.mimeType,
+    blob,
+    sizeBytes: audio.bytes.byteLength,
+    createdAt: Date.now(),
+  };
+}
+
+function audioBlob(bytes: Uint8Array, mimeType: SynthResult['mimeType']): Blob {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy.buffer as ArrayBuffer], { type: mimeType });
+}
 
 // --- 阅读进度落盘（节流 1s，暂停 / 章末立即 flush） ---
 
@@ -588,6 +622,7 @@ async function playSegmentWithAudio(
 ): Promise<void> {
   const multi = segment.lines.length > 1;
   const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
+  const writeEpoch = readCacheWriteEpoch(key);
 
   const hit = await getCachedAudioWithSource(key);
   let entry = hit?.entry;
@@ -605,13 +640,35 @@ async function playSegmentWithAudio(
     const result = await requestSegmentSynthesis(key, plan, segment, aborter.signal, {
       onRateLimitCooldown: (waitSec, attempt) => startRealtimeCooldown(waitSec, attempt),
     });
-    entry = await putCachedAudio({
-      key,
-      bookId: plan.bookId || 'unknown',
-      bytes: result.bytes,
-      mimeType: result.mimeType,
-    });
-    cacheSource = 'indexeddb';
+    if (readCacheWriteEpoch(key) === writeEpoch) {
+      entry = await putCachedAudioIfCurrent({
+        key,
+        bookId: plan.bookId || 'unknown',
+        bytes: result.bytes,
+        mimeType: result.mimeType,
+  }, () => readCacheWriteEpoch(key) === writeEpoch && !aborter.signal.aborted);
+      if (entry) cacheSource = 'indexeddb';
+      else {
+        const latest = await getCachedAudioWithSource(key);
+        if (latest) {
+          entry = latest.entry;
+          cacheSource = latest.source;
+        } else {
+          entry = ephemeralAudioEntry(key, plan.bookId || 'unknown', result);
+          cacheSource = undefined;
+        }
+      }
+    } else {
+      // 此请求早于强制重合成，优先播放更正后的 IDB 版本且绝不回写旧结果。
+      const latest = await getCachedAudioWithSource(key);
+      if (latest) {
+        entry = latest.entry;
+        cacheSource = latest.source;
+      } else {
+        entry = ephemeralAudioEntry(key, plan.bookId || 'unknown', result);
+        cacheSource = undefined;
+      }
+    }
   }
   if (aborter.signal.aborted) return;
 
@@ -809,6 +866,7 @@ function schedulePrefetch(fromLineIndex: number): void {
   for (const [key, job] of wanted) {
     if (prefetchTasks.has(key)) continue;
     const controller = new AbortController();
+    const writeEpoch = readCacheWriteEpoch(key);
     prefetchTasks.set(key, controller);
 
     void (async () => {
@@ -819,12 +877,14 @@ function schedulePrefetch(fromLineIndex: number): void {
         const result = await requestSegmentSynthesis(key, job.plan, job.segment, controller.signal, {
           priority: 'prefetch',
         });
-        await putCachedAudio({
-          key,
-          bookId: job.plan.bookId || 'unknown',
-          bytes: result.bytes,
-          mimeType: result.mimeType,
-        });
+        if (readCacheWriteEpoch(key) === writeEpoch) {
+          await putCachedAudioIfCurrent({
+            key,
+            bookId: job.plan.bookId || 'unknown',
+            bytes: result.bytes,
+            mimeType: result.mimeType,
+          }, () => readCacheWriteEpoch(key) === writeEpoch && !controller.signal.aborted);
+        }
       } catch {
         // 预取失败不影响当前播放
       } finally {
@@ -865,6 +925,7 @@ export async function cacheSegmentAudio(
 ) {
   const multi = segment.lines.length > 1;
   const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
+  const writeEpoch = readCacheWriteEpoch(key);
 
   signal.throwIfAborted();
   const hit = await getCachedAudio(key);
@@ -880,13 +941,88 @@ export async function cacheSegmentAudio(
     priority: 'batch',
   });
   signal.throwIfAborted();
-  await putCachedAudio({
+  if (readCacheWriteEpoch(key) !== writeEpoch) {
+    const latest = await getCachedAudio(key);
+    signal.throwIfAborted();
+    return latest ? { entry: latest, cached: true as const } : { audio: result, cached: false as const };
+  }
+  const entry = await putCachedAudioIfCurrent({
     key,
     bookId: plan.bookId || 'unknown',
     bytes: result.bytes,
     mimeType: result.mimeType,
-  });
+  }, () => readCacheWriteEpoch(key) === writeEpoch && !signal.aborted);
+  if (!entry) {
+    const latest = await getCachedAudio(key);
+    signal.throwIfAborted();
+    return latest ? { entry: latest, cached: true as const } : { audio: result, cached: false as const };
+  }
   return { audio: result, cached: false as const };
+}
+
+/**
+ * 强制为单句重新合成，供逐句试听与「保存并重新合成」使用。
+ *
+ * 该路径有意不经过普通缓存命中、原生在途交接或 SynthesisHub：用户明确要求
+ * 即使正常 cache key 已存在，也要产生一次新的在线请求。有效响应先校验格式，
+ * 再按模式决定是否覆盖同一个单句缓存键；preview 永远不写缓存。
+ */
+export async function forceSynthesizeLineAudio(
+  line: ScriptLine,
+  options: {
+    cacheMode?: 'preview' | 'replace';
+    signal?: AbortSignal;
+    settings?: MimoSettings;
+  } = {},
+): Promise<{
+  key: string;
+  bytes: Uint8Array;
+  mimeType: 'audio/wav' | 'audio/mpeg';
+  cacheUpdated: boolean;
+}> {
+  const plan = voiceResolver(line);
+  const mode = engineToMode(plan.engine);
+  if (!mode) throw new Error('当前离线音色无法强制合成音频');
+
+  const key = cacheKeyFor(plan, line);
+  const cacheMode = options.cacheMode ?? 'preview';
+  // Advance before awaiting the network so normal playback/prefetch/export writes
+  // that are already in flight cannot commit their stale response afterwards.
+  const writeEpoch = cacheMode === 'replace' ? advanceCacheWriteEpoch(key) : readCacheWriteEpoch(key);
+  const result = await synthesizeLine(plan, line, options.signal ?? new AbortController().signal, {
+    priority: 'preview',
+    settings: options.settings,
+  });
+  if (!isValidAudioBytes(result.bytes, result.mimeType)) {
+    throw new Error('MiMo 返回了无效音频，原缓存未替换');
+  }
+  if (options.signal?.aborted) throw new Error('请求已取消，原缓存未替换');
+  await validateAudioBlobPlayable(audioBlob(result.bytes, result.mimeType), { signal: options.signal });
+  if (options.signal?.aborted) throw new Error('请求已取消，原缓存未替换');
+
+  if (cacheMode === 'preview') {
+    return { key, bytes: result.bytes, mimeType: result.mimeType, cacheUpdated: false };
+  }
+
+  const entry = await putCachedAudioIfCurrent({
+    key,
+    bookId: plan.bookId || 'unknown',
+    bytes: result.bytes,
+    mimeType: result.mimeType,
+  }, () => readCacheWriteEpoch(key) === writeEpoch && !options.signal?.aborted, options.signal);
+  if (!entry) throw new Error('该句音频已被更新或请求已取消，未覆盖缓存');
+  try {
+    // IDB 已成功写入后再清理同键原生副本，避免原生旧副本遮蔽新结果；
+    // 清理失败只告警，不能把已经成功替换的前台缓存判成失败。
+    await deleteNativeCachedAudioStrict(key);
+  } catch (cleanupError) {
+    logDiag('warn', 'player.cache.cleanup_failed', {
+      cacheKey: key.slice(0, 8),
+      source: 'native',
+      errorKind: cleanupError instanceof Error ? cleanupError.name : 'unknown',
+    });
+  }
+  return { key, bytes: result.bytes, mimeType: result.mimeType, cacheUpdated: true };
 }
 
 /** 句内进度跳转（仅音频模式，ratio ∈ [0,1]） */

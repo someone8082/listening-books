@@ -67,6 +67,20 @@ describe('coalesceLines 合并规则', () => {
     ]);
   });
 
+  it('人工确认过清空语气的行仍独占一段', () => {
+    const lines = [
+      line(0, '旁白一。'),
+      line(1, '旁白二。', { manualDirecting: true }),
+      line(2, '旁白三。'),
+    ];
+    const segs = coalesceLines(lines, constKey, { maxChars: 240 });
+    expect(segs.map((s) => [s.startIndex, s.endIndex])).toEqual([
+      [0, 0],
+      [1, 1],
+      [2, 2],
+    ]);
+  });
+
   it('合并键为空的行（离线/不可合并）各自成段', () => {
     const lines = [line(0, '甲。'), line(1, '乙。')];
     const segs = coalesceLines(lines, () => '', { maxChars: 240 });

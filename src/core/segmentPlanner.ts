@@ -93,6 +93,7 @@ export function coalesceLines(
       !line.styleTag &&
       !line.inlineTag &&
       !line.directingHint &&
+      !line.manualDirecting &&
       !line.skip &&
       line.text.trim().length > 0;
     const len = line.text.length;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AudioPlaybackError, HtmlAudioBackend } from '../src/core/audioBackend';
+import { AudioPlaybackError, HtmlAudioBackend, validateAudioBlobPlayable } from '../src/core/audioBackend';
 
 class FakeAudioElement {
   static instances: FakeAudioElement[] = [];
@@ -10,6 +10,7 @@ class FakeAudioElement {
   readyState = 0;
   duration = 10;
   paused = true;
+  playCalls = 0;
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
   error: { code: number } | null = null;
@@ -20,6 +21,7 @@ class FakeAudioElement {
   }
 
   play(): Promise<void> {
+    this.playCalls += 1;
     this.paused = false;
     return Promise.resolve();
   }
@@ -66,6 +68,38 @@ afterEach(() => {
 });
 
 describe('HtmlAudioBackend', () => {
+  it('用 detached media 元素完成 canplay 预检且不启动播放', async () => {
+    const promise = validateAudioBlobPlayable(new Blob(['valid-audio']), { timeoutMs: 100 });
+    const element = FakeAudioElement.instances[FakeAudioElement.instances.length - 1];
+    expect(element).toBeDefined();
+    expect(element?.paused).toBe(true);
+    element?.emit('canplay');
+    await expect(promise).resolves.toBeUndefined();
+    expect(element?.paused).toBe(true);
+    expect(element?.playCalls).toBe(0);
+  });
+
+  it('detached media 元素报告解码错误时拒绝预检', async () => {
+    const promise = validateAudioBlobPlayable(new Blob(['bad-audio']), { timeoutMs: 100 });
+    const element = FakeAudioElement.instances[FakeAudioElement.instances.length - 1];
+    if (element) {
+      element.error = { code: 3 };
+      element.emit('error');
+    }
+    await expect(promise).rejects.toMatchObject({ kind: 'decode' });
+  });
+
+  it('canplay 未到达时在限定时间内失败并清理 detached 元素与 Blob URL', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    const promise = validateAudioBlobPlayable(new Blob(['slow-audio']), { timeoutMs: 5 });
+    const element = FakeAudioElement.instances[FakeAudioElement.instances.length - 1];
+
+    await expect(promise).rejects.toMatchObject({ kind: 'unknown' });
+    expect(element?.paused).toBe(true);
+    expect(element?.src).toBe('');
+    expect(revoke).toHaveBeenCalledWith('blob:mock');
+  });
+
   it('stop() 会结束挂起的 play()，不会让调用方 finally 永久卡住', async () => {
     const backend = new HtmlAudioBackend();
     const promise = backend.play(new Blob(['x']), { rate: 1 });

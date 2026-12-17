@@ -20,6 +20,12 @@ export interface AudioBackendSnapshot {
   durationSec: number;
 }
 
+export interface AudioPreflightOptions {
+  /** 有界等待 `canplay`；默认 10 秒。 */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 /** 播放失败的明确分类：只有 decode 才允许进入「确认内容损坏」的坏缓存处理路径。 */
 export type AudioPlaybackFailureKind = 'decode' | 'unsupported' | 'interrupted' | 'permission' | 'unknown';
 
@@ -237,6 +243,82 @@ export class HtmlAudioBackend {
     URL.revokeObjectURL(this.objectUrl);
     this.objectUrl = null;
   }
+}
+
+/**
+ * 在独立、静音且不调用 play() 的 HTMLAudioElement 上做可播放预检。
+ * 只监听 canplay/error，不触碰共享的 active playback element，因此不会打断当前句。
+ */
+export function validateAudioBlobPlayable(
+  blob: Blob,
+  options: AudioPreflightOptions = {},
+): Promise<void> {
+  if (!blob || blob.size === 0) return Promise.reject(new AudioPlaybackError('decode', '音频内容为空'));
+  if (options.signal?.aborted) {
+    return Promise.reject(new AudioPlaybackError('interrupted', '音频预检已取消'));
+  }
+  if (typeof Audio === 'undefined') {
+    return Promise.reject(new AudioPlaybackError('unsupported', '当前环境不支持音频可播放预检'));
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const element = new Audio();
+    element.preload = 'auto';
+    element.muted = true;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let url: string | null = null;
+
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      element.removeEventListener('canplay', onCanPlay);
+      element.removeEventListener('error', onError);
+      options.signal?.removeEventListener('abort', onAbort);
+      element.pause();
+      element.removeAttribute('src');
+      element.load();
+      if (url) {
+        URL.revokeObjectURL(url);
+        url = null;
+      }
+    };
+
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve();
+    };
+
+    const onCanPlay = (): void => finish();
+    const onError = (): void => finish(classifyMediaElementError(element));
+    const onAbort = (): void =>
+      finish(new AudioPlaybackError('interrupted', '音频预检已取消'));
+
+    element.addEventListener('canplay', onCanPlay, { once: true });
+    element.addEventListener('error', onError, { once: true });
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(
+      () => finish(new AudioPlaybackError('unknown', '等待音频可播放状态超时')),
+      Math.max(1, options.timeoutMs ?? 10_000),
+    );
+
+    try {
+      url = URL.createObjectURL(blob);
+      element.src = url;
+      element.load();
+    } catch (error) {
+      finish(
+        error instanceof Error
+          ? error
+          : new AudioPlaybackError('unknown', '无法读取待验证音频'),
+      );
+    }
+  });
 }
 
 export const audioBackend = new HtmlAudioBackend();

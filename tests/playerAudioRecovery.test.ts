@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearBookAudioCache, getCachedAudio, putCachedAudio, type CachedAudioHit } from '../src/core/audioCache';
 import * as audioCache from '../src/core/audioCache';
 import { AudioPlaybackError, audioBackend } from '../src/core/audioBackend';
+import * as audioBackendCore from '../src/core/audioBackend';
 import { makeCharacterProfile, makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
 import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
 import {
@@ -11,6 +12,7 @@ import {
 } from '../src/core/nativeIdleCache';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Chapter } from '../src/types/models';
+import * as playerActions from '../src/state/player';
 import {
   computeSegmentCacheKey,
   loadChapter,
@@ -20,6 +22,7 @@ import {
   playerEngine,
   setVoiceResolver,
 } from '../src/state/player';
+import { mimoTtsClient } from '../src/core/mimoTts';
 import { validWav } from './audioFixtures';
 
 const bookId = 'player-recovery-book';
@@ -83,6 +86,31 @@ const resolver2 = (line: (typeof chTwo.lines)[number]) =>
 function segKey(): string {
   const { segments, plans } = planChapterSegments(ch1.lines, resolver);
   return computeSegmentCacheKey(plans[segments[0].startIndex], segments[0]);
+}
+
+type ForceLineAudioOptions = {
+  cacheMode: 'preview' | 'replace';
+  signal?: AbortSignal;
+};
+
+type ForceLineAudio = (
+  line: (typeof ch1.lines)[number],
+  options: ForceLineAudioOptions,
+) => Promise<{ key: string; bytes: Uint8Array; mimeType: 'audio/wav' | 'audio/mpeg'; cacheUpdated: boolean }>;
+
+function getForceLineAudio(): ForceLineAudio {
+  return (playerActions as unknown as { forceSynthesizeLineAudio: ForceLineAudio }).forceSynthesizeLineAudio;
+}
+
+function mimoAudio(bytes: Uint8Array) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return {
+    bytes,
+    mimeType: 'audio/wav' as const,
+    blob: new Blob([copy.buffer as ArrayBuffer], { type: 'audio/wav' }),
+    model: 'test-model',
+  };
 }
 
 beforeEach(async () => {
@@ -443,3 +471,112 @@ describe('播放失败分类与异步回退取消（Batch 4.1.2 P1）', () => {
     expect(getDiagnostics().map((e) => e.event)).not.toContain('player.cache.cleanup_failed');
   });
 });
+
+describe('逐句强制合成与缓存替换', () => {
+  it('即使正常缓存键已有旧音频，也发起新请求并替换为有效新音频', async () => {
+    const key = segKey();
+    const oldBytes = validWav(16);
+    const newBytes = validWav(16);
+    newBytes[44] = 9;
+    await putCachedAudio({ key, bookId, bytes: oldBytes, mimeType: 'audio/wav' });
+    const validate = vi.spyOn(audioBackendCore, 'validateAudioBlobPlayable').mockResolvedValue(undefined);
+    const synthesize = vi.spyOn(mimoTtsClient, 'synthesize').mockResolvedValue(mimoAudio(newBytes));
+    const getInFlightCacheKey = vi.fn().mockResolvedValue({ cacheKey: key });
+    const deleteCachedAudio = vi.fn(async (nativeKey: string) => {
+      expect(nativeKey).toBe(key);
+      const committed = await getCachedAudio(key);
+      expect([...new Uint8Array(await committed!.blob.arrayBuffer())]).toEqual([...newBytes]);
+    });
+    registerNativeIdleCacheBridgeForTest({ getInFlightCacheKey, deleteCachedAudio } as unknown as NativeIdleCacheBridge);
+
+    const result = await getForceLineAudio()(ch1.lines[0], { cacheMode: 'replace' });
+
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect(getInFlightCacheKey).not.toHaveBeenCalled();
+    expect(deleteCachedAudio).toHaveBeenCalledTimes(1);
+    expect(synthesize.mock.calls[0]?.[0]).toMatchObject({ text: ch1.lines[0].text, priority: 'preview' });
+    expect(result).toMatchObject({ key, cacheUpdated: true });
+    expect([...new Uint8Array(await (await getCachedAudio(key))!.blob.arrayBuffer())]).toEqual([...newBytes]);
+  });
+
+  it('模型返回非法音频时拒绝替换并保留原缓存', async () => {
+    const key = segKey();
+    const oldBytes = validWav(16);
+    await putCachedAudio({ key, bookId, bytes: oldBytes, mimeType: 'audio/wav' });
+    vi.spyOn(mimoTtsClient, 'synthesize').mockResolvedValue(mimoAudio(new Uint8Array([1, 2, 3])));
+
+    await expect(getForceLineAudio()(ch1.lines[0], { cacheMode: 'replace' })).rejects.toThrow(/音频/);
+
+    expect([...new Uint8Array(await (await getCachedAudio(key))!.blob.arrayBuffer())]).toEqual([...oldBytes]);
+  });
+
+  it('强制试听绕过旧缓存但不覆盖缓存', async () => {
+    const key = segKey();
+    const oldBytes = validWav(16);
+    const previewBytes = validWav(16);
+    previewBytes[44] = 11;
+    await putCachedAudio({ key, bookId, bytes: oldBytes, mimeType: 'audio/wav' });
+    vi.spyOn(audioBackendCore, 'validateAudioBlobPlayable').mockResolvedValue(undefined);
+    const synthesize = vi.spyOn(mimoTtsClient, 'synthesize').mockResolvedValue(mimoAudio(previewBytes));
+
+    const result = await getForceLineAudio()(ch1.lines[0], { cacheMode: 'preview' });
+
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    expect(result.cacheUpdated).toBe(false);
+    expect([...result.bytes]).toEqual([...previewBytes]);
+    expect([...new Uint8Array(await (await getCachedAudio(key))!.blob.arrayBuffer())]).toEqual([...oldBytes]);
+  });
+
+  it('同一正常键已有前台合成在途时，强制重合成仍独立发起请求', async () => {
+    let resolvePlayback!: (value: ReturnType<typeof mimoAudio>) => void;
+    const playbackPending = new Promise<ReturnType<typeof mimoAudio>>((resolve) => {
+      resolvePlayback = resolve;
+    });
+    const freshBytes = validWav(16);
+    freshBytes[44] = 13;
+    const synthesize = vi
+      .spyOn(mimoTtsClient, 'synthesize')
+      .mockReturnValueOnce(playbackPending)
+      .mockResolvedValueOnce(mimoAudio(freshBytes));
+    vi.spyOn(audioBackendCore, 'validateAudioBlobPlayable').mockResolvedValue(undefined);
+    const playSpy = vi.spyOn(audioBackend, 'play').mockResolvedValue(undefined);
+
+    playPlayer();
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(1));
+    const result = await getForceLineAudio()(ch1.lines[0], { cacheMode: 'replace' });
+
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    expect(result.cacheUpdated).toBe(true);
+    expect([...new Uint8Array(await (await getCachedAudio(segKey()))!.blob.arrayBuffer())]).toEqual([...freshBytes]);
+
+    resolvePlayback(mimoAudio(oldPlaybackBytes()));
+    await vi.waitFor(() => expect(playSpy).toHaveBeenCalled(), { timeout: 3000 });
+    expect([...new Uint8Array(await (await getCachedAudio(segKey()))!.blob.arrayBuffer())]).toEqual([...freshBytes]);
+    expect([...new Uint8Array(await playSpy.mock.calls[0]![0].arrayBuffer())]).toEqual([...freshBytes]);
+    pausePlayer();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect([...new Uint8Array(await (await getCachedAudio(segKey()))!.blob.arrayBuffer())]).toEqual([...freshBytes]);
+  });
+
+  it('真实媒体预检失败时保留原缓存', async () => {
+    const key = segKey();
+    const oldBytes = validWav(16);
+    await putCachedAudio({ key, bookId, bytes: oldBytes, mimeType: 'audio/wav' });
+    vi.spyOn(mimoTtsClient, 'synthesize').mockResolvedValue(mimoAudio(validWav(16)));
+    vi.spyOn(audioBackendCore, 'validateAudioBlobPlayable').mockRejectedValue(
+      new AudioPlaybackError('decode', 'detached media decode failed'),
+    );
+
+    await expect(getForceLineAudio()(ch1.lines[0], { cacheMode: 'replace' })).rejects.toMatchObject({
+      kind: 'decode',
+    });
+
+    expect([...new Uint8Array(await (await getCachedAudio(key))!.blob.arrayBuffer())]).toEqual([...oldBytes]);
+  });
+});
+
+function oldPlaybackBytes(): Uint8Array {
+  return validWav(16);
+}

@@ -207,14 +207,25 @@ export async function deleteIndexedDbCachedAudioOnly(key: string): Promise<void>
   });
 }
 
-export async function putCachedAudio(params: {
+export interface PutCachedAudioParams {
   key: string;
   bookId: string;
   bytes: Uint8Array;
   mimeType: AudioMimeType;
-}): Promise<AudioCacheEntry> {
+}
+
+async function writeCachedAudio(
+  params: PutCachedAudioParams,
+  shouldWrite?: () => boolean,
+  signal?: AbortSignal,
+): Promise<AudioCacheEntry | undefined> {
   const db = await openDb();
-  const blob = new Blob([new Uint8Array(params.bytes)], { type: params.mimeType });
+  // openDb yields; recheck after it resolves and immediately before creating the IDB transaction
+  // so stale normal synthesis cannot queue a write behind a newer forced replacement.
+  if (signal?.aborted || (shouldWrite && !shouldWrite())) return undefined;
+  const copy = new Uint8Array(params.bytes.byteLength);
+  copy.set(params.bytes);
+  const blob = new Blob([copy.buffer], { type: params.mimeType });
   const entry: AudioCacheEntry = {
     key: params.key,
     bookId: params.bookId,
@@ -224,12 +235,46 @@ export async function putCachedAudio(params: {
     createdAt: Date.now(),
   };
   const tx = db.transaction('audioCache', 'readwrite');
+  const abortTransaction = (): void => {
+    try {
+      tx.abort();
+    } catch {
+      // Transaction may have already completed; completion is the commit point.
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      abortTransaction();
+      return undefined;
+    }
+    signal.addEventListener('abort', abortTransaction, { once: true });
+  }
   tx.objectStore('audioCache').put(entry);
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('写入音频缓存失败'));
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('写入音频缓存失败'));
+      tx.onabort = () => reject(tx.error ?? new Error('音频缓存写入已取消'));
+    });
+  } finally {
+    signal?.removeEventListener('abort', abortTransaction);
+  }
   return entry;
+}
+
+export async function putCachedAudio(params: PutCachedAudioParams): Promise<AudioCacheEntry> {
+  const entry = await writeCachedAudio(params);
+  if (!entry) throw new Error('音频缓存写入未执行');
+  return entry;
+}
+
+/** 条件写缓存：若异步等待期间 cache key 已被强制更新，则不写入旧结果。 */
+export async function putCachedAudioIfCurrent(
+  params: PutCachedAudioParams,
+  shouldWrite: () => boolean,
+  signal?: AbortSignal,
+): Promise<AudioCacheEntry | undefined> {
+  return writeCachedAudio(params, shouldWrite, signal);
 }
 
 export async function deleteCachedAudio(key: string): Promise<void> {
