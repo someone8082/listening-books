@@ -14,7 +14,7 @@
   三个 APK 已下载并核对 SHA-256、版本 19 / 1.0.19-mocktest。
 - **精简回归 R01–R04 PASS**（R01–R03 三音色交接+离线 24 句；R04 坏记录回退后继续到 12/12）。
   R05/R06 仅单测覆盖；R07 部分（R01 diag 验证 requested/started/ended 各24）；R08 未执行。
-- **P0 数据丢失专项：D01 PASS；D02/D03 重放未复现（部分）。D04–D08 未执行 / D08 blocked（备份未实现）。**
+- **P0 数据丢失专项：D01 PASS；D02/D03 重放未复现（部分）；D04（不执行飞行模式）复现 IndexedDB 整库损坏。D05–D08 未执行 / D08 blocked（备份未实现）。**
 - **⚠️ 本轮 Build 19 期间第三次复现 IndexedDB 整库损坏**（`B10-X-repro-20261217-1230/`）：
   Build 19 的 R02 两次「离线 24/24 成功后调 export_diag（点设置 tab）」都触发模拟器宿主异常退出；第二次重启后
   `Corruption: missing start of fragmented record(2)` → 书架 0 本。**根因未定，不能算已修；最高危继续挂起。**
@@ -116,6 +116,7 @@
 | D01 干净 AVD 空闲强停对照 | **PASS** | `build19/D01-clean-idle-forcestop/`：before/after 全相同 counts books1 chapters200 characters3 clonedVoices3 audioCache166、bookFields/charNames/ch0text 同；intact=true |
 | D02 干净 AVD 完整重放第二次丢库序列 | **未复现（部分）** | `build19/D02-clean-replay-loss/`：清缓存→prefetch2→前台播至12/12自动暂停（idb23/native0/total23）→飞行→cold start→离线12/12（total23未变），**数据仍在、无 corruption**。之后 export_diag 又致设备 offline → 本轮止。 |
 | D03 主 AVD 完整重放第二次丢库序列 | **未复现（部分）** | `build19/D03-main-replay-loss/`：同序列：前台播至12/12自动暂停 idb23/native0/total23 → 飞行→cold start→离线12/12（19.8s，total23未变）→ 无 corruption。之后 export_diag 又致设备 offline（同族）。 |
+| D04 不执行飞行模式，其余一致 | **REPRODUCED** | `build19/D04-no-airplane/`：清缓存→prefetch2→前台12/12自动暂停(idb23/native0/total23)→**不飞行**→am force-stop→am start → 书架0本/idb0；logcat 13:11:05.607 `Corruption: missing start of fragmented record(2)`（④次）。 |
 | D04 不执行飞行模式，其余一致 | 未执行 | 同上 |
 | D05 关闭预取，其余一致 | 未执行 | 同上 |
 | D06 仅使用原生缓存 | 未执行 | 同上 |
@@ -138,6 +139,7 @@
      logcat `12-17 12:30:59.995`：`[ERROR:backing_store.cc(195)] ... Corruption: missing start of fragmented record(2)` →
      `bucket_context.cc(1072)` → `backing_store.cc(1500) IndexedDB recovering from a corrupted (and deleted) database.`
 - 同签名（missing start of fragmented record(2)）与 Build17/Build18 两次一致；**第三次**。
+- **第 4 次（D04 不执行飞行模式，13:11:05.607）**：同一序列去掉飞行模式后重放同样复现（`build19/D04-no-airplane/logcat-corruption-lines.txt`）。→ 飞行模式不是必要条件；根因未知、待隔离。
 - 之后已重导 testbook_C_200ch + AI 解析 200/200 + 3 克隆 + preset 音色，继续 R03/R04、D01/D02。
 - 推断/待证：Build19 的两次 host exit 均发生在 `export_diag` 的「点设置标签」瞬间（与 Build18 E1/E2 的「点本书标签」同族）；
   每次退出后重启的数据库完整性不一：第1次完好，第2次整库损坏。**根因未知、待隔离；不把复现当已修。**
