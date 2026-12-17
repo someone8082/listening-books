@@ -137,15 +137,18 @@ describe('buildAnnotationMessages 保护旁白合并', () => {
     expect(user).toContain('对白行号 001');
   });
 
-  it('普通模式不追加精标叙述规则', () => {
+  it('普通模式同样追加「引号外叙述一律旁白」规则，避免旁白被按人名错派', () => {
     const msgs = buildAnnotationMessages({ lines: ['顾沉低声问：', '今晚走南线吗？'], lineIsDialogue: [false, true], knownNames: ['顾沉'], detailedDirecting: false });
     const user = msgs.find((m) => m.role === 'user')!.content;
-    expect(user).not.toContain('只有引号（“…”或「…」）内直接说出的话才是该角色的台词');
+    expect(user).toContain('只有引号（“…”或「…」）内直接说出的话才是该角色的台词');
+    expect(user).toContain('对白行号 001');
   });
 
   it('拟声/群体占位标签「喊声」「声音」按未知回退旁白、不生成伪角色', () => {
     expect(isUnknownSpeakerLabel('喊声')).toBe(true);
     expect(isUnknownSpeakerLabel('声音')).toBe(true);
+    expect(isUnknownSpeakerLabel('神秘喊声')).toBe(true);
+    expect(isUnknownSpeakerLabel('雾中人')).toBe(true);
     expect(isUnknownSpeakerLabel('未知人物')).toBe(true);
     expect(isUnknownSpeakerLabel('顾沉')).toBe(false);
     const res = normalizeAnnotation({ characters: [{ name: '喊声' }], lines: [{ i: 0, speaker: '喊声' }] }, 1, []);

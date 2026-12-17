@@ -426,7 +426,7 @@ const UNKNOWN_SPEAKER_LABELS = new Set([
 ]);
 
 /** 非具体人物的拟声/群体标签：同样按「未知」处理，禁止生成伪角色 */
-const UNKNOWN_SPEAKER_PATTERN = /^(?:未知(?:角色|人物|说话人)?|不明|不详|无法确认|无明确说话人|众人|人群|旁人|围观者|路人[甲乙丙丁\d]*|某人|黑影|人影|声音|喊声|叫声|笑声|哭声|脚步声|回声|画外音|广播声?|喇叭|系统音|机械音|电话|低语|耳语|众|人|声|他|她|它|谁)$/;
+const UNKNOWN_SPEAKER_PATTERN = /^(?:未知.*|.*(?:喊声|叫声|笑声|哭声|低语|耳语|声音|回响|回声|脚步声|画外音)|.*(?:神秘|雾中|远处|模糊).*(?:人|船工|声音|喊声|低语|回声)|众人|人群|旁人|围观者|路人[甲乙丙丁\d]*|某人|黑影|人影|广播声?|喇叭|系统音|机械音|电话|众|人|声|他|她|它|谁)$/;
 
 /** 占位标签不能进入角色库，也不能作为模型新角色的身份依据。 */
 export function isUnknownSpeakerLabel(name: string): boolean {
@@ -592,16 +592,12 @@ export function buildAnnotationMessages(input: {
   const directingRule = input.detailedDirecting
     ? '可为关键情绪句补充 tag（如 "(哽咽)"）与 hint（如 "压低声音"）。'
     : '默认模式：普通旁白不要填 tag/hint，仅对情绪强烈或关键对白填写，以免打断旁白批量合成长句。';
-  // 精标模式会逐句要求给旁白也填 tag/hint；若不说清「引号外是叙述」，模型容易把
-  // 「顾沉低声问：」这类说话引导句按句中的人名判给角色。这条规则只在精标分支追加，
-  // 不影响已经稳定的普通模式（普通模式靠省略旁白规则已能正确回退）。
-  const narrationRule = input.detailedDirecting
-    ? '说话人判定：只有引号（“…”或「…」）内直接说出的话才是该角色的台词；引号外的环境、动作、神态、场景描写以及“……问：/……说：/……道：”这类说话引导句一律为旁白（speaker 填「旁白」），不得因为句中出现人名就判给该角色。若原文确为无引号对白体（如「角色：台词」或破折号对白），按原文的明确标记判断。'
+  // 精标与普通模式共用：明确「引号外是叙述」，避免「顾沉低声问：」这类说话引导句
+  // 被因为句中出现人名而判给角色。精标模式会逐句回填旁白/对白，这条规则尤其关键。
+  const narrationRule = '说话人判定：只有引号（“…”或「…」）内直接说出的话才是该角色的台词；引号外的环境、动作、神态、场景描写以及“……问：/……说：/……道：”这类说话引导句一律为旁白（speaker 填「旁白」），不得因为句中出现人名就判给该角色。若原文确为无引号对白体（如「角色：台词」或破折号对白），按原文的明确标记判断。';
+  const lineTypeHint = Array.isArray(input.lineIsDialogue)
+    ? `\n分句器预判（仅供参考，请以原文语义为准）：对白行号 ${dialogueIndices.join('、') || '无'}；其余行号为非对白（叙述）候选。`
     : '';
-  const lineTypeHint =
-    input.detailedDirecting && Array.isArray(input.lineIsDialogue)
-      ? `\n分句器预判（仅供参考，请以原文语义为准）：对白行号 ${dialogueIndices.join('、') || '无'}；其余行号为非对白（叙述）候选。`
-      : '';
   const omitRule = omitPlainNarrator
     ? `为节省输出：普通无情绪且无需 skip 的非对白旁白行可省略（省略的非对白行会自动归为旁白）；${
         dialogueIndices.length > 0
