@@ -221,14 +221,25 @@ public final class AnnotationWorker extends Worker {
         }
 
         @JavascriptInterface
-        public String backupCommitGeneration(String manifestJson, int retainCount, int expectedLatestGeneration) {
+        public String backupCommitGeneration(
+            String manifestJson,
+            int retainCount,
+            int expectedLatestGeneration,
+            long expectedRestoreEpoch
+        ) {
             try {
-                Integer expected = expectedLatestGeneration >= 0 ? Integer.valueOf(expectedLatestGeneration) : null;
+                Integer expectedGen = expectedLatestGeneration >= 0 ? Integer.valueOf(expectedLatestGeneration) : null;
+                Long expectedEpoch = expectedRestoreEpoch >= 0L ? Long.valueOf(expectedRestoreEpoch) : null;
+                // 后台解析永远禁止绕过意外缺失保护（allowMissingOverride=false）
                 JSONObject committed = BackupStore.getInstance(getApplicationContext())
-                    .commitGeneration(new JSONObject(manifestJson), retainCount, expected);
+                    .commitGeneration(new JSONObject(manifestJson), retainCount, expectedGen, expectedEpoch, false);
                 return new JSONObject().put("ok", true).put("generation", committed).toString();
             } catch (BackupStore.StaleGenerationException e) {
                 return "{\"ok\":false,\"code\":\"STALE_GENERATION\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
+            } catch (BackupStore.RestoreBarrierException e) {
+                return "{\"ok\":false,\"code\":\"RESTORE_BARRIER\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
+            } catch (BackupStore.UnexpectedDataLossException e) {
+                return "{\"ok\":false,\"code\":\"UNEXPECTED_DATA_LOSS\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
             } catch (Exception e) {
                 return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
             }

@@ -77,6 +77,7 @@ export type RestorePhase =
   | 'verified'
   | 'committed'
   | 'rolled_back'
+  | 'rollback_failed'
   | 'aborted';
 
 export interface BackupOperationExtra {
@@ -84,6 +85,11 @@ export interface BackupOperationExtra {
   targetGeneration?: number;
   targetDigest?: string;
   previousDigest?: string;
+  baselineGeneration?: number;
+  targetBookIds?: string[];
+  targetVoiceIds?: string[];
+  preBookIds?: string[];
+  preVoiceIds?: string[];
 }
 
 export interface BackupOperationRecord {
@@ -95,6 +101,11 @@ export interface BackupOperationRecord {
   targetGeneration?: number;
   targetDigest?: string;
   previousDigest?: string;
+  baselineGeneration?: number;
+  targetBookIds?: string[];
+  targetVoiceIds?: string[];
+  preBookIds?: string[];
+  preVoiceIds?: string[];
   createdAt: number;
   updatedAt?: number;
 }
@@ -123,6 +134,10 @@ export interface NativeBackupStatus {
   storageBytes: number;
   freeSpaceBytes: number;
   generations: BackupGenerationMeta[];
+  /** 磁盘上已分配的最高世代号（包含可能损坏的文件，用于并发提交基线防持续冲突） */
+  latestAllocatedGeneration?: number;
+  /** 最新经完整分片校验可恢复的世代号 */
+  latestRecoverableGeneration?: number;
   corruptManifestCount: number;
   rescanned?: boolean;
   hasPreRestoreSnapshot: boolean;
@@ -132,6 +147,12 @@ export interface NativeBackupStatus {
   restoreEpoch: number;
 }
 
+export interface CommitGenerationOptions {
+  expectedLatestGeneration?: number;
+  expectedRestoreEpoch?: number;
+  allowMissingOverride?: boolean;
+}
+
 /** 并发世代冲突（另一 WebView 已提交更新世代，需重新读取最新 IndexedDB 后重试） */
 export class StaleGenerationError extends Error {
   readonly code = 'STALE_GENERATION';
@@ -139,6 +160,33 @@ export class StaleGenerationError extends Error {
     super(message);
     this.name = 'StaleGenerationError';
   }
+}
+
+/** 恢复屏障冲突（恢复进行中或备份计算期间已完成恢复，拒绝提交过期快照） */
+export class RestoreBarrierError extends Error {
+  readonly code = 'RESTORE_BARRIER';
+  constructor(message = '备份计算期间已完成数据恢复或恢复进行中，已拒绝过期提交') {
+    super(message);
+    this.name = 'RestoreBarrierError';
+  }
+}
+
+/** 原生防覆盖保护错误（历史书籍/克隆音色未经授权意外消失，拒绝覆盖历史备份） */
+export class UnexpectedDataLossError extends Error {
+  readonly code = 'UNEXPECTED_DATA_LOSS';
+  constructor(message = '原生防覆盖保护：检测到历史数据意外消失，已拒绝覆盖历史备份') {
+    super(message);
+    this.name = 'UnexpectedDataLossError';
+  }
+}
+
+function normalizeCommitOptions(
+  expectedOrOptions?: number | CommitGenerationOptions,
+): CommitGenerationOptions {
+  if (typeof expectedOrOptions === 'number') {
+    return { expectedLatestGeneration: expectedOrOptions };
+  }
+  return expectedOrOptions ?? {};
 }
 
 export interface NativeBackupBridge {
@@ -158,10 +206,12 @@ export interface NativeBackupBridge {
   commitGeneration(
     manifest: BackupGenerationManifest,
     retainCount?: number,
-    expectedLatestGeneration?: number,
+    expectedOrOptions?: number | CommitGenerationOptions,
   ): Promise<BackupGenerationMeta>;
   listGenerations(): Promise<{
     generations: BackupGenerationMeta[];
+    latestAllocatedGeneration?: number;
+    latestRecoverableGeneration?: number;
     corruptManifestCount: number;
     rescanned: boolean;
   }>;
@@ -213,9 +263,13 @@ interface CapacitorNativeBackupPlugin {
     manifest: BackupGenerationManifest;
     retainCount?: number;
     expectedLatestGeneration?: number;
+    expectedRestoreEpoch?: number;
+    allowMissingOverride?: boolean;
   }): Promise<BackupGenerationMeta>;
   listGenerations(): Promise<{
     generations: BackupGenerationMeta[];
+    latestAllocatedGeneration?: number;
+    latestRecoverableGeneration?: number;
     corruptManifestCount: number;
     rescanned: boolean;
   }>;
@@ -255,6 +309,7 @@ export interface AnnotationHostBackupSurface {
     manifestJson: string,
     retainCount: number,
     expectedLatestGeneration: number,
+    expectedRestoreEpoch: number,
   ) => string;
   backupSetEmptyLibraryIntent?: (emptyIntent: boolean) => string;
   backupReportFailure?: (detail: string) => void;
@@ -308,17 +363,30 @@ function createAndroidCapacitorBridge(): NativeBackupBridge {
       const res = await holder.plugin.readChunk({ category, key, encoding: 'utf8' });
       return { text: res.text ?? '', sha256: res.sha256, sizeBytes: res.sizeBytes };
     },
-    commitGeneration: async (manifest, retainCount = 2, expectedLatestGeneration) => {
+    commitGeneration: async (manifest, retainCount = 2, expectedOrOptions) => {
+      const opts = normalizeCommitOptions(expectedOrOptions);
       try {
         return await holder.plugin.commitGeneration({
           manifest,
           retainCount,
-          ...(expectedLatestGeneration !== undefined ? { expectedLatestGeneration } : {}),
+          ...(opts.expectedLatestGeneration !== undefined
+            ? { expectedLatestGeneration: opts.expectedLatestGeneration }
+            : {}),
+          ...(opts.expectedRestoreEpoch !== undefined
+            ? { expectedRestoreEpoch: opts.expectedRestoreEpoch }
+            : {}),
+          ...(opts.allowMissingOverride ? { allowMissingOverride: true } : {}),
         });
       } catch (err) {
         const code = (err as { code?: string })?.code;
         if (code === 'STALE_GENERATION') {
           throw new StaleGenerationError(err instanceof Error ? err.message : undefined);
+        }
+        if (code === 'RESTORE_BARRIER') {
+          throw new RestoreBarrierError(err instanceof Error ? err.message : undefined);
+        }
+        if (code === 'UNEXPECTED_DATA_LOSS') {
+          throw new UnexpectedDataLossError(err instanceof Error ? err.message : undefined);
         }
         throw err;
       }
@@ -388,17 +456,25 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
       return new Set(Array.isArray(res.existingKeys) ? res.existingKeys : []);
     },
     readChunk: unsupported,
-    commitGeneration: async (manifest, retainCount = 2, expectedLatestGeneration) => {
+    commitGeneration: async (manifest, retainCount = 2, expectedOrOptions) => {
+      const opts = normalizeCommitOptions(expectedOrOptions);
       const res = JSON.parse(
         host.backupCommitGeneration?.(
           JSON.stringify(manifest),
           retainCount,
-          expectedLatestGeneration !== undefined ? expectedLatestGeneration : -1,
+          opts.expectedLatestGeneration !== undefined ? opts.expectedLatestGeneration : -1,
+          opts.expectedRestoreEpoch !== undefined ? opts.expectedRestoreEpoch : -1,
         ) ?? '{}',
       ) as { ok?: boolean; code?: string; generation?: BackupGenerationMeta; error?: string };
       if (!res.ok || !res.generation) {
         if (res.code === 'STALE_GENERATION') {
           throw new StaleGenerationError(res.error || '后台备份检测到并发新世代');
+        }
+        if (res.code === 'RESTORE_BARRIER') {
+          throw new RestoreBarrierError(res.error || '后台备份被恢复屏障拦截');
+        }
+        if (res.code === 'UNEXPECTED_DATA_LOSS') {
+          throw new UnexpectedDataLossError(res.error || '后台备份触发原生防覆盖保护');
         }
         throw new Error(res.error || '后台备份提交世代失败');
       }
@@ -462,8 +538,10 @@ export interface InMemoryBackupFaults {
   crashNextCommit: boolean;
   corruptIndexOnNextRead: boolean;
   failPreRestoreSnapshot: boolean;
+  failNextReadPreRestoreSnapshot: boolean;
   failNextRecordOperation: boolean;
   failNextPutChunk: boolean;
+  corruptOpLog: boolean;
 }
 
 export interface InMemoryEncryptedBackupTestHandle {
@@ -496,8 +574,10 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     crashNextCommit: false,
     corruptIndexOnNextRead: false,
     failPreRestoreSnapshot: false,
+    failNextReadPreRestoreSnapshot: false,
     failNextRecordOperation: false,
     failNextPutChunk: false,
+    corruptOpLog: false,
   };
 
   let aesKeyPromise: Promise<CryptoKey> | null = null;
@@ -625,6 +705,143 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     return total;
   };
 
+  const computeHighestAllocatedGen = (): number => {
+    let highest = maxGen;
+    for (const g of manifests.keys()) {
+      if (g > highest) highest = g;
+    }
+    return highest;
+  };
+
+  const extractVoiceIdsFromManifest = async (
+    manifest: BackupGenerationManifest,
+    strictIfExpected: boolean,
+  ): Promise<Set<string>> => {
+    const ids = new Set<string>();
+    const key = manifest.voices?.meta?.key;
+    if (!key) {
+      if (strictIfExpected) {
+        throw new UnexpectedDataLossError('历史备份缺少克隆音色元数据引用，已暂停覆盖');
+      }
+      return ids;
+    }
+    const cipher = chunks.get(`voices/${key}`);
+    if (!cipher) {
+      if (strictIfExpected) {
+        throw new UnexpectedDataLossError('无法读取历史克隆音色元数据分片，已暂停覆盖');
+      }
+      return ids;
+    }
+    try {
+      const text = await decrypt(cipher);
+      const parsed = JSON.parse(text) as Array<{ id?: string }>;
+      for (const item of parsed) {
+        if (item?.id) ids.add(item.id);
+      }
+      return ids;
+    } catch (err) {
+      if (faults.keystoreUnavailable) throw err;
+      if (strictIfExpected) {
+        throw new UnexpectedDataLossError('无法解密或解析历史克隆音色元数据，已暂停覆盖');
+      }
+      return ids;
+    }
+  };
+
+  const isOpAfterPrev = (op: BackupOperationRecord, prevGen: number, prevCreatedAt: number): boolean => {
+    if (typeof op.baselineGeneration === 'number') {
+      return op.baselineGeneration >= prevGen;
+    }
+    return (op.updatedAt ?? op.createdAt) >= prevCreatedAt - 5000;
+  };
+
+  const enforceNoUnexpectedDataLoss = async (nextManifest: BackupGenerationManifest): Promise<void> => {
+    const preScan = await scanManifests();
+    if (preScan.recoverable.length === 0) return;
+    const prevManifest = preScan.recoverable[0];
+    const prevGen = prevManifest.generation ?? 0;
+    if (prevManifest.summary.bookCount === 0 && prevManifest.summary.clonedVoiceCount === 0) return;
+
+    if (faults.corruptOpLog) {
+      const msg = '操作意图日志无法读取，已暂停覆盖与破坏性轮转以保护历史备份';
+      lastError = msg;
+      diagEvents.push({ at: Date.now(), event: 'backup.commit.rejected_oplog_corrupt', detail: msg });
+      throw new UnexpectedDataLossError(msg);
+    }
+
+    let baselineBooks = new Set(prevManifest.books.map((b) => b.bookId));
+    let baselineVoices = await extractVoiceIdsFromManifest(
+      prevManifest,
+      prevManifest.summary.clonedVoiceCount > 0,
+    );
+    const authorizedDeletedBooks = new Set<string>();
+    const authorizedDeletedVoices = new Set<string>();
+
+    const ops = opLog.operations;
+    let startIdx = 0;
+    for (let i = ops.length - 1; i >= 0; i -= 1) {
+      const op = ops[i];
+      if (op.status !== 'committed') continue;
+      if (!isOpAfterPrev(op, prevGen, prevManifest.createdAt)) continue;
+      if (op.type === 'clear_library') {
+        baselineBooks = new Set();
+        baselineVoices = new Set();
+        startIdx = i + 1;
+        break;
+      }
+      if (op.type === 'restore_generation') {
+        let restoredBooks = op.targetBookIds ? new Set(op.targetBookIds) : null;
+        let restoredVoices = op.targetVoiceIds ? new Set(op.targetVoiceIds) : null;
+        if ((!restoredBooks || !restoredVoices) && op.targetGeneration) {
+          const targetCipher = manifests.get(op.targetGeneration);
+          if (!targetCipher) {
+            throw new UnexpectedDataLossError(`无法读取已恢复目标版本 v${op.targetGeneration}，已暂停覆盖`);
+          }
+          const targetManifest = JSON.parse(await decrypt(targetCipher)) as BackupGenerationManifest;
+          if (!restoredBooks) restoredBooks = new Set(targetManifest.books.map((b) => b.bookId));
+          if (!restoredVoices) {
+            restoredVoices = await extractVoiceIdsFromManifest(
+              targetManifest,
+              targetManifest.summary.clonedVoiceCount > 0,
+            );
+          }
+        }
+        if (restoredBooks) baselineBooks = restoredBooks;
+        if (restoredVoices) baselineVoices = restoredVoices;
+        startIdx = i + 1;
+        break;
+      }
+    }
+
+    for (let i = startIdx; i < ops.length; i += 1) {
+      const op = ops[i];
+      if (op.status !== 'committed' && op.status !== 'pending') continue;
+      if (!isOpAfterPrev(op, prevGen, prevManifest.createdAt)) continue;
+      if (op.type === 'delete_book' && op.targetId) authorizedDeletedBooks.add(op.targetId);
+      if (op.type === 'delete_voice' && op.targetId) authorizedDeletedVoices.add(op.targetId);
+    }
+
+    const nextBooks = new Set(nextManifest.books.map((b) => b.bookId));
+    const nextVoices = await extractVoiceIdsFromManifest(nextManifest, false);
+
+    for (const bookId of baselineBooks) {
+      if (!nextBooks.has(bookId) && !authorizedDeletedBooks.has(bookId)) {
+        const msg = `原生防覆盖保护：检测到书籍 ${bookId} 意外消失（上次有效备份 v${prevGen} 中存在且无正常删除或恢复记录），已拒绝覆盖历史备份`;
+        lastError = msg;
+        diagEvents.push({ at: Date.now(), event: 'backup.commit.rejected_unexpected_missing', detail: bookId });
+        throw new UnexpectedDataLossError(msg);
+      }
+    }
+    for (const voiceId of baselineVoices) {
+      if (!nextVoices.has(voiceId) && !authorizedDeletedVoices.has(voiceId)) {
+        const msg = `原生防覆盖保护：检测到克隆音色 ${voiceId} 意外消失（上次有效备份 v${prevGen} 中存在且无正常删除或恢复记录），已拒绝覆盖历史备份`;
+        lastError = msg;
+        diagEvents.push({ at: Date.now(), event: 'backup.commit.rejected_unexpected_missing', detail: voiceId });
+        throw new UnexpectedDataLossError(msg);
+      }
+    }
+  };
+
   const bridge: NativeBackupBridge = {
     async putChunk({ category, key, text, sha256 }) {
       if (faults.diskFull) {
@@ -694,19 +911,39 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       };
     },
 
-    async commitGeneration(manifestInput, retainCount = 2, expectedLatestGeneration) {
+    async commitGeneration(manifestInput, retainCount = 2, expectedOrOptions) {
+      const opts = normalizeCommitOptions(expectedOrOptions);
       if (faults.diskFull) {
         lastError = '本地剩余存储空间不足，已保留原有有效备份';
         throw new Error(lastError);
       }
       const keep = Math.max(2, retainCount);
       await getAesKey();
-      if (expectedLatestGeneration !== undefined && maxGen > expectedLatestGeneration) {
-        throw new StaleGenerationError(
-          `检测到并发新备份世代（期望基线 v${expectedLatestGeneration}，当前最新 v${maxGen}）`,
+
+      // P1-4：在统一提交点检查恢复进行中状态与恢复纪元
+      if (restoreInProgress) {
+        diagEvents.push({ at: Date.now(), event: 'backup.commit.rejected_restore_active', detail: `epoch=${restoreEpoch}` });
+        throw new RestoreBarrierError(`当前正在执行数据恢复，已拦截备份提交（epoch=${restoreEpoch}）`);
+      }
+      if (opts.expectedRestoreEpoch !== undefined && restoreEpoch !== opts.expectedRestoreEpoch) {
+        diagEvents.push({
+          at: Date.now(),
+          event: 'backup.commit.rejected_restore_epoch',
+          detail: `expected=${opts.expectedRestoreEpoch} actual=${restoreEpoch}`,
+        });
+        throw new RestoreBarrierError(
+          `备份计算期间已完成数据恢复（期望 epoch=${opts.expectedRestoreEpoch}，当前 epoch=${restoreEpoch}），已丢弃过期快照`,
         );
       }
-      const nextGen = maxGen + 1;
+
+      // P2-1：以磁盘最高已分配世代号作为并发提交基线
+      const currentAllocated = computeHighestAllocatedGen();
+      if (opts.expectedLatestGeneration !== undefined && currentAllocated > opts.expectedLatestGeneration) {
+        throw new StaleGenerationError(
+          `检测到并发新备份世代（期望基线 v${opts.expectedLatestGeneration}，当前最新 v${currentAllocated}）`,
+        );
+      }
+      const nextGen = currentAllocated + 1;
       const manifest: BackupGenerationManifest = {
         ...manifestInput,
         schemaVersion: 1,
@@ -720,6 +957,12 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
           throw new Error(`分片摘要不匹配: ${item.category}/${item.ref.key}`);
         }
       }
+
+      // P1-1：原生提交层统一执行历史书籍与克隆音色意外消失保护
+      if (!opts.allowMissingOverride) {
+        await enforceNoUnexpectedDataLoss(manifest);
+      }
+
       const cipher = await encrypt(JSON.stringify(manifest));
       if (faults.crashNextCommit) {
         faults.crashNextCommit = false;
@@ -731,12 +974,14 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
 
       // 原子更新空库意图：仅在新世代提交成功后更新
       const hasData = manifest.summary.bookCount > 0 || manifest.summary.clonedVoiceCount > 0;
-      if (hasData) opLog.emptyLibraryIntent = false;
-      else if (manifest.emptyLibraryIntent) opLog.emptyLibraryIntent = true;
+      if (!faults.corruptOpLog) {
+        if (hasData) opLog.emptyLibraryIntent = false;
+        else if (manifest.emptyLibraryIntent) opLog.emptyLibraryIntent = true;
+      }
 
-      // 仅按「完整可恢复版本」计数，确保至少保留 keep (>=2) 个真正可恢复版本
+      // 仅按「完整可恢复版本」计数，确保至少保留 keep (>=2) 个真正可恢复版本；日志损坏时暂停 GC
       const scanned = await scanManifests();
-      if (scanned.recoverable.length > keep) {
+      if (!faults.corruptOpLog && scanned.recoverable.length > keep) {
         for (const old of scanned.recoverable.slice(keep)) {
           if (old.generation) manifests.delete(old.generation);
         }
@@ -761,7 +1006,14 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       }
 
       const after = await scanManifests();
-      indexCipher = await encrypt(JSON.stringify({ generations: after.recoverable.map(toMeta) }));
+      const latestAllocatedGeneration = computeHighestAllocatedGen();
+      indexCipher = await encrypt(
+        JSON.stringify({
+          generations: after.recoverable.map(toMeta),
+          latestAllocatedGeneration,
+          latestRecoverableGeneration: after.recoverable[0]?.generation ?? 0,
+        }),
+      );
       lastError = null;
       diagEvents.push({ at: Date.now(), event: 'backup.generation_committed', detail: `gen=${nextGen}` });
       return toMeta(manifest);
@@ -769,6 +1021,7 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
 
     async listGenerations() {
       await getAesKey();
+      const latestAllocatedGeneration = computeHighestAllocatedGen();
       if (faults.corruptIndexOnNextRead) {
         faults.corruptIndexOnNextRead = false;
         indexCipher = new Uint8Array([1, 2, 3, 4]);
@@ -781,7 +1034,13 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
             parsed.generations.length === manifests.size &&
             parsed.generations.every((g) => manifests.has(g.generation))
           ) {
-            return { generations: parsed.generations, corruptManifestCount: 0, rescanned: false };
+            return {
+              generations: parsed.generations,
+              latestAllocatedGeneration,
+              latestRecoverableGeneration: parsed.generations[0]?.generation ?? 0,
+              corruptManifestCount: 0,
+              rescanned: false,
+            };
           }
         } catch (err) {
           if (faults.keystoreUnavailable) throw err;
@@ -790,9 +1049,21 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       const scanned = await scanManifests();
       const metas = scanned.recoverable.map(toMeta);
       if (metas.length > 0) {
-        indexCipher = await encrypt(JSON.stringify({ generations: metas }));
+        indexCipher = await encrypt(
+          JSON.stringify({
+            generations: metas,
+            latestAllocatedGeneration,
+            latestRecoverableGeneration: metas[0]?.generation ?? 0,
+          }),
+        );
       }
-      return { generations: metas, corruptManifestCount: scanned.corruptCount, rescanned: true };
+      return {
+        generations: metas,
+        latestAllocatedGeneration,
+        latestRecoverableGeneration: metas[0]?.generation ?? 0,
+        corruptManifestCount: scanned.corruptCount,
+        rescanned: true,
+      };
     },
 
     async readGenerationManifest(generation) {
@@ -858,6 +1129,10 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     },
 
     async readPreRestoreSnapshot() {
+      if (faults.failNextReadPreRestoreSnapshot) {
+        faults.failNextReadPreRestoreSnapshot = false;
+        throw new Error('模拟恢复前快照读取失败');
+      }
       if (!preRestoreCipher) return null;
       return JSON.parse(await decrypt(preRestoreCipher)) as BackupGenerationManifest;
     },
@@ -876,6 +1151,7 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
         type,
         targetId,
         status: 'pending',
+        baselineGeneration: computeHighestAllocatedGen(),
         ...(extra ?? {}),
         createdAt: Date.now(),
       });
@@ -940,6 +1216,8 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
           storageBytes: computeStorageBytes(),
           freeSpaceBytes: faults.diskFull ? 0 : 1024 * 1024 * 512,
           generations: [],
+          latestAllocatedGeneration: computeHighestAllocatedGen(),
+          latestRecoverableGeneration: 0,
           corruptManifestCount: 0,
           hasPreRestoreSnapshot: preRestoreCipher !== null,
           emptyLibraryIntent: opLog.emptyLibraryIntent,
@@ -957,6 +1235,8 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
         storageBytes: computeStorageBytes(),
         freeSpaceBytes: faults.diskFull ? 0 : 1024 * 1024 * 512,
         generations: listed.generations,
+        latestAllocatedGeneration: listed.latestAllocatedGeneration,
+        latestRecoverableGeneration: listed.latestRecoverableGeneration,
         corruptManifestCount: listed.corruptManifestCount,
         rescanned: listed.rescanned,
         hasPreRestoreSnapshot: preRestoreCipher !== null,

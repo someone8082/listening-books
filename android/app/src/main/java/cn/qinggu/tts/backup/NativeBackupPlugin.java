@@ -138,13 +138,23 @@ public final class NativeBackupPlugin extends Plugin {
         final JSObject manifest = call.getObject("manifest");
         final int retainCount = call.getInt("retainCount", BackupStore.MIN_RETAINED_GENERATIONS);
         final Integer expectedLatestGeneration = call.getInt("expectedLatestGeneration");
+        final Long expectedRestoreEpoch = call.hasOption("expectedRestoreEpoch")
+            ? call.getLong("expectedRestoreEpoch")
+            : null;
+        final boolean allowMissingOverride = Boolean.TRUE.equals(call.getBoolean("allowMissingOverride", false));
         if (manifest == null) {
             call.reject("缺少 manifest 参数");
             return;
         }
         runIo(call, () -> {
             JSONObject committed = BackupStore.getInstance(getContext())
-                .commitGeneration(manifest, retainCount, expectedLatestGeneration);
+                .commitGeneration(
+                    manifest,
+                    retainCount,
+                    expectedLatestGeneration,
+                    expectedRestoreEpoch,
+                    allowMissingOverride
+                );
             call.resolve(JSObject.fromJSONObject(committed));
         });
     }
@@ -323,6 +333,10 @@ public final class NativeBackupPlugin extends Plugin {
                 call.reject(e.getMessage() != null ? e.getMessage() : "Keystore 不可用", "KEYSTORE_UNAVAILABLE", e);
             } catch (BackupStore.StaleGenerationException e) {
                 call.reject(e.getMessage() != null ? e.getMessage() : "并发备份世代冲突", "STALE_GENERATION", e);
+            } catch (BackupStore.RestoreBarrierException e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "恢复屏障拦截过期备份", "RESTORE_BARRIER", e);
+            } catch (BackupStore.UnexpectedDataLossException e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "检测到意外数据缺失，拒绝覆盖历史备份", "UNEXPECTED_DATA_LOSS", e);
             } catch (BackupStore.ImmutableChunkConflictException e) {
                 call.reject(e.getMessage() != null ? e.getMessage() : "不可变分片键冲突", "IMMUTABLE_CONFLICT", e);
             } catch (BackupStore.InsufficientSpaceException e) {

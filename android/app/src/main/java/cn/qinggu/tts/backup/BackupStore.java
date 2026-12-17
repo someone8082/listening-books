@@ -100,6 +100,35 @@ public final class BackupStore {
         }
     }
 
+    /** 恢复屏障冲突：恢复正在进行或备份计算期间已完成恢复，拒绝提交旧快照 */
+    public static final class RestoreBarrierException extends IOException {
+        public final boolean restoreActive;
+        public final long expectedEpoch;
+        public final long actualEpoch;
+
+        public RestoreBarrierException(boolean restoreActive, long expectedEpoch, long actualEpoch) {
+            super(
+                restoreActive
+                    ? "当前正在执行数据恢复，已拦截备份提交（epoch=" + actualEpoch + "）"
+                    : "备份计算期间已完成数据恢复（期望 epoch=" +
+                    expectedEpoch +
+                    "，当前 epoch=" +
+                    actualEpoch +
+                    "），已丢弃过期快照"
+            );
+            this.restoreActive = restoreActive;
+            this.expectedEpoch = expectedEpoch;
+            this.actualEpoch = actualEpoch;
+        }
+    }
+
+    /** 原生防覆盖保护：检测到历史书籍或克隆音色未经授权意外消失，拒绝覆盖历史备份 */
+    public static final class UnexpectedDataLossException extends IOException {
+        public UnexpectedDataLossException(String message) {
+            super(message);
+        }
+    }
+
     private static volatile BackupStore instance;
     private static volatile FaultHooks faultHooks;
 
@@ -239,15 +268,19 @@ public final class BackupStore {
     // -----------------------------------------------------------------------
 
     public long beginRestore() {
-        restoreInProgress.set(true);
-        long epoch = restoreEpoch.incrementAndGet();
-        recordDiag("backup.restore.guard_acquired", "epoch=" + epoch);
-        return epoch;
+        synchronized (ioLock) {
+            restoreInProgress.set(true);
+            long epoch = restoreEpoch.incrementAndGet();
+            recordDiag("backup.restore.guard_acquired", "epoch=" + epoch);
+            return epoch;
+        }
     }
 
     public void endRestore() {
-        restoreInProgress.set(false);
-        recordDiag("backup.restore.guard_released", "epoch=" + restoreEpoch.get());
+        synchronized (ioLock) {
+            restoreInProgress.set(false);
+            recordDiag("backup.restore.guard_released", "epoch=" + restoreEpoch.get());
+        }
     }
 
     public boolean isRestoreInProgress() {
@@ -501,7 +534,7 @@ public final class BackupStore {
     @NonNull
     public JSONObject commitGeneration(@NonNull JSONObject manifestInput, int retainCount)
         throws IOException, JSONException {
-        return commitGeneration(manifestInput, retainCount, null);
+        return commitGeneration(manifestInput, retainCount, null, null, false);
     }
 
     @NonNull
@@ -510,17 +543,50 @@ public final class BackupStore {
         int retainCount,
         @Nullable Integer expectedLatestGeneration
     ) throws IOException, JSONException {
+        return commitGeneration(manifestInput, retainCount, expectedLatestGeneration, null, false);
+    }
+
+    @NonNull
+    public JSONObject commitGeneration(
+        @NonNull JSONObject manifestInput,
+        int retainCount,
+        @Nullable Integer expectedLatestGeneration,
+        @Nullable Long expectedRestoreEpoch,
+        boolean allowMissingOverride
+    ) throws IOException, JSONException {
         int keep = Math.max(MIN_RETAINED_GENERATIONS, retainCount);
         synchronized (ioLock) {
             ensureDirectories();
             checkKeystoreFault();
-            int currentLatest = computeLatestGenerationLocked();
-            if (expectedLatestGeneration != null && currentLatest > expectedLatestGeneration.intValue()) {
-                throw new StaleGenerationException(expectedLatestGeneration.intValue(), currentLatest);
+
+            // P1-4：在统一原生锁内检查恢复屏障（恢复进行中或恢复纪元已推进均拒绝提交过期快照）
+            if (restoreInProgress.get()) {
+                long curEpoch = restoreEpoch.get();
+                recordDiag("backup.commit.rejected_restore_active", "epoch=" + curEpoch);
+                throw new RestoreBarrierException(
+                    true,
+                    expectedRestoreEpoch != null ? expectedRestoreEpoch.longValue() : -1L,
+                    curEpoch
+                );
             }
+            if (expectedRestoreEpoch != null && restoreEpoch.get() != expectedRestoreEpoch.longValue()) {
+                long curEpoch = restoreEpoch.get();
+                recordDiag(
+                    "backup.commit.rejected_restore_epoch",
+                    "expected=" + expectedRestoreEpoch + " actual=" + curEpoch
+                );
+                throw new RestoreBarrierException(false, expectedRestoreEpoch.longValue(), curEpoch);
+            }
+
+            // P2-1：以磁盘最高已分配世代号作为并发提交基线，避免坏世代导致持续 STALE_GENERATION 冲突
+            int currentAllocated = computeHighestAllocatedGenerationLocked();
+            if (expectedLatestGeneration != null && currentAllocated > expectedLatestGeneration.intValue()) {
+                throw new StaleGenerationException(expectedLatestGeneration.intValue(), currentAllocated);
+            }
+
             // 先校验所有引用分片存在且可解密匹配 SHA-256，不通过绝不创建新世代
             JSONObject manifest = new JSONObject(manifestInput.toString());
-            int nextGen = currentLatest + 1;
+            int nextGen = currentAllocated + 1;
             manifest.put("schemaVersion", BackupManifest.SCHEMA_VERSION);
             manifest.put("generation", nextGen);
             if (manifest.optLong("createdAt", 0L) <= 0L) {
@@ -529,6 +595,12 @@ public final class BackupStore {
             BackupManifest.validate(manifest);
 
             verifyAllManifestChunksStrictLocked(manifest);
+
+            // P1-1：原生层统一拦截历史书籍/克隆音色意外消失（覆盖前台、后台 AnnotationHost 与普通手动备份）
+            OpLogReadResult opLogRes = readOpLogCheckedLocked();
+            if (!allowMissingOverride) {
+                enforceNoUnexpectedDataLossLocked(manifest, opLogRes);
+            }
 
             byte[] manifestBytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
             String manifestSha = BackupCrypto.sha256Hex(manifestBytes);
@@ -540,20 +612,23 @@ public final class BackupStore {
             boolean hasProtectedData =
                 summary.optInt("bookCount", 0) > 0 || summary.optInt("clonedVoiceCount", 0) > 0;
             boolean explicitEmptyIntent = manifest.optBoolean("emptyLibraryIntent", false);
-            try {
-                if (hasProtectedData) {
-                    setEmptyLibraryIntentLocked(false);
-                } else if (explicitEmptyIntent) {
-                    setEmptyLibraryIntentLocked(true);
+            if (!opLogRes.corrupt) {
+                try {
+                    if (hasProtectedData) {
+                        setEmptyLibraryIntentLocked(false);
+                    } else if (explicitEmptyIntent) {
+                        setEmptyLibraryIntentLocked(true);
+                    }
+                } catch (IOException intentErr) {
+                    recordDiag("backup.empty_intent_update_failed", intentErr.getMessage());
                 }
-            } catch (IOException intentErr) {
-                recordDiag("backup.empty_intent_update_failed", intentErr.getMessage());
             }
 
             ScanResult scan = scanManifestsLocked();
-            pruneOldGenerationsAndGarbageCollectLocked(scan, keep);
+            pruneOldGenerationsAndGarbageCollectLocked(scan, keep, opLogRes.corrupt);
             ScanResult afterPrune = scanManifestsLocked();
-            writeIndexLocked(afterPrune.recoverableMetaEntries);
+            int highestAllocated = computeHighestAllocatedGenerationLocked();
+            writeIndexLocked(afterPrune.recoverableMetaEntries, highestAllocated);
 
             lastError = null;
             recordDiag(
@@ -564,7 +639,225 @@ public final class BackupStore {
         }
     }
 
-    private int computeLatestGenerationLocked() {
+    private void enforceNoUnexpectedDataLossLocked(
+        @NonNull JSONObject nextManifest,
+        @NonNull OpLogReadResult opLogRes
+    ) throws IOException, JSONException {
+        ScanResult preScan = scanManifestsLocked();
+        if (preScan.indeterminateError) {
+            String msg = "历史备份状态无法确认，已暂停提交与轮转以保护现有备份";
+            lastError = msg;
+            recordDiag("backup.commit.rejected_indeterminate", msg);
+            throw new UnexpectedDataLossException(msg);
+        }
+        if (preScan.recoverableManifests.isEmpty()) {
+            return;
+        }
+        JSONObject prevManifest = preScan.recoverableManifests.get(0);
+        int prevGen = prevManifest.optInt("generation", 0);
+        long prevCreatedAt = prevManifest.optLong("createdAt", 0L);
+        JSONObject prevSummary = prevManifest.optJSONObject("summary");
+        int prevBookCount = prevSummary != null ? prevSummary.optInt("bookCount", 0) : 0;
+        int prevVoiceCount = prevSummary != null ? prevSummary.optInt("clonedVoiceCount", 0) : 0;
+        if (prevBookCount == 0 && prevVoiceCount == 0) {
+            return;
+        }
+        if (opLogRes.corrupt) {
+            String msg = "操作意图日志无法读取，已暂停覆盖与破坏性轮转以保护历史备份";
+            lastError = msg;
+            recordDiag("backup.commit.rejected_oplog_corrupt", msg);
+            throw new UnexpectedDataLossException(msg);
+        }
+
+        // 解析基线书目与音色集合；若存在在 prevGen 之后提交的 clear_library 或 restore_generation，按其更新合法基线
+        Set<String> baselineBooks = extractManifestBookIds(prevManifest);
+        Set<String> baselineVoices = extractManifestVoiceIdsLocked(prevManifest, prevVoiceCount > 0);
+        Set<String> authorizedDeletedBooks = new HashSet<>();
+        Set<String> authorizedDeletedVoices = new HashSet<>();
+
+        JSONArray ops = opLogRes.opLog.optJSONArray("operations");
+        int startIndex = 0;
+        if (ops != null) {
+            // 先找在 prevGen 之后最近一次已提交的 clear_library 或 restore_generation
+            for (int i = ops.length() - 1; i >= 0; i--) {
+                JSONObject op = ops.optJSONObject(i);
+                if (op == null || !"committed".equals(op.optString("status", ""))) {
+                    continue;
+                }
+                if (!isOpApplicableAfterGeneration(op, prevGen, prevCreatedAt)) {
+                    continue;
+                }
+                String type = op.optString("type", "");
+                if ("clear_library".equals(type)) {
+                    baselineBooks.clear();
+                    baselineVoices.clear();
+                    startIndex = i + 1;
+                    break;
+                } else if ("restore_generation".equals(type)) {
+                    Set<String> restoredBooks = readStringSet(op.optJSONArray("targetBookIds"));
+                    Set<String> restoredVoices = readStringSet(op.optJSONArray("targetVoiceIds"));
+                    if (restoredBooks == null || restoredVoices == null) {
+                        int targetGen = op.optInt("targetGeneration", 0);
+                        if (targetGen > 0) {
+                            try {
+                                JSONObject restoredManifest = readGenerationManifest(targetGen);
+                                if (restoredBooks == null) {
+                                    restoredBooks = extractManifestBookIds(restoredManifest);
+                                }
+                                if (restoredVoices == null) {
+                                    JSONObject rs = restoredManifest.optJSONObject("summary");
+                                    boolean hasVoices = rs != null && rs.optInt("clonedVoiceCount", 0) > 0;
+                                    restoredVoices = extractManifestVoiceIdsLocked(restoredManifest, hasVoices);
+                                }
+                            } catch (Exception readErr) {
+                                String msg = "无法读取已恢复目标版本 v" + targetGen + " 的元数据，已暂停覆盖历史备份";
+                                lastError = msg;
+                                recordDiag("backup.commit.rejected_restore_ref_unreadable", msg);
+                                throw new UnexpectedDataLossException(msg);
+                            }
+                        }
+                    }
+                    if (restoredBooks != null) {
+                        baselineBooks = restoredBooks;
+                    }
+                    if (restoredVoices != null) {
+                        baselineVoices = restoredVoices;
+                    }
+                    startIndex = i + 1;
+                    break;
+                }
+            }
+
+            // 收集基线之后授权的正常删除记录
+            for (int i = startIndex; i < ops.length(); i++) {
+                JSONObject op = ops.optJSONObject(i);
+                if (op == null) continue;
+                String status = op.optString("status", "");
+                if (!"committed".equals(status) && !"pending".equals(status)) continue;
+                if (!isOpApplicableAfterGeneration(op, prevGen, prevCreatedAt)) continue;
+                String type = op.optString("type", "");
+                String targetId = op.optString("targetId", "");
+                if ("delete_book".equals(type) && !targetId.isEmpty()) {
+                    authorizedDeletedBooks.add(targetId);
+                } else if ("delete_voice".equals(type) && !targetId.isEmpty()) {
+                    authorizedDeletedVoices.add(targetId);
+                }
+            }
+        }
+
+        Set<String> nextBooks = extractManifestBookIds(nextManifest);
+        Set<String> nextVoices = extractManifestVoiceIdsLocked(nextManifest, false);
+
+        for (String bookId : baselineBooks) {
+            if (!nextBooks.contains(bookId) && !authorizedDeletedBooks.contains(bookId)) {
+                String msg =
+                    "原生防覆盖保护：检测到书籍 " +
+                    bookId +
+                    " 意外消失（上次有效备份 v" +
+                    prevGen +
+                    " 中存在且无正常删除或恢复记录），已拒绝覆盖历史备份";
+                lastError = msg;
+                recordDiag("backup.commit.rejected_unexpected_missing", "book=" + bookId + " prevGen=" + prevGen);
+                throw new UnexpectedDataLossException(msg);
+            }
+        }
+        for (String voiceId : baselineVoices) {
+            if (!nextVoices.contains(voiceId) && !authorizedDeletedVoices.contains(voiceId)) {
+                String msg =
+                    "原生防覆盖保护：检测到克隆音色 " +
+                    voiceId +
+                    " 意外消失（上次有效备份 v" +
+                    prevGen +
+                    " 中存在且无正常删除或恢复记录），已拒绝覆盖历史备份";
+                lastError = msg;
+                recordDiag("backup.commit.rejected_unexpected_missing", "voice=" + voiceId + " prevGen=" + prevGen);
+                throw new UnexpectedDataLossException(msg);
+            }
+        }
+    }
+
+    private static boolean isOpApplicableAfterGeneration(
+        @NonNull JSONObject op,
+        int prevGen,
+        long prevCreatedAt
+    ) {
+        if (op.has("baselineGeneration") && !op.isNull("baselineGeneration")) {
+            return op.optInt("baselineGeneration", 0) >= prevGen;
+        }
+        long opTime = op.optLong("updatedAt", 0L);
+        if (opTime <= 0L) opTime = op.optLong("createdAt", 0L);
+        return opTime >= prevCreatedAt - 5000L;
+    }
+
+    @NonNull
+    private static Set<String> extractManifestBookIds(@NonNull JSONObject manifest) {
+        Set<String> ids = new HashSet<>();
+        JSONArray books = manifest.optJSONArray("books");
+        if (books != null) {
+            for (int i = 0; i < books.length(); i++) {
+                JSONObject b = books.optJSONObject(i);
+                if (b != null) {
+                    String id = b.optString("bookId", "");
+                    if (!id.isEmpty()) ids.add(id);
+                }
+            }
+        }
+        return ids;
+    }
+
+    @NonNull
+    private Set<String> extractManifestVoiceIdsLocked(@NonNull JSONObject manifest, boolean strictIfExpected)
+        throws IOException {
+        Set<String> ids = new HashSet<>();
+        JSONObject voicesObj = manifest.optJSONObject("voices");
+        JSONObject metaRef = voicesObj != null ? voicesObj.optJSONObject("meta") : null;
+        String key = metaRef != null ? metaRef.optString("key", "") : "";
+        if (key.isEmpty()) {
+            if (strictIfExpected) {
+                throw new UnexpectedDataLossException("历史备份缺少克隆音色元数据引用，已暂停覆盖");
+            }
+            return ids;
+        }
+        try {
+            File chunkFile = resolveChunkFile("voices", key);
+            if (!chunkFile.exists() || !chunkFile.isFile()) {
+                throw new IOException("音色元数据分片缺失: " + key);
+            }
+            byte[] plain = decryptChecked(readAllBytes(chunkFile));
+            JSONArray arr = new JSONArray(new String(plain, StandardCharsets.UTF_8));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject v = arr.optJSONObject(i);
+                if (v != null) {
+                    String id = v.optString("id", "");
+                    if (!id.isEmpty()) ids.add(id);
+                }
+            }
+            return ids;
+        } catch (BackupCrypto.KeystoreUnavailableException e) {
+            throw e;
+        } catch (Exception e) {
+            if (strictIfExpected) {
+                String msg = "无法读取历史克隆音色元数据，已暂停覆盖历史备份: " + e.getMessage();
+                lastError = msg;
+                recordDiag("backup.commit.rejected_voice_meta_unreadable", key);
+                throw new UnexpectedDataLossException(msg);
+            }
+            return ids;
+        }
+    }
+
+    @Nullable
+    private static Set<String> readStringSet(@Nullable JSONArray arr) {
+        if (arr == null) return null;
+        Set<String> set = new HashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            String s = arr.optString(i, "");
+            if (!s.isEmpty()) set.add(s);
+        }
+        return set;
+    }
+
+    private int computeHighestAllocatedGenerationLocked() {
         int maxGen = 0;
         File[] files = manifestsDir.listFiles();
         if (files != null) {
@@ -702,11 +995,15 @@ public final class BackupStore {
         }
     }
 
-    private void writeIndexLocked(@NonNull List<JSONObject> metaEntries) throws IOException {
+    private void writeIndexLocked(@NonNull List<JSONObject> metaEntries, int latestAllocatedGeneration)
+        throws IOException {
         try {
             JSONObject indexObj = new JSONObject();
             indexObj.put("schemaVersion", BackupManifest.SCHEMA_VERSION);
             indexObj.put("updatedAt", System.currentTimeMillis());
+            indexObj.put("latestAllocatedGeneration", latestAllocatedGeneration);
+            int latestRecoverable = metaEntries.isEmpty() ? 0 : metaEntries.get(0).optInt("generation", 0);
+            indexObj.put("latestRecoverableGeneration", latestRecoverable);
             JSONArray arr = new JSONArray();
             for (JSONObject entry : metaEntries) {
                 arr.put(entry);
@@ -719,10 +1016,14 @@ public final class BackupStore {
         }
     }
 
-    private void pruneOldGenerationsAndGarbageCollectLocked(@NonNull ScanResult scan, int retainCount) {
-        // 遇到无法确认状态的读取异常/密钥异常时，暂停一切破坏性轮转与垃圾回收
-        if (scan.indeterminateError) {
-            recordDiag("backup.gc.paused_indeterminate", "kept_all");
+    private void pruneOldGenerationsAndGarbageCollectLocked(
+        @NonNull ScanResult scan,
+        int retainCount,
+        boolean pauseDestructiveGc
+    ) {
+        // 遇到无法确认状态的读取异常/密钥异常/日志损坏时，暂停一切破坏性轮转与垃圾回收
+        if (scan.indeterminateError || pauseDestructiveGc) {
+            recordDiag("backup.gc.paused_indeterminate", pauseDestructiveGc ? "oplog_corrupt" : "kept_all");
             return;
         }
         // 仅当确认存在至少 retainCount (>=2) 个真正可完整恢复版本时，才允许删除更早的可恢复旧版本
@@ -847,27 +1148,34 @@ public final class BackupStore {
                 }
             }
 
+            int latestAllocated = computeHighestAllocatedGenerationLocked();
             if (entries == null) {
                 rescanned = true;
                 ScanResult scan = scanManifestsLocked();
                 entries = scan.recoverableMetaEntries;
                 corruptCount = scan.corruptCount;
-                recordDiag("backup.index_rescanned", "valid=" + entries.size() + " corrupt=" + corruptCount);
+                recordDiag(
+                    "backup.index_rescanned",
+                    "valid=" + entries.size() + " corrupt=" + corruptCount + " allocated=" + latestAllocated
+                );
                 if (!entries.isEmpty()) {
                     try {
-                        writeIndexLocked(entries);
+                        writeIndexLocked(entries, latestAllocated);
                     } catch (IOException ignored) {
                         // 重建索引写盘失败不影响返回已扫描到的有效世代
                     }
                 }
             }
 
+            int latestRecoverable = entries.isEmpty() ? 0 : entries.get(0).optInt("generation", 0);
             JSONObject ret = new JSONObject();
             JSONArray arr = new JSONArray();
             for (JSONObject entry : entries) {
                 arr.put(entry);
             }
             ret.put("generations", arr);
+            ret.put("latestAllocatedGeneration", latestAllocated);
+            ret.put("latestRecoverableGeneration", latestRecoverable);
             ret.put("corruptManifestCount", corruptCount);
             ret.put("rescanned", rescanned);
             return ret;
@@ -1000,7 +1308,17 @@ public final class BackupStore {
     // 可恢复操作意图日志（operations/op-log.enc）
     // -----------------------------------------------------------------------
 
-    private JSONObject readOpLogLocked() throws IOException {
+    private static final class OpLogReadResult {
+        final JSONObject opLog;
+        final boolean corrupt;
+
+        OpLogReadResult(@NonNull JSONObject opLog, boolean corrupt) {
+            this.opLog = opLog;
+            this.corrupt = corrupt;
+        }
+    }
+
+    private OpLogReadResult readOpLogCheckedLocked() throws IOException {
         if (!opLogFile.exists() || !opLogFile.isFile()) {
             JSONObject fresh = new JSONObject();
             try {
@@ -1009,7 +1327,7 @@ public final class BackupStore {
             } catch (JSONException ignored) {
                 // ignore
             }
-            return fresh;
+            return new OpLogReadResult(fresh, false);
         }
         try {
             byte[] plain = decryptChecked(readAllBytes(opLogFile));
@@ -1017,7 +1335,7 @@ public final class BackupStore {
             if (!obj.has("operations")) {
                 obj.put("operations", new JSONArray());
             }
-            return obj;
+            return new OpLogReadResult(obj, false);
         } catch (BackupCrypto.KeystoreUnavailableException e) {
             throw e;
         } catch (Exception e) {
@@ -1029,8 +1347,12 @@ public final class BackupStore {
             } catch (JSONException ignored) {
                 // ignore
             }
-            return fresh;
+            return new OpLogReadResult(fresh, true);
         }
+    }
+
+    private JSONObject readOpLogLocked() throws IOException {
+        return readOpLogCheckedLocked().opLog;
     }
 
     private void writeOpLogLocked(@NonNull JSONObject opLog) throws IOException {
@@ -1086,6 +1408,9 @@ public final class BackupStore {
                         entry.put(k, extra.opt(k));
                     }
                 }
+            }
+            if (!entry.has("baselineGeneration")) {
+                entry.put("baselineGeneration", computeHighestAllocatedGenerationLocked());
             }
             ops.put(entry);
             writeOpLogLocked(opLog);
@@ -1180,6 +1505,8 @@ public final class BackupStore {
                 if (!keyHealthy) {
                     ret.put("lastError", "Android Keystore 密钥不可用，已保留历史备份文件");
                     ret.put("generations", new JSONArray());
+                    ret.put("latestAllocatedGeneration", computeHighestAllocatedGenerationLocked());
+                    ret.put("latestRecoverableGeneration", 0);
                     ret.put("corruptManifestCount", 0);
                     ret.put("emptyLibraryIntent", false);
                     ret.put("pendingOperations", new JSONArray());
@@ -1187,6 +1514,8 @@ public final class BackupStore {
                 }
                 JSONObject listed = listGenerations();
                 ret.put("generations", listed.getJSONArray("generations"));
+                ret.put("latestAllocatedGeneration", listed.optInt("latestAllocatedGeneration", 0));
+                ret.put("latestRecoverableGeneration", listed.optInt("latestRecoverableGeneration", 0));
                 ret.put("corruptManifestCount", listed.optInt("corruptManifestCount", 0));
                 ret.put("rescanned", listed.optBoolean("rescanned", false));
                 JSONObject opLog = readOpLogLocked();
@@ -1207,6 +1536,8 @@ public final class BackupStore {
                 ret.put("keystoreHealthy", false);
                 ret.put("lastError", e.getMessage());
                 ret.put("generations", new JSONArray());
+                ret.put("latestAllocatedGeneration", computeHighestAllocatedGenerationLocked());
+                ret.put("latestRecoverableGeneration", 0);
                 ret.put("corruptManifestCount", 0);
                 ret.put("emptyLibraryIntent", false);
                 ret.put("pendingOperations", new JSONArray());
@@ -1214,6 +1545,8 @@ public final class BackupStore {
                 ret.put("keystoreHealthy", true);
                 ret.put("lastError", e.getMessage() != null ? e.getMessage() : "读取备份状态失败");
                 ret.put("generations", new JSONArray());
+                ret.put("latestAllocatedGeneration", computeHighestAllocatedGenerationLocked());
+                ret.put("latestRecoverableGeneration", 0);
                 ret.put("corruptManifestCount", 0);
                 ret.put("emptyLibraryIntent", false);
                 ret.put("pendingOperations", new JSONArray());
