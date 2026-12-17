@@ -312,6 +312,17 @@ export class PlayerEngine {
     this.emit();
   }
 
+  /**
+   * 仅替换当前已加载章的数据（例如逐句校正「仅保存修改」后的行内容），
+   * 保留当前句索引与播放状态：不重载章节、不回到第 0 句、不改变正在播放的音频。
+   */
+  replaceChapter(chapter: Chapter): void {
+    if (!this.chapter || this.chapter.id !== chapter.id) return;
+    this.chapter = chapter;
+    this.lineIndex = this.clampLineIndex(this.lineIndex);
+    this.emit();
+  }
+
   private clampLineIndex(index: number): number {
     const lastIndex = this.lines.length - 1;
     if (lastIndex < 0) return 0;

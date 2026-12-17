@@ -195,6 +195,19 @@ describe('PlayerEngine', () => {
     expect(snapshot.chapterTitle).toBe('第一章 夜市初遇');
   });
 
+  it('replaceChapter 只刷新当前章数据，保留当前句与播放状态', () => {
+    const engine = new PlayerEngine();
+    engine.loadChapter(makeChapter(3), 1);
+    engine.play();
+    const base = makeChapter(3);
+    const next = { ...base, lines: base.lines.map((l, i) => (i === 1 ? { ...l, styleTag: '(低沉)' } : l)) };
+    engine.replaceChapter(next);
+    const snapshot = engine.getSnapshot();
+    expect(snapshot.lineIndex).toBe(1);
+    expect(snapshot.status).toBe('playing');
+    expect(snapshot.currentLine?.styleTag).toBe('(低沉)');
+  });
+
   it('播放 / 暂停 / 切换状态', () => {
     const engine = new PlayerEngine();
     engine.loadChapter(makeChapter(3));

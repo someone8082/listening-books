@@ -435,6 +435,53 @@ describe('M1-2 消歧动作端到端持久化（跨章同步 + 重启保持 + �
     expect((await listChapters(minimalBook.id))[0].lines[0].speakerId).toBe(formal?.id);
   });
 
+  it('两个正式角色共享同一别名时不自动合并，交换模型返回顺序结果一致', async () => {
+    const run = async (id: string, names: string[]) => {
+      const book: Book = {
+        id,
+        title: id,
+        importedAt: 1,
+        chapterCount: 1,
+        totalChars: 12,
+        lastChapterIndex: 0,
+        lastLineIndex: 0,
+        castMode: 'multi',
+        aiParsedChapters: 0,
+      };
+      const narrator = makeNarratorCharacter(id);
+      const lines = ['到了。', '出发。', '再见。'].map((text, index) => ({
+        id: `${id}:line${index}`,
+        index,
+        text,
+        isDialogue: true,
+        speakerId: narrator.id,
+      }));
+      await saveBookWithChapters(
+        book,
+        [{ id: `${id}:0`, bookId: id, index: 0, title: '第一章', charCount: 12, lines }],
+        [narrator],
+      );
+      await openBook(id);
+      await applyAnnotation(id, `${id}:0`, {
+        characters: names.map((name) => ({ name, aliases: ['顾队'], gender: 'male' })),
+        lines: ['顾沉', '顾明', '顾队'].map((speaker, i) => ({ i, speaker })),
+        omitPlainNarrator: false,
+      });
+      const chars = await listCharacters(id);
+      const chap = (await listChapters(id))[0];
+      return {
+        names: chars.filter((c) => !c.isNarrator).map((c) => c.name).sort(),
+        lineSpeakers: chap.lines.map((l) => chars.find((c) => c.id === l.speakerId)?.name ?? '?'),
+      };
+    };
+    const a = await run('alias-shared-a', ['顾沉', '顾明']);
+    const b = await run('alias-shared-b', ['顾明', '顾沉']);
+    expect(a.names).toEqual(['顾沉', '顾明'].sort());
+    expect(b.names).toEqual(a.names);
+    expect(a.lineSpeakers).toEqual(['顾沉', '顾明', '旁白']);
+    expect(b.lineSpeakers).toEqual(a.lineSpeakers);
+  });
+
   it('逐句语气编辑拥有独立人工锁，主动清空后 AI 重跑不得恢复标签', async () => {
     const { book, chapters, characters } = buildDisambiguationFixture();
     chapters[0].lines[1] = {

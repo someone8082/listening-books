@@ -1194,6 +1194,15 @@ export function loadChapter(
   if (playerEngine.getSnapshot().sleepTimer.mode === 'duration') ensureTicker();
 }
 
+/**
+ * 当前已加载章的内容被就地修改（逐句校正「仅保存修改」）后，只同步章节数据：
+ * 不 bumpGeneration、不重设当前句/播放态、不触发任何合成请求。
+ */
+export function syncLoadedChapter(chapter: Chapter): void {
+  if (playerEngine.getSnapshot().chapterId !== chapter.id) return;
+  playerEngine.replaceChapter(chapter);
+}
+
 export function play(): void {
   const snapshot = playerEngine.getSnapshot();
   if (snapshot.lines.length === 0) return;

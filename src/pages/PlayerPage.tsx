@@ -7,7 +7,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { CharacterProfile, ScriptLine } from '../types/models';
 import { findSpeakerCharacter, speakerColorVar } from '../core/characterBinding';
-import { audioBackend } from '../core/audioBackend';
 import { getCachedAudioPresenceBatch, subscribeAudioCacheChanged } from '../core/audioCache';
 import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { formatRate, formatSeekStep, formatRemaining } from '../core/playerEngine';
@@ -48,6 +47,7 @@ import {
   setSleepTimer,
   skipBy,
   seekWithinLine,
+  syncLoadedChapter,
   usePlaybackProgress,
   usePlayerSnapshot,
   useRealtimeCooldown,
@@ -90,6 +90,35 @@ export function isLineCorrectionContextCurrent(input: {
   );
 }
 
+/**
+ * 试听/重合成结束后是否还允许「恢复原来的句子和播放态」。
+ * 只在上下文未变、用户没挪到别的句、也没开始新播放时才恢复，避免旧操作把新播放拉回旧进度。
+ */
+export function isCorrectionRestoreContextCurrent(input: {
+  activeBookId: string | null;
+  expectedBookId: string | undefined;
+  playerChapterId: string | undefined;
+  restoreChapterId: string;
+  playerLineIndex: number;
+  restoreLineIndex: number;
+  playerStatus: string;
+}): boolean {
+  return (
+    input.activeBookId === input.expectedBookId &&
+    input.playerChapterId === input.restoreChapterId &&
+    input.playerLineIndex === input.restoreLineIndex &&
+    input.playerStatus !== 'playing'
+  );
+}
+
+export interface CorrectionRestorePoint {
+  sequence: number;
+  wasPlaying: boolean;
+  chapterId: string;
+  lineIndex: number;
+  positionSec?: number;
+}
+
 export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const snapshot = usePlayerSnapshot();
   const playback = usePlaybackProgress();
@@ -115,12 +144,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const correctionAbortRef = useRef<AbortController | null>(null);
   const correctionSeqRef = useRef(0);
   const previewHandleRef = useRef<AudioPlaybackHandle | null>(null);
-  const correctionRestoreRef = useRef<{
-    wasPlaying: boolean;
-    chapterId: string;
-    lineIndex: number;
-    positionSec?: number;
-  } | null>(null);
+  const correctionRestoreRef = useRef<CorrectionRestorePoint | null>(null);
   const [readerOpen, setReaderOpen] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const listRef = useRef<HTMLDivElement>(null);
@@ -137,12 +161,12 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   }, []);
 
   useEffect(() => {
-    const hadCorrection = correctionTarget !== null || correctionBusy !== null;
+    // 换书/换章只清理本页的逐句校正状态；不能 stop 共享 audioBackend——
+    // 那会把切章后刚开始的新播放停掉（旧校正操作不得影响新播放）。
     correctionAbortRef.current?.abort();
     previewHandleRef.current?.stop();
     previewHandleRef.current = null;
     correctionRestoreRef.current = null;
-    if (hadCorrection) audioBackend.stop();
     correctionAbortRef.current = null;
     correctionSeqRef.current += 1;
     setCorrectionBusy(null);
@@ -292,10 +316,22 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     }
   };
 
-  const restoreAfterPreview = (restore: { wasPlaying: boolean; chapterId: string; lineIndex: number; positionSec?: number }): void => {
+  const restoreAfterPreview = (restore: CorrectionRestorePoint): void => {
     const currentState = appStore.get();
-    if (currentState.activeBookId !== book?.id) return;
-    if (playerEngine.getSnapshot().chapterId !== restore.chapterId) return;
+    const snap = playerEngine.getSnapshot();
+    if (
+      !isCorrectionRestoreContextCurrent({
+        activeBookId: currentState.activeBookId,
+        expectedBookId: book?.id,
+        playerChapterId: snap.chapterId,
+        restoreChapterId: restore.chapterId,
+        playerLineIndex: snap.lineIndex,
+        restoreLineIndex: restore.lineIndex,
+        playerStatus: snap.status,
+      })
+    ) {
+      return;
+    }
     restoreAfterCorrection(restore.wasPlaying, restore.chapterId, restore.lineIndex, restore.positionSec ?? 0);
   };
 
@@ -322,7 +358,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     const chapterId = snapshot.chapterId;
     const playbackLineIndex = snapshot.lineIndex;
     correctionRestoreRef.current = wasPlaying
-      ? { wasPlaying, chapterId, lineIndex: playbackLineIndex, positionSec: playback.positionSec }
+      ? { sequence, wasPlaying, chapterId, lineIndex: playbackLineIndex, positionSec: playback.positionSec }
       : null;
     if (wasPlaying) pause();
     setCorrectionBusy('preview');
@@ -359,7 +395,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         correctionAbortRef.current = null;
       }
       const restore = correctionRestoreRef.current;
-      if (restore) {
+      if (restore && restore.sequence === sequence) {
         correctionRestoreRef.current = null;
         restoreAfterPreview(restore);
       }
@@ -375,6 +411,9 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     const wasPlaying = snapshot.status === 'playing';
     const chapterId = snapshot.chapterId;
     const playbackLineIndex = snapshot.lineIndex;
+    correctionRestoreRef.current = wasPlaying
+      ? { sequence, wasPlaying, chapterId, lineIndex: playbackLineIndex, positionSec: playback.positionSec }
+      : null;
     pause();
     setCorrectionBusy('save');
     try {
@@ -405,16 +444,27 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         audioVersion: correctedLine.audioVersion,
       });
       if (!correctionContextIsCurrent(line, sequence, controller.signal) || !updated) return;
+      correctionRestoreRef.current = null;
       loadChapter(updated, updated.lines.findIndex((item) => item.id === line.id), { skipFlush: true });
       setCorrectionTarget(null);
       showToast(result.cacheUpdated ? '已保存并替换这一句音频' : '已保存这一句修正', 'success');
       if (wasPlaying) play();
     } catch (error) {
       if (!controller.signal.aborted) showToast(error instanceof Error ? error.message : '重新合成失败，已保留原音频', 'error');
+      const snap = playerEngine.getSnapshot();
       if (
-        appStore.get().activeBookId === book?.id &&
-        playerEngine.getSnapshot().chapterId === chapterId
+        correctionSeqRef.current === sequence &&
+        isCorrectionRestoreContextCurrent({
+          activeBookId: appStore.get().activeBookId,
+          expectedBookId: book?.id,
+          playerChapterId: snap.chapterId,
+          restoreChapterId: chapterId,
+          playerLineIndex: snap.lineIndex,
+          restoreLineIndex: playbackLineIndex,
+          playerStatus: snap.status,
+        })
       ) {
+        correctionRestoreRef.current = null;
         restoreAfterCorrection(wasPlaying, chapterId, playbackLineIndex);
       }
     } finally {
@@ -427,7 +477,6 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
 
   const saveCorrectionOnly = async (line: ScriptLine, draft: LineCorrectionDraft): Promise<void> => {
     const chapterId = snapshot.chapterId;
-    const wasPlaying = snapshot.status === 'playing';
     const updated = await saveLineCorrection(chapterId, line.id, {
       ...(draft.speakerId !== line.speakerId ? { speakerId: draft.speakerId } : {}),
       ...(draft.directingTouched
@@ -436,10 +485,11 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     });
     if (!updated) return;
     if (appStore.get().activeBookId !== book?.id) return;
-    loadChapter(updated, updated.lines.findIndex((item) => item.id === line.id), { skipFlush: true });
+    // 仅保存：把修改后的章节数据同步给已加载的播放器，不重载章节、不改当前句索引、
+    // 不重设播放态，也不发起任何合成请求（在线播放中更不得跳回被修改的句子）。
+    syncLoadedChapter(updated);
     setCorrectionTarget(null);
     showToast('已保存逐句修改（未发起合成）', 'success');
-    if (wasPlaying) play();
   };
 
   const { lines, lineIndex, status } = snapshot;

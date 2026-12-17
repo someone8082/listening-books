@@ -15,10 +15,13 @@ import {
   forceSynthesizeLineAudio,
   planChapterExportSegments,
   planChapterSegments,
+  playerEngine,
   setVoiceResolver,
+  syncLoadedChapter,
 } from '../src/state/player';
 import { appStore, openBook, saveLineCorrection } from '../src/state/store';
-import { isLineCorrectionContextCurrent } from '../src/pages/PlayerPage';
+import { isCorrectionRestoreContextCurrent, isLineCorrectionContextCurrent } from '../src/pages/PlayerPage';
+import { lineCorrectionSpeakerFallbackLabel } from '../src/components/LineCorrectionSheet';
 import { clearAllStores, listChapters, saveBookWithChapters } from '../src/storage/db';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Book, Chapter, ScriptLine } from '../src/types/models';
@@ -136,7 +139,7 @@ describe('M1-R01/R02/R09 单句重合成版本隔离', () => {
     expect(after.segments.map((seg) => [seg.startIndex, seg.endIndex])).toEqual([[0, 0], [1, 1], [2, 2]]);
     const hit = await getCachedAudioWithSource(result.key);
     expect([...new Uint8Array(await hit!.entry.blob.arrayBuffer())]).toEqual([...newBytes]);
-    expect(getCachedAudio(oldKey)).toBeTruthy();
+    expect(await getCachedAudio(oldKey)).toBeTruthy();
 
     appStore.set((prev) => ({ ...prev, activeBookId: null, activeBook: null, activeChapters: [], characters: [] }));
     await openBook(BOOK_ID);
@@ -298,5 +301,46 @@ describe('M1-R08 取消与播放隔离（上下文守卫）', () => {
     expect(isLineCorrectionContextCurrent({ ...base, currentSequence: 4 })).toBe(false);
     expect(isLineCorrectionContextCurrent({ ...base, activeBookId: 'book-b' })).toBe(false);
     expect(isLineCorrectionContextCurrent({ ...base, playerChapterId: 'book-a:1' })).toBe(false);
+  });
+
+  it('旧操作的恢复只在上下文未变、未挪句且未开始新播放时允许', () => {
+    const base = {
+      activeBookId: 'book-a',
+      expectedBookId: 'book-a',
+      playerChapterId: 'book-a:0',
+      restoreChapterId: 'book-a:0',
+      playerLineIndex: 2,
+      restoreLineIndex: 2,
+      playerStatus: 'paused',
+    };
+    expect(isCorrectionRestoreContextCurrent(base)).toBe(true);
+    expect(isCorrectionRestoreContextCurrent({ ...base, playerStatus: 'playing' })).toBe(false);
+    expect(isCorrectionRestoreContextCurrent({ ...base, playerLineIndex: 5 })).toBe(false);
+    expect(isCorrectionRestoreContextCurrent({ ...base, playerChapterId: 'book-a:1' })).toBe(false);
+    expect(isCorrectionRestoreContextCurrent({ ...base, activeBookId: 'book-b' })).toBe(false);
+  });
+});
+
+describe('M1-X08 逐句校正弹层说话人预填', () => {
+  it('旁白与未知说话人没有 CharacterProfile 时仍有可见下拉选项文案', () => {
+    expect(lineCorrectionSpeakerFallbackLabel('narrator')).toBe('旁白');
+    expect(lineCorrectionSpeakerFallbackLabel('unknown')).toBe('未知说话人');
+    expect(lineCorrectionSpeakerFallbackLabel('book:guchen')).toBeUndefined();
+  });
+});
+
+describe('M1-X05/P1-2 仅保存同步', () => {
+  it('syncLoadedChapter 只刷新行内容，不改变当前句索引与播放状态', () => {
+    const base = makeChapter([line(0, '一。'), line(1, '二。')]);
+    playerEngine.loadChapter(base, 1);
+    playerEngine.play();
+    const updated = { ...base, lines: base.lines.map((l, i) => (i === 0 ? { ...l, styleTag: '(低沉)' } : l)) };
+    syncLoadedChapter(updated);
+    const snap = playerEngine.getSnapshot();
+    expect(snap.lineIndex).toBe(1);
+    expect(snap.status).toBe('playing');
+    expect(snap.lines[0].styleTag).toBe('(低沉)');
+    playerEngine.pause();
+    playerEngine.loadChapter(makeChapter([]), 0);
   });
 });

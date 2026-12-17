@@ -751,6 +751,16 @@ export async function applyAnnotation(
     return false;
   };
 
+  // 本次返回里被多个候选角色共同声称的名称/别名是歧义线索：不能作为「唯一别名」把
+  // 另一个正式角色并进已有角色（否则结果会随模型返回顺序变化，谁先被处理谁吞并对方）。
+  const incomingTermCount = new Map<string, number>();
+  for (const ac of result.characters) {
+    const terms = new Set(
+      [ac.name.trim(), ...(ac.aliases ?? []).map((a) => a.trim())].filter(Boolean),
+    );
+    for (const term of terms) incomingTermCount.set(term, (incomingTermCount.get(term) ?? 0) + 1);
+  }
+
   for (const ac of result.characters) {
     const name = ac.name.trim();
     if (!name || isUnknownSpeakerLabel(name)) continue;
@@ -762,7 +772,9 @@ export async function applyAnnotation(
     }
     if (!existingId) {
       for (const alias of ac.aliases ?? []) {
-        const hitIds = nameToId.get(alias.trim()) ?? [];
+        const aliasText = alias.trim();
+        if (incomingTermCount.get(aliasText) !== 1) continue;
+        const hitIds = nameToId.get(aliasText) ?? [];
         if (hitIds.length !== 1) continue;
         const hitId = hitIds[0];
         const candidateExisting = characters.find((c) => c.id === hitId);

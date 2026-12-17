@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { CharacterProfile, ScriptLine } from '../types/models';
+import { NARRATOR_ID, UNKNOWN_SPEAKER_ID, type CharacterProfile, type ScriptLine } from '../types/models';
 
 export interface LineCorrectionDraft {
   speakerId: string;
@@ -7,6 +7,16 @@ export interface LineCorrectionDraft {
   inlineTag: string;
   directingHint: string;
   directingTouched: boolean;
+}
+
+/**
+ * 说话人 select 找不到同 id 的 CharacterProfile 时（新书未改派前旁白='narrator'、
+ * 待解析对白='unknown'）的显示文案，避免下拉框空白还覆盖用户原有 speakerId。
+ */
+export function lineCorrectionSpeakerFallbackLabel(speakerId: string): string | undefined {
+  if (speakerId === NARRATOR_ID) return '旁白';
+  if (speakerId === UNKNOWN_SPEAKER_ID) return '未知说话人';
+  return undefined;
 }
 
 interface LineCorrectionSheetProps {
@@ -72,6 +82,11 @@ export function LineCorrectionSheet({
     updateDirecting({ inlineTag: draft.inlineTag === value ? '' : value });
   };
 
+  const hasSpeakerOption = characters.some((character) => character.id === draft.speakerId);
+  const speakerFallback = hasSpeakerOption
+    ? undefined
+    : lineCorrectionSpeakerFallbackLabel(draft.speakerId) ?? draft.speakerId;
+
   return (
     <div class="scrim" role="presentation" onClick={busy ? undefined : onClose}>
       <div
@@ -92,6 +107,9 @@ export function LineCorrectionSheet({
             disabled={busy !== null}
             onChange={(event) => update({ speakerId: event.currentTarget.value })}
           >
+            {speakerFallback ? (
+              <option value={draft.speakerId}>{speakerFallback}</option>
+            ) : null}
             {characters.map((character) => (
               <option key={character.id} value={character.id}>
                 {character.isNarrator ? '旁白' : character.name}
