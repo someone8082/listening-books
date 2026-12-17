@@ -140,8 +140,8 @@ jobs:
               errors += int(r.get('errors', 0))
               skipped += int(r.get('skipped', 0))
           print(f"robolectric tests={total} failures={failures} errors={errors} skipped={skipped} files={len(files)}")
-          if len(files) == 0 or total < 8 or skipped != 0 or failures != 0 or errors != 0:
-              print("::error::Android 单测不足 8 条或存在跳过/失败")
+          if len(files) == 0 or total < 19 or skipped != 0 or failures != 0 or errors != 0:
+              print("::error::Android 单测不足 19 条或存在跳过/失败")
               sys.exit(1)
           PY
 
@@ -181,6 +181,33 @@ jobs:
         run: |
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+
+          has_dex_class() {
+            local APK="$1"
+            local CLASS_DESC="$2"
+            python3 - "$APK" "$CLASS_DESC" <<'PY'
+          import struct, sys, zipfile
+          apk, target = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(apk) as z:
+              for name in z.namelist():
+                  if not (name.startswith("classes") and name.endswith(".dex")):
+                      continue
+                  d = z.read(name)
+                  _, str_off, _, typ_off = struct.unpack_from("<IIII", d, 56)
+                  cls_sz, cls_off = struct.unpack_from("<II", d, 96)
+                  for i in range(cls_sz):
+                      t_idx, = struct.unpack_from("<I", d, cls_off + i * 32)
+                      s_idx, = struct.unpack_from("<I", d, typ_off + t_idx * 4)
+                      off, = struct.unpack_from("<I", d, str_off + s_idx * 4)
+                      while d[off] & 0x80:
+                          off += 1
+                      off += 1
+                      end = d.index(0, off)
+                      if d[off:end].decode("utf-8", "replace") == target:
+                          sys.exit(0)
+          sys.exit(1)
+          PY
+          }
 
           EXPECTED_SHA=""
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -337,8 +364,8 @@ jobs:
               echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
               exit 1
             fi
-            if unzip -p "$AP" 'classes*.dex' | grep -qa 'MockTestFaultPlugin'; then
-              echo "::error::$AP 不应包含 mockTest 专用 MockTestFaultPlugin"
+            if has_dex_class "$AP" 'Lcn/qinggu/tts/mocktest/MockTestFaultPlugin;'; then
+              echo "::error::$AP 不应包含 mockTest 专用 MockTestFaultPlugin 类定义"
               exit 1
             fi
           done
@@ -365,8 +392,8 @@ jobs:
               echo "::error::mockTest 内置测试 CA 指纹不符: $CA_FP"
               exit 1
             fi
-            if ! unzip -p "$MOCK_APK" 'classes*.dex' | grep -qa 'MockTestFaultPlugin'; then
-              echo "::error::mockTest APK 缺少 MockTestFaultPlugin"
+            if ! has_dex_class "$MOCK_APK" 'Lcn/qinggu/tts/mocktest/MockTestFaultPlugin;'; then
+              echo "::error::mockTest APK 缺少 MockTestFaultPlugin 类定义"
               exit 1
             fi
           elif [ "$EVENT_NAME" = "pull_request" ]; then
