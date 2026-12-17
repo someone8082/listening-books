@@ -240,6 +240,34 @@ describe('applyAnnotationToLines 回填规则（省略旁白 / 漏行 / 人工�
     expect(lines[1].styleTag).toBe('(笑)');
   });
 
+  it('用户手动清空语气后（manualDirecting）重跑解析不复活标签', () => {
+    const existing: ScriptLine[] = [
+      line({
+        id: 'l0',
+        index: 0,
+        isDialogue: true,
+        speakerId: 'c:atang',
+        styleTag: undefined,
+        inlineTag: undefined,
+        directingHint: undefined,
+        manualDirecting: true,
+      }),
+    ];
+    const { lines } = applyAnnotationToLines(
+      existing,
+      {
+        characters: [],
+        lines: [{ i: 0, speaker: '阿棠', tag: '(哽咽)', inlineTag: '[轻叹]', hint: '放慢语速' }],
+      },
+      nameToId,
+      'b:narrator',
+    );
+    expect(lines[0].manualDirecting).toBe(true);
+    expect(lines[0].styleTag).toBeUndefined();
+    expect(lines[0].inlineTag).toBeUndefined();
+    expect(lines[0].directingHint).toBeUndefined();
+  });
+
   it('模型漏返回对白行时记入 omittedDialogueCount，不盲目抹掉既有说话人', () => {
     const existing: ScriptLine[] = [
       line({ id: 'l0', index: 0, isDialogue: true, speakerId: 'c:atang' }),
@@ -253,6 +281,7 @@ describe('applyAnnotationToLines 回填规则（省略旁白 / 漏行 / 人工�
     expect(lines[0].speakerId).toBe('c:atang');
     expect(omittedDialogueCount).toBe(1);
   });
+
 });
 
 describe('BM25 检索排序', () => {

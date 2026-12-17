@@ -10,6 +10,7 @@ import type {
   Chapter,
   ClonedVoice,
   CharacterProfile,
+  ScriptLine,
 } from '../types/models';
 import { validateBackupDbSnapshot } from '../core/backupValidation';
 
@@ -216,6 +217,60 @@ export async function putChapter(chapter: Chapter): Promise<void> {
   });
 }
 
+/** 在单个章节 readwrite 事务内读取最新行并写回校正字段，避免旧快照覆盖并发章节更新。 */
+export async function updateChapterLine(
+  chapterId: string,
+  lineId: string,
+  patch: Partial<Pick<ScriptLine, 'speakerId' | 'styleTag' | 'inlineTag' | 'directingHint' | 'manualSpeaker' | 'manualDirecting'>>,
+): Promise<Chapter | null> {
+  return trackDbWrite(async () => {
+    const db = await openDb();
+    const tx = db.transaction('chapters', 'readwrite');
+    const chapterStore = tx.objectStore('chapters');
+    const chapter = await wrapRequest<Chapter | undefined>(
+      chapterStore.get(chapterId) as IDBRequest<Chapter | undefined>,
+    );
+    if (!chapter) {
+      await wrapTransaction(tx);
+      return null;
+    }
+    const lineIndex = chapter.lines.findIndex((line) => line.id === lineId);
+    if (lineIndex < 0) {
+      await wrapTransaction(tx);
+      return null;
+    }
+    const lines = [...chapter.lines];
+    lines[lineIndex] = { ...lines[lineIndex], ...patch };
+    const updated = { ...chapter, lines };
+    chapterStore.put(updated);
+    await wrapTransaction(tx);
+    return updated;
+  });
+}
+
+/** 原子提交跨章角色合并：目标角色、所有改派章节和源角色删除共享同一 IDB 事务。 */
+export async function commitCharacterMerge(
+  target: CharacterProfile | null,
+  changedChapters: readonly Chapter[],
+  sourceIds: readonly string[],
+): Promise<void> {
+  return trackDbWrite(async () => {
+    const db = await openDb();
+    const tx = db.transaction(['chapters', 'characters'], 'readwrite');
+    try {
+      const chapterStore = tx.objectStore('chapters');
+      const characterStore = tx.objectStore('characters');
+      if (target) characterStore.put(target);
+      for (const chapter of changedChapters) chapterStore.put(chapter);
+      for (const sourceId of sourceIds) characterStore.delete(sourceId);
+    } catch (error) {
+      tx.abort();
+      throw error;
+    }
+    await wrapTransaction(tx);
+  });
+}
+
 /**
  * 原子更新或清理单本书的重跑断点（仅当书籍仍存在时写入，避免删书后回写）。
  */
@@ -346,6 +401,31 @@ export async function updateBookCastMode(
       return null;
     }
     const nextBook: Book = { ...existingBook, castMode };
+    booksStore.put(nextBook);
+    await wrapTransaction(tx);
+    return nextBook;
+  });
+}
+
+/** 在最新 Book 行上原子更新本书默认克隆音色；undefined 表示恢复跟随全局默认。 */
+export async function updateBookDefaultClonedVoice(
+  bookId: string,
+  defaultClonedVoiceId: string | undefined,
+): Promise<Book | null> {
+  return trackDbWrite(async () => {
+    const db = await openDb();
+    const tx = db.transaction('books', 'readwrite');
+    const booksStore = tx.objectStore('books');
+    const existingBook = await wrapRequest<Book | undefined>(
+      booksStore.get(bookId) as IDBRequest<Book | undefined>,
+    );
+    if (!existingBook) {
+      await wrapTransaction(tx);
+      return null;
+    }
+    const nextBook: Book = { ...existingBook };
+    if (defaultClonedVoiceId) nextBook.defaultClonedVoiceId = defaultClonedVoiceId;
+    else delete nextBook.defaultClonedVoiceId;
     booksStore.put(nextBook);
     await wrapTransaction(tx);
     return nextBook;

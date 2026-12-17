@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  commitCharacterMerge,
   clearAudioCache,
   deleteBook,
   deleteClonedVoice,
@@ -21,6 +22,7 @@ import {
   resetDbCacheForTest,
   saveBookWithChapters,
   updateReadingProgress,
+  updateBookDefaultClonedVoice,
   type StoreName,
 } from '../src/storage/db';
 import type { Book, Chapter, CharacterProfile, ClonedVoice } from '../src/types/models';
@@ -125,6 +127,24 @@ describe('books / chapters CRUD', () => {
     expect(book?.lastLineIndex).toBe(7);
   });
 
+  it('仅更新目标书默认音色并保留其余最新书籍字段', async () => {
+    await putBook(makeBook('voice-a', { pendingReparse: {
+      remainingChapterIds: ['voice-a:1'],
+      totalChapters: 2,
+      completedChapters: 1,
+      detailedDirecting: false,
+      updatedAt: 123,
+    } }));
+    await putBook(makeBook('voice-b', { defaultClonedVoiceId: 'voice-b-default' }));
+
+    const updated = await updateBookDefaultClonedVoice('voice-a', 'voice-a-default');
+
+    expect(updated?.defaultClonedVoiceId).toBe('voice-a-default');
+    expect(updated?.pendingReparse?.remainingChapterIds).toEqual(['voice-a:1']);
+    expect((await getBook('voice-a'))?.defaultClonedVoiceId).toBe('voice-a-default');
+    expect((await getBook('voice-b'))?.defaultClonedVoiceId).toBe('voice-b-default');
+  });
+
   it('不存在的书更新进度时安全返回', async () => {
     await expect(updateReadingProgress('missing', 3, 3)).resolves.toBeUndefined();
   });
@@ -151,6 +171,30 @@ describe('级联删除', () => {
     expect(await listChapters('b3')).toEqual([]);
     expect(await listCharacters('b3')).toEqual([]);
     expect((await listBooks()).map((b) => b.id)).toEqual(['keep']);
+  });
+});
+
+describe('跨章节角色合并事务', () => {
+  it('在同一数据库写事务中保存目标、改派章节并删除源角色', async () => {
+    const target = makeCharacter('merge-book', 'target');
+    const source = makeCharacter('merge-book', 'source');
+    const chapter0 = makeChapter('merge-book', 0);
+    const chapter1 = makeChapter('merge-book', 1);
+    await saveBookWithChapters(makeBook('merge-book'), [chapter0, chapter1], [target, source]);
+
+    const targetUpdated = { ...target, aliases: ['source-name'] };
+    const changedChapters = [
+      { ...chapter0, lines: [{ ...chapter0.lines[0] }, { ...chapter0.lines[1], speakerId: target.id }] },
+      { ...chapter1, lines: [{ ...chapter1.lines[0] }, { ...chapter1.lines[1], speakerId: target.id }] },
+    ];
+    await commitCharacterMerge(targetUpdated, changedChapters, [source.id]);
+
+    expect((await listCharacters('merge-book')).map((character) => character.id)).toEqual([target.id]);
+    expect((await listCharacters('merge-book'))[0].aliases).toEqual(['source-name']);
+    expect((await listChapters('merge-book')).map((chapter) => chapter.lines[1].speakerId)).toEqual([
+      target.id,
+      target.id,
+    ]);
   });
 });
 

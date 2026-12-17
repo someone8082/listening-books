@@ -92,6 +92,8 @@ export interface ScriptLine {
   skip?: boolean;
   /** 用户手动改派过说话人：重跑 AI 解析时保留人工指定，不覆写 */
   manualSpeaker?: boolean;
+  /** 用户手动确认过该句语气（包括主动清空标签）：重跑 AI 解析时保留人工选择 */
+  manualDirecting?: boolean;
 }
 
 export interface Chapter {

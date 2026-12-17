@@ -121,6 +121,12 @@ export function mergeAnnotationLine(
   ann: AnnotatedLine,
   speakerId: string,
 ): ScriptLine {
+  if (line.manualDirecting) {
+    return {
+      ...line,
+      speakerId,
+    };
+  }
   return {
     ...line,
     speakerId,
@@ -419,6 +425,11 @@ const UNKNOWN_SPEAKER_LABELS = new Set([
   '无明确说话人',
 ]);
 
+/** 占位标签不能进入角色库，也不能作为模型新角色的身份依据。 */
+export function isUnknownSpeakerLabel(name: string): boolean {
+  return UNKNOWN_SPEAKER_LABELS.has(name.trim().toLowerCase());
+}
+
 /** 校验并规整 LLM 标注：越界行号丢弃、未知名/空说话人回退旁白、去除非字符串 tag/hint */
 export function normalizeAnnotation(
   raw: unknown,
@@ -434,7 +445,7 @@ export function normalizeAnnotation(
       if (!item || typeof item !== 'object') continue;
       const c = item as Record<string, unknown>;
       const name = typeof c.name === 'string' ? c.name.trim() : '';
-      if (!name) continue;
+      if (!name || isUnknownSpeakerLabel(name)) continue;
       const character: AnnotatedCharacter = { name };
       if (Array.isArray(c.aliases)) {
         character.aliases = c.aliases.filter((a): a is string => typeof a === 'string').map((a) => a.trim());
@@ -465,7 +476,7 @@ export function normalizeAnnotation(
               ? l.role
               : '';
       let speaker = rawSpeaker.trim();
-      if (!speaker || UNKNOWN_SPEAKER_LABELS.has(speaker.toLowerCase())) speaker = '旁白';
+      if (!speaker || isUnknownSpeakerLabel(speaker)) speaker = '旁白';
       // 未知角色名也接受（可能是新角色）；但保留「旁白」语义
       const line: AnnotatedLine = { i, speaker };
       if (typeof l.tag === 'string' && l.tag.trim()) line.tag = l.tag.trim();
@@ -621,7 +632,7 @@ export interface ApplyLinesResult {
 export function applyAnnotationToLines(
   lines: readonly ScriptLine[],
   result: AnnotationResult,
-  nameToId: ReadonlyMap<string, string>,
+  nameToId: ReadonlyMap<string, string | readonly string[]>,
   narratorId: string,
 ): ApplyLinesResult {
   const byIndex = new Map(result.lines.map((l) => [l.i, l]));
@@ -635,12 +646,21 @@ export function applyAnnotationToLines(
     }
     if (ann) {
       const speakerName = ann.speaker?.trim();
-      const speakerId =
-        speakerName === '旁白'
-          ? narratorId
-          : speakerName
-            ? (nameToId.get(speakerName) ?? line.speakerId)
-            : line.speakerId;
+      const candidateIds = speakerName ? nameToId.get(speakerName) : undefined;
+      const candidates = candidateIds === undefined
+        ? []
+        : typeof candidateIds === 'string'
+          ? [candidateIds]
+          : [...candidateIds];
+      const speakerId = speakerName === '旁白'
+        ? narratorId
+        : !speakerName || candidates.length === 0
+          ? line.speakerId
+          : candidates.includes(line.speakerId)
+            ? line.speakerId
+            : candidates.length === 1
+              ? candidates[0]
+              : narratorId;
       return mergeAnnotationLine(line, ann, speakerId);
     }
     if (!line.isDialogue && result.omitPlainNarrator) {

@@ -15,7 +15,7 @@ import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
 import type { RestoreBackupSummary } from '../core/backup';
 import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
-import { applyAnnotationToLines, sanitizeChapterInlineTags } from '../core/aiService';
+import { applyAnnotationToLines, isUnknownSpeakerLabel, sanitizeChapterInlineTags } from '../core/aiService';
 import {
   computeSentenceCounts,
   makeCharacterProfile,
@@ -26,6 +26,7 @@ import {
 import {
   clearAudioCache as clearAudioCacheDb,
   commitChapterAnnotationIfBookExists,
+  commitCharacterMerge,
   deleteBook as deleteBookRecord,
   deleteCharacter as deleteCharacterRecord,
   deleteClonedVoice as deleteClonedVoiceRecord,
@@ -34,11 +35,13 @@ import {
   listChapters,
   listCharacters,
   listClonedVoices,
+  updateChapterLine,
   putChapter,
   putCharacter,
   putClonedVoice,
   saveBookWithChapters,
   updateBookCastMode,
+  updateBookDefaultClonedVoice,
   updateBookPendingReparse,
   updateReadingProgress,
 } from '../storage/db';
@@ -548,6 +551,7 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   if (sources.size === 0) return 0;
 
   const target = characters.find((c) => c.id === targetId);
+  if (!target || target.isNarrator) return 0;
   const sourceProfiles = characters.filter((c) => sources.has(c.id));
 
   let moved = 0;
@@ -568,31 +572,31 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   });
 
   // 将被合并角色的主名与别名并入目标角色，后续重跑 AI 解析可直接归并到目标角色
-  if (target && !target.isNarrator && sourceProfiles.length > 0) {
+  let mergedTarget: CharacterProfile | null = target && !target.isNarrator ? target : null;
+  if (mergedTarget && sourceProfiles.length > 0) {
     const mergedAliases = [
       ...new Set(
         [
-          ...(target.aliases ?? []),
+          ...(mergedTarget.aliases ?? []),
           ...sourceProfiles.flatMap((sp) => [sp.name.trim(), ...(sp.aliases ?? []).map((a) => a.trim())]),
-        ].filter((alias) => alias && alias !== target.name.trim() && alias !== '旁白'),
+        ].filter((alias) => alias && alias !== mergedTarget?.name.trim() && alias !== '旁白'),
       ),
     ];
     const sourceTokens = new Set(sourceProfiles.flatMap((sp) => [sp.id, sp.name.trim()]));
-    const nextIndependent = target.independentFrom?.filter((entry) => !sourceTokens.has(entry));
+    const nextIndependent = mergedTarget.independentFrom?.filter((entry) => !sourceTokens.has(entry));
     const updatedTarget: CharacterProfile = {
-      ...target,
+      ...mergedTarget,
       aliases: mergedAliases,
       ...(nextIndependent && nextIndependent.length > 0 ? { independentFrom: nextIndependent } : {}),
     };
     if (!nextIndependent || nextIndependent.length === 0) {
       delete updatedTarget.independentFrom;
     }
-    await putCharacter(updatedTarget);
+    mergedTarget = updatedTarget;
   }
 
+  await commitCharacterMerge(mergedTarget, changedChapters, [...sources]);
   appStore.set((prev) => ({ ...prev, activeChapters: chapters }));
-  await Promise.all(changedChapters.map((chapter) => putChapter(chapter)));
-  await Promise.all([...sources].map((id) => deleteCharacterRecord(id)));
   await refreshCharacters();
   await recalcSentenceCounts();
   for (const ch of changedChapters) {
@@ -671,26 +675,34 @@ export async function applyAnnotation(
   }
 
   const characters = isSameActive ? [...state.characters] : await listCharacters(bookId);
-  const nameToId = new Map<string, string>();
+  // 名称和别名是一对多索引：同名角色必须保留全部候选，不能由最后写入的 ID 覆盖前者。
+  const nameToId = new Map<string, string[]>();
+  const addNameIndex = (name: string, id: string): void => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const ids = nameToId.get(trimmed) ?? [];
+    if (!ids.includes(id)) ids.push(id);
+    nameToId.set(trimmed, ids);
+  };
   for (const c of characters) {
-    nameToId.set(c.name, c.id);
-    for (const alias of c.aliases) if (!nameToId.has(alias)) nameToId.set(alias, c.id);
+    addNameIndex(c.name, c.id);
+    for (const alias of c.aliases) addNameIndex(alias, c.id);
   }
   const narratorId = characters.find((c) => c.isNarrator)?.id ?? NARRATOR_ID;
-  nameToId.set('旁白', narratorId);
+  addNameIndex('旁白', narratorId);
 
   const registerAliases = (id: string, aliases?: readonly string[]): void => {
     for (const alias of aliases ?? []) {
       const trimmed = alias.trim();
-      if (trimmed && !nameToId.has(trimmed)) nameToId.set(trimmed, id);
+      if (trimmed) addNameIndex(trimmed, id);
     }
   };
 
-  const ensureCharacter = (name: string, hint?: AnnotatedCharacter): string => {
+  const ensureCharacter = (name: string, hint?: AnnotatedCharacter): string | undefined => {
     const trimmed = name.trim();
-    const found = nameToId.get(trimmed);
-    if (found) return found;
-    if (!trimmed || trimmed === '旁白') return narratorId;
+    if (!trimmed || trimmed === '旁白' || isUnknownSpeakerLabel(trimmed)) return narratorId;
+    const found = nameToId.get(trimmed) ?? [];
+    if (found.length > 0) return found.length === 1 ? found[0] : undefined;
     const profile = makeCharacterProfile(bookId, trimmed, characters.length + 1);
     if (hint?.gender) profile.gender = hint.gender;
     if (hint?.ageGroup) profile.ageGroup = hint.ageGroup;
@@ -699,9 +711,18 @@ export async function applyAnnotation(
       profile.aliases = [...new Set(hint.aliases.map((a) => a.trim()).filter(Boolean))];
     }
     characters.push(profile);
-    nameToId.set(trimmed, profile.id);
+    addNameIndex(trimmed, profile.id);
     registerAliases(profile.id, profile.aliases);
     return profile.id;
+  };
+
+  const hasNonManualLineReference = (name: string): boolean => {
+    const trimmed = name.trim();
+    return result.lines.some((ann) => {
+      if (ann.speaker?.trim() !== trimmed) return false;
+      const line = chapter.lines[ann.i];
+      return Boolean(line && !line.manualSpeaker);
+    });
   };
 
   // 1) characters 数组：纯内存新建或合并（避免在最终事务前向 IndexedDB 写半成品角色）
@@ -730,12 +751,18 @@ export async function applyAnnotation(
 
   for (const ac of result.characters) {
     const name = ac.name.trim();
-    if (!name) continue;
-    let existingId = nameToId.get(name);
+    if (!name || isUnknownSpeakerLabel(name)) continue;
+    const exactIds = nameToId.get(name) ?? [];
+    let existingId = exactIds.length === 1 ? exactIds[0] : undefined;
+    if (exactIds.length > 1) {
+      // 同名候选没有上下文可供消歧时，保留现有角色，不创建第三个同名角色。
+      continue;
+    }
     if (!existingId) {
       for (const alias of ac.aliases ?? []) {
-        const hitId = nameToId.get(alias.trim());
-        if (!hitId) continue;
+        const hitIds = nameToId.get(alias.trim()) ?? [];
+        if (hitIds.length !== 1) continue;
+        const hitId = hitIds[0];
         const candidateExisting = characters.find((c) => c.id === hitId);
         if (candidateExisting && isBlockedAliasMerge(candidateExisting, ac)) continue;
         existingId = hitId;
@@ -743,7 +770,7 @@ export async function applyAnnotation(
       }
     }
     if (!existingId) {
-      ensureCharacter(name, ac);
+      if (hasNonManualLineReference(name)) ensureCharacter(name, ac);
       continue;
     }
     const idx = characters.findIndex((c) => c.id === existingId);
@@ -758,7 +785,7 @@ export async function applyAnnotation(
         profile.aliases = [...new Set(ac.aliases.map((a) => a.trim()).filter(Boolean))];
       }
       characters.push(profile);
-      nameToId.set(name, profile.id);
+      addNameIndex(name, profile.id);
       registerAliases(profile.id, profile.aliases);
       continue;
     }
@@ -783,14 +810,18 @@ export async function applyAnnotation(
       aliases: mergedAliases,
     };
     characters[idx] = updated;
-    if (!blockedTerms.has(name)) nameToId.set(name, existingId);
+    if (!blockedTerms.has(name)) addNameIndex(name, existingId);
     registerAliases(existingId, mergedAliases);
   }
 
   // 2) lines 中出现但未入表的非旁白说话人兜底建角（纯内存）
   for (const ann of result.lines) {
     const name = ann.speaker?.trim();
-    if (name && name !== '旁白' && !nameToId.has(name)) ensureCharacter(name);
+    if (!name || name === '旁白' || isUnknownSpeakerLabel(name)) continue;
+    const line = chapter.lines[ann.i];
+    // 人工锁定的句子拥有唯一归属；模型返回的旧碎片名不能借此复活角色。
+    if (line?.manualSpeaker) continue;
+    if ((nameToId.get(name) ?? []).length === 0) ensureCharacter(name);
   }
 
   // 3) 按行号回填（区分手动指定、有意省略普通旁白、精标逐行漏标与模型漏对白）；
@@ -970,6 +1001,61 @@ export async function assignLineSpeaker(
   return next;
 }
 
+/** 保存播放页单句校正；说话人和语气分别写入人工保护状态，空字符串表示显式清空。 */
+export async function saveLineCorrection(
+  chapterId: string,
+  lineId: string,
+  patch: {
+    speakerId?: string;
+    styleTag?: string;
+    inlineTag?: string;
+    directingHint?: string;
+  },
+): Promise<Chapter | null> {
+  const state = appStore.get();
+  const chapter = state.activeChapters.find((item) => item.id === chapterId);
+  if (!chapter || chapter.bookId !== state.activeBookId) return null;
+
+  const hasSpeakerChange = Object.prototype.hasOwnProperty.call(patch, 'speakerId');
+  const hasDirectingChange = ['styleTag', 'inlineTag', 'directingHint'].some((key) =>
+    Object.prototype.hasOwnProperty.call(patch, key),
+  );
+  if (!hasSpeakerChange && !hasDirectingChange) return chapter;
+
+  const linePatch: Parameters<typeof updateChapterLine>[2] = {};
+  if (hasSpeakerChange) {
+    const speakerId = patch.speakerId?.trim();
+    if (speakerId) {
+      linePatch.speakerId = speakerId;
+      linePatch.manualSpeaker = true;
+    }
+  }
+  if (hasDirectingChange) {
+    linePatch.manualDirecting = true;
+    for (const key of ['styleTag', 'inlineTag', 'directingHint'] as const) {
+      if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+      const value = patch[key]?.trim();
+      linePatch[key] = value || undefined;
+    }
+  }
+
+  const updatedChapter = await updateChapterLine(chapterId, lineId, linePatch);
+  if (!updatedChapter) return null;
+
+  const current = appStore.get();
+  if (current.activeBookId === updatedChapter.bookId) {
+    appStore.set((prev) => ({
+      ...prev,
+      activeChapters: prev.activeChapters.map((item) =>
+        item.id === updatedChapter.id ? updatedChapter : item,
+      ),
+    }));
+    if (hasSpeakerChange) await recalcSentenceCounts();
+    notifyBookMetadataOrCharactersChanged(updatedChapter.bookId);
+  }
+  return updatedChapter;
+}
+
 /** 多人配音 / 单音色通读（单事务仅更新 castMode，避免旧快照覆写并发进度或断点） */
 export async function setCastMode(mode: 'multi' | 'single'): Promise<void> {
   const { activeBookId, activeBook } = appStore.get();
@@ -981,6 +1067,19 @@ export async function setCastMode(mode: 'multi' | 'single'): Promise<void> {
     prev.activeBook && prev.activeBook.id === activeBookId
       ? { ...prev, activeBook: { ...prev.activeBook, castMode: updated.castMode } }
       : prev,
+  );
+  await refreshBooks();
+  notifyBookMetadataOrCharactersChanged(activeBookId);
+}
+
+/** 设置本书级默认克隆音色（不修改全局设置或其他书籍）。 */
+export async function setBookDefaultClonedVoice(voiceId: string | undefined): Promise<void> {
+  const { activeBookId } = appStore.get();
+  if (!activeBookId) return;
+  const updated = await updateBookDefaultClonedVoice(activeBookId, voiceId);
+  if (!updated) return;
+  appStore.set((prev) =>
+    prev.activeBook?.id === activeBookId ? { ...prev, activeBook: updated } : prev,
   );
   await refreshBooks();
   notifyBookMetadataOrCharactersChanged(activeBookId);

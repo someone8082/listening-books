@@ -24,6 +24,7 @@ import {
   mergeCharacters,
   openBook,
   reassignCharacterToNarrator,
+  saveLineCorrection,
 } from '../src/state/store';
 import {
   clearAllStores,
@@ -349,6 +350,102 @@ describe('M1-2 消歧动作端到端持久化（跨章同步 + 重启保持 + �
     const ch0AfterReparse = (await listChapters(BOOK_ID))[0];
     expect(ch0AfterReparse.lines[8].speakerId).toBe(narratorId);
     expect(ch0AfterReparse.lines[8].manualSpeaker).toBe(true);
+  });
+
+  it('归入旁白后，模型返回占位角色和原碎片名时不复活零句角色', async () => {
+    const { book, chapters, characters } = buildDisambiguationFixture();
+    await saveBookWithChapters(book, chapters, characters);
+    await openBook(BOOK_ID);
+
+    await reassignCharacterToNarrator(`${BOOK_ID}:crowd`);
+
+    await applyAnnotation(BOOK_ID, `${BOOK_ID}:0`, {
+      characters: [{ name: '未知角色' }],
+      lines: [{ i: 8, speaker: '人群' }],
+      omitPlainNarrator: false,
+    });
+
+    const charsAfterReparse = await listCharacters(BOOK_ID);
+    expect(charsAfterReparse.some((character) => character.name === '未知角色')).toBe(false);
+    expect(charsAfterReparse.some((character) => character.name === '人群')).toBe(false);
+    expect(charsAfterReparse.find((character) => character.id === `${BOOK_ID}:crowd`)).toBeUndefined();
+    expect((await listChapters(BOOK_ID))[0].lines[8]).toMatchObject({
+      speakerId: `${BOOK_ID}:narrator`,
+      manualSpeaker: true,
+    });
+  });
+
+  it('同名角色确认保持独立后，重跑解析保留各句原说话人 ID', async () => {
+    const { book, chapters, characters } = buildDisambiguationFixture();
+    const linwan = characters.find((character) => character.id === `${BOOK_ID}:linwan`)!;
+    const linbo = characters.find((character) => character.id === `${BOOK_ID}:linbo`)!;
+    linwan.name = '林老师';
+    linbo.name = '林老师';
+    await saveBookWithChapters(book, chapters, characters);
+    await openBook(BOOK_ID);
+
+    await confirmCharacterIndependent(linwan.id, linbo.id);
+    await applyAnnotation(BOOK_ID, `${BOOK_ID}:0`, {
+      characters: [{ name: '林老师' }],
+      lines: [
+        { i: 2, speaker: '林老师' },
+        { i: 5, speaker: '林老师' },
+      ],
+      omitPlainNarrator: false,
+    });
+
+    const [chapter] = await listChapters(BOOK_ID);
+    expect(chapter.lines[2].speakerId).toBe(linwan.id);
+    expect(chapter.lines[5].speakerId).toBe(linbo.id);
+    const charsAfterReparse = await listCharacters(BOOK_ID);
+    expect(charsAfterReparse.filter((character) => character.name === '林老师')).toHaveLength(2);
+  });
+
+  it('逐句语气编辑拥有独立人工锁，主动清空后 AI 重跑不得恢复标签', async () => {
+    const { book, chapters, characters } = buildDisambiguationFixture();
+    chapters[0].lines[1] = {
+      ...chapters[0].lines[1],
+      styleTag: '(愤怒)',
+      inlineTag: '[轻叹]',
+      directingHint: '压低声音',
+    };
+    await saveBookWithChapters(book, chapters, characters);
+    await openBook(BOOK_ID);
+
+    const updated = await saveLineCorrection(`${BOOK_ID}:0`, 'c0:1', {
+      styleTag: '',
+      inlineTag: '',
+      directingHint: '',
+    });
+    expect(updated?.lines[1]).toMatchObject({ manualDirecting: true });
+    expect(updated?.lines[1].styleTag).toBeUndefined();
+    expect(updated?.lines[1].inlineTag).toBeUndefined();
+    expect(updated?.lines[1].directingHint).toBeUndefined();
+    expect(updated?.lines[1].manualSpeaker).toBeUndefined();
+
+    await applyAnnotation(BOOK_ID, `${BOOK_ID}:0`, {
+      characters: [],
+      lines: [{ i: 1, speaker: '顾沉', tag: '(哽咽)', inlineTag: '[轻笑]', hint: '放慢' }],
+      omitPlainNarrator: false,
+    });
+    const [afterReparse] = await listChapters(BOOK_ID);
+    expect(afterReparse.lines[1]).toMatchObject({ manualDirecting: true, speakerId: `${BOOK_ID}:guchen` });
+    expect(afterReparse.lines[1].styleTag).toBeUndefined();
+    expect(afterReparse.lines[1].inlineTag).toBeUndefined();
+    expect(afterReparse.lines[1].directingHint).toBeUndefined();
+  });
+
+  it('只改逐句说话人时不设置语气人工锁', async () => {
+    const { book, chapters, characters } = buildDisambiguationFixture();
+    await saveBookWithChapters(book, chapters, characters);
+    await openBook(BOOK_ID);
+
+    const updated = await saveLineCorrection(`${BOOK_ID}:0`, 'c0:1', {
+      speakerId: `${BOOK_ID}:linwan`,
+    });
+
+    expect(updated?.lines[1]).toMatchObject({ speakerId: `${BOOK_ID}:linwan`, manualSpeaker: true });
+    expect(updated?.lines[1].manualDirecting).toBeUndefined();
   });
 
   it('保持独立（成对冲突 + 低频配角）在重启及后续重跑 AI 解析后依然保持独立、不重复误报也不自动合并', async () => {
