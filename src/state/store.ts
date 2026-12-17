@@ -66,6 +66,19 @@ import {
 import { createStore, type WritableStore } from './signal';
 import { stopIdleCache, syncIdleCacheFromNative } from './idleCache';
 import { clearAllNativeAudioCache, clearNativeBookAudioCache } from '../core/nativeIdleCache';
+import { getNativeBackupBridge } from '../core/nativeBackup';
+import {
+  checkStartupRecovery,
+  getRestoreEpoch,
+  notifyAiChapterAnnotated,
+  notifyBookImported,
+  notifyBookMetadataOrCharactersChanged,
+  notifyReadingProgressChanged,
+  notifyVoiceChanged,
+  registerBackupRuntimeHooks,
+  runTrackedBookDeletion,
+  runTrackedVoiceDeletion,
+} from './backupManager';
 
 export type { WritableStore };
 
@@ -182,6 +195,7 @@ export async function refreshBooks(): Promise<void> {
 async function persistImport(result: ImportResult): Promise<void> {
   await saveBookWithChapters(result.book, result.chapters, result.characters ?? []);
   await refreshBooks();
+  notifyBookImported(result.book.id);
 }
 
 export async function importBookFile(file: File): Promise<Book> {
@@ -224,6 +238,7 @@ export async function importSampleBook(): Promise<Book> {
 }
 
 const beforeRemoveBookHooks = new Set<(bookId: string) => Promise<void>>();
+const beforeRestoreHooks = new Set<() => Promise<void>>();
 
 /** 注册删书前清理钩子（如取消并等待该书正在运行的 AI 解析任务，避免循环依赖与竞态回写） */
 export function registerBeforeRemoveBookHook(hook: (bookId: string) => Promise<void>): Unsubscribe {
@@ -233,12 +248,20 @@ export function registerBeforeRemoveBookHook(hook: (bookId: string) => Promise<v
   };
 }
 
+/** 注册备份恢复前停写钩子（如取消并等待前台/后台 AI 解析任务退出） */
+export function registerBeforeRestoreHook(hook: () => Promise<void>): Unsubscribe {
+  beforeRestoreHooks.add(hook);
+  return () => {
+    beforeRestoreHooks.delete(hook);
+  };
+}
+
 export async function removeBook(bookId: string): Promise<void> {
   await stopIdleCache(bookId);
   for (const hook of [...beforeRemoveBookHooks]) {
     await hook(bookId);
   }
-  await deleteBookRecord(bookId);
+  await runTrackedBookDeletion(bookId, () => deleteBookRecord(bookId));
   await clearNativeBookAudioCache(bookId);
   if (appStore.get().activeBookId === bookId) {
     clearActiveBook();
@@ -347,6 +370,7 @@ export async function selectChapter(index: number): Promise<void> {
       });
     });
     await refreshBooks();
+    notifyReadingProgressChanged();
   } catch {
     // 进度落库失败不影响朗读
   }
@@ -399,6 +423,7 @@ export async function saveCharacterProfile(profile: CharacterProfile): Promise<v
   await putCharacter(profile);
   await refreshCharacters();
   await recalcSentenceCounts();
+  notifyBookMetadataOrCharactersChanged(profile.bookId);
 }
 
 export async function addCharacter(name: string): Promise<CharacterProfile | null> {
@@ -412,6 +437,7 @@ export async function addCharacter(name: string): Promise<CharacterProfile | nul
   const profile = makeCharacterProfile(activeBookId, trimmed, characters.length);
   await putCharacter(profile);
   await refreshCharacters();
+  notifyBookMetadataOrCharactersChanged(activeBookId);
   return profile;
 }
 
@@ -437,11 +463,12 @@ export async function deleteCharacterProfile(characterId: string): Promise<void>
   await deleteCharacterRecord(characterId);
   await refreshCharacters();
   await recalcSentenceCounts();
+  notifyBookMetadataOrCharactersChanged(activeBookId);
 }
 
 /** 合并角色：sourceIds 的台词改派到 targetId 后删除源角色 */
 export async function mergeCharacters(targetId: string, sourceIds: readonly string[]): Promise<number> {
-  const { activeChapters } = appStore.get();
+  const { activeChapters, activeBookId } = appStore.get();
   const sources = new Set(sourceIds.filter((id) => id && id !== targetId));
   if (sources.size === 0) return 0;
 
@@ -463,6 +490,7 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
   await Promise.all([...sources].map((id) => deleteCharacterRecord(id)));
   await refreshCharacters();
   await recalcSentenceCounts();
+  if (activeBookId) notifyBookMetadataOrCharactersChanged(activeBookId);
   return moved;
 }
 
@@ -666,7 +694,18 @@ export async function applyAnnotation(
   }
 
   // 单事务原子校验书仍存在并同步提交章节/角色/书架计数/本轮重跑断点：
-  // 绝不出现「章节已落盘但断点未推进」或「并发删书后残留孤儿记录」
+  // 若期间发生过数据恢复（restoreEpoch 变更或恢复进行中），直接丢弃旧任务迟到结果，绝不污染恢复后的数据库。
+  const bridge = getNativeBackupBridge();
+  const startEpoch = getRestoreEpoch();
+  if (bridge) {
+    const rs = await bridge.getRestoreState().catch(() => ({ restoreInProgress: false, restoreEpoch: 0 }));
+    if (rs.restoreInProgress) {
+      return { partial: false, omittedDialogueCount: 0, omittedDetailedCount: 0, bookDeleted: false };
+    }
+  }
+  if (getRestoreEpoch() !== startEpoch) {
+    return { partial: false, omittedDialogueCount: 0, omittedDetailedCount: 0, bookDeleted: false };
+  }
   const committedBook = await commitChapterAnnotationIfBookExists(
     bookId,
     nextChapter,
@@ -677,6 +716,7 @@ export async function applyAnnotation(
   if (!committedBook) {
     return { partial: false, omittedDialogueCount: 0, omittedDetailedCount: 0, bookDeleted: true };
   }
+  notifyAiChapterAnnotated(bookId);
 
   if (appStore.get().activeBookId === bookId) {
     appStore.set((prev) => {
@@ -735,6 +775,7 @@ export async function applyVoiceMatches(matches: readonly CharacterVoiceMatch[])
   if (changed === 0) return 0;
   appStore.set((prev) => ({ ...prev, characters: next }));
   await Promise.all(next.map((c) => putCharacter(c)));
+  if (state.activeBookId) notifyBookMetadataOrCharactersChanged(state.activeBookId);
   return changed;
 }
 
@@ -764,6 +805,7 @@ export async function assignLineSpeaker(
 
   await putChapter(next);
   await recalcSentenceCounts();
+  notifyBookMetadataOrCharactersChanged(chapter.bookId);
   return next;
 }
 
@@ -780,6 +822,7 @@ export async function setCastMode(mode: 'multi' | 'single'): Promise<void> {
       : prev,
   );
   await refreshBooks();
+  notifyBookMetadataOrCharactersChanged(activeBookId);
 }
 
 /** 播放器回调：把「当前章节 + 句号」落盘，并同步内存中的 Book 进度 */
@@ -803,6 +846,7 @@ async function persistPlaybackProgress(chapterId: string, lineIndex: number): Pr
           activeBook: { ...book, lastChapterIndex: chapterIndex, lastLineIndex: lineIndex },
         };
       });
+      notifyReadingProgressChanged();
     });
   } catch {
     // 存储失败不打断播放
@@ -833,10 +877,11 @@ export async function saveClonedVoice(
     updateAppSettings({ globalDefaultClonedVoiceId: voice.id });
   }
   await refreshClonedVoices();
+  notifyVoiceChanged();
 }
 
 export async function removeClonedVoice(voiceId: string): Promise<void> {
-  await deleteClonedVoiceRecord(voiceId);
+  await runTrackedVoiceDeletion(voiceId, () => deleteClonedVoiceRecord(voiceId));
   if (appStore.get().settings.globalDefaultClonedVoiceId === voiceId) {
     updateAppSettings({ globalDefaultClonedVoiceId: undefined });
   }
@@ -914,10 +959,28 @@ export async function initApp(): Promise<void> {
     });
   });
 
+  registerBackupRuntimeHooks({
+    pauseWriters: async () => {
+      releasePlaybackResources();
+      await stopIdleCache();
+      for (const hook of [...beforeRestoreHooks]) {
+        await hook();
+      }
+      await progressWriteChain;
+    },
+    reloadState: async () => {
+      clearActiveBook();
+      releasePlaybackResources();
+      await Promise.all([refreshBooks(), refreshClonedVoices()]);
+    },
+    notify: (text, kind) => showToast(text, kind ?? 'info'),
+  });
+
   const settings = loadSettings();
   applyTheme(settings.theme);
   applyReadingFont(settings.readingFont);
   applyFontScale(settings.fontScale);
   appStore.set((prev) => ({ ...prev, theme: settings.theme, settings }));
   await Promise.all([refreshBooks(), refreshClonedVoices(), syncIdleCacheFromNative()]);
+  await checkStartupRecovery();
 }

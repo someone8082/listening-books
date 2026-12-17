@@ -3,6 +3,7 @@ import type { HttpResponse, HttpTransport } from './core/httpClient';
 import { getBook, listChapters } from './storage/db';
 import { loadSettings } from './storage/settings';
 import { aiAnnotationProgress, resumeBookReparse, startAnnotateChapter } from './state/aiAnnotation';
+import { flushPendingAutoBackup } from './state/backupManager';
 import { appStore } from './state/store';
 
 declare global {
@@ -12,12 +13,23 @@ declare global {
       request(url: string, authorization: string, body: string): void;
       progress(value: string, label: string): void;
       finish(message: string, retry: boolean, completed: boolean): void;
+      isRestoreInProgress?: () => boolean;
+      getRestoreEpoch?: () => number;
+      backupGetStatus?: () => string;
+      backupHasChunks?: (category: string, keysJson: string) => string;
+      backupPutChunk?: (category: string, key: string, text: string, expectedSha256: string) => string;
+      backupCommitGeneration?: (manifestJson: string, retainCount: number) => string;
     };
     receiveAnnotation?: (response: HttpResponse | null) => void;
   }
 }
 
 async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
+  if (host.isRestoreInProgress?.()) {
+    host.finish('正在恢复历史备份，后台解析已暂停', false, false);
+    return;
+  }
+  const initialEpoch = Number(host.getRestoreEpoch?.() ?? 0);
   const job: AnnotationJob = JSON.parse(host.input());
   const book = await getBook(job.bookId);
   if (!book || (!job.chapterId && !book.pendingReparse)) {
@@ -34,6 +46,10 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
   let retry = false;
   let failure = '解析失败，请打开原书重试';
   const transport: HttpTransport = async (request) => {
+    if (host.isRestoreInProgress?.() || Number(host.getRestoreEpoch?.() ?? 0) !== initialEpoch) {
+      failure = '检测到数据恢复，已暂停后台解析';
+      throw new Error(failure);
+    }
     if (await annotationDigest(loadSettings().llm) !== job.digest) {
       failure = changed;
       throw new Error(changed);
@@ -50,12 +66,18 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
       host.request(request.url, request.headers?.Authorization ?? '', request.body ?? '');
     });
   };
+  let lastBackedUpCompleted = 0;
   aiAnnotationProgress.subscribe(() => {
     const state = aiAnnotationProgress.get();
     if (state?.status !== 'running') return;
     const { mode, currentChapterNumber, bookChapterCount, completedChapters, detailedDirecting, isReparse } = state;
     const label = `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
     host.progress(JSON.stringify({ mode, currentChapterNumber, bookChapterCount, completedChapters, detailedDirecting, isReparse }), label);
+    // 后台 AI 解析独立运行时，每累积完成 5 章即异步刷新一次原生加密增量备份
+    if (completedChapters > lastBackedUpCompleted && completedChapters - lastBackedUpCompleted >= 5) {
+      lastBackedUpCompleted = completedChapters;
+      void flushPendingAutoBackup('ai_background_batch').catch(() => {});
+    }
   });
   const options = { bookId: book.id, bookTitle: book.title, deps: { transport } };
   if (job.chapterId) {
@@ -64,6 +86,9 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
     await startAnnotateChapter({ ...options, chapterIndex, detailedDirecting: job.detailed });
   } else {
     await resumeBookReparse(options);
+  }
+  if (!host.isRestoreInProgress?.() && Number(host.getRestoreEpoch?.() ?? 0) === initialEpoch) {
+    await flushPendingAutoBackup('ai_background_finish').catch(() => {});
   }
   const result = aiAnnotationProgress.get();
   if (result?.status === 'done') host.finish(result.message.slice(0, 240), false, true);

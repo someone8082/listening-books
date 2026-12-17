@@ -24,10 +24,13 @@ import {
   appStore,
   applyAnnotation,
   registerBeforeRemoveBookHook,
+  registerBeforeRestoreHook,
   setBookPendingReparse,
   showToast,
   type ReparseChapterCommit,
 } from './store';
+import { flushPendingAutoBackup, getRestoreEpoch } from './backupManager';
+import { isDbWritesBlocked } from '../storage/db';
 
 export interface AiAnnotationProgress {
   status: 'running' | 'paused' | 'done' | 'cancelled' | 'error';
@@ -153,7 +156,9 @@ async function runSingleChapter(
   omittedDetailedCount: number;
   incompleteDetailed?: boolean;
   bookDeleted?: boolean;
+  restoreStale?: boolean;
 }> {
+  const startEpoch = getRestoreEpoch();
   const liveCharacters = await loadLatestCharacters(bookId);
   const result = await annotateChapter(
     boundLlm,
@@ -176,6 +181,15 @@ async function runSingleChapter(
     },
     deps,
   );
+  if (signal.aborted || isDbWritesBlocked() || getRestoreEpoch() !== startEpoch) {
+    logDiag('info', 'ai.annotate.discarded_after_restore', { bookId, chapterId: chapter.id });
+    return {
+      partial: false,
+      omittedDialogueCount: 0,
+      omittedDetailedCount: 0,
+      restoreStale: true,
+    };
+  }
   return applyAnnotation(bookId, chapter.id, result, reparseCommit);
 }
 
@@ -212,6 +226,7 @@ export async function stopAiAnnotationAndWait(bookId?: string): Promise<void> {
 }
 
 registerBeforeRemoveBookHook((bookId) => stopAiAnnotationAndWait(bookId));
+registerBeforeRestoreHook(() => stopAiAnnotationAndWait());
 
 export interface AnnotateChapterTaskOptions {
   bookId: string;
@@ -645,6 +660,10 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
           controller.abort('书籍已删除');
           break;
         }
+        if (outcome.restoreStale) {
+          controller.abort('数据恢复已作废旧解析结果');
+          break;
+        }
         attempted += 1;
         if (outcome.partial) {
           partialChapters += 1;
@@ -709,6 +728,9 @@ export function startAnnotateBook(options: AnnotateBookTaskOptions): Promise<voi
         message: msg,
       });
       showToast(msg, partialChapters > 0 ? 'info' : 'success');
+      if (completed > 0 || partialChapters > 0) {
+        void flushPendingAutoBackup('ai_annotation_batch').catch(() => {});
+      }
     } catch (error) {
       if (controller.signal.aborted) {
         const deleted = controller.signal.reason === '书籍已删除';

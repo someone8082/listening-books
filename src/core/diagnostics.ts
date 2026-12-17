@@ -8,6 +8,7 @@
  */
 
 import { formatAppBuildLabel } from './buildInfo';
+import { getNativeBackupBridge } from './nativeBackup';
 import { getNativeIdleCacheBridge } from './nativeIdleCache';
 
 export type DiagLevel = 'info' | 'warn' | 'error';
@@ -148,27 +149,49 @@ export function formatDiagnostics(): string {
  */
 export async function formatDiagnosticsAsync(): Promise<string> {
   const base = formatDiagnostics();
+  const extraLines: string[] = [];
   try {
     const bridge = getNativeIdleCacheBridge();
     const native = bridge?.getDiagnostics ? await bridge.getDiagnostics() : null;
-    if (!native) return base;
-    const nativeLines = [
-      '',
-      '# 原生诊断（已脱敏）',
-      `电池优化放行：${native.batteryOptimizationIgnored ? '是' : '否'}`,
-      `通知权限：${native.notificationPermission}`,
-      '原生事件（最近最多 40 条）：',
-    ];
-    for (const ev of native.events ?? []) {
-      nativeLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
+    if (native) {
+      extraLines.push(
+        '',
+        '# 原生诊断（已脱敏）',
+        `电池优化放行：${native.batteryOptimizationIgnored ? '是' : '否'}`,
+        `通知权限：${native.notificationPermission}`,
+        '原生事件（最近最多 40 条）：',
+      );
+      for (const ev of native.events ?? []) {
+        extraLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
+      }
+      if (native.state) {
+        extraLines.push(`state 摘要：${maskPatterns(JSON.stringify(native.state))}`);
+      }
     }
-    if (native.state) {
-      nativeLines.push(`state 摘要：${maskPatterns(JSON.stringify(native.state))}`);
-    }
-    return maskPatterns(`${base}${nativeLines.join('\n')}\n`);
   } catch {
-    return base;
+    // 忽略闲时缓存原生诊断读取失败
   }
+  try {
+    const backupBridge = getNativeBackupBridge();
+    if (backupBridge) {
+      const [backupStatus, backupDiag] = await Promise.all([
+        backupBridge.getStatus(),
+        backupBridge.getDiagnostics(),
+      ]);
+      extraLines.push(
+        '',
+        '# 原生自动备份诊断（已脱敏）',
+        `加密状态：${backupStatus.encrypted ? 'AES-GCM-Keystore' : '否'} | 密钥健康：${backupStatus.keystoreHealthy ? '是' : '否'} | 有效版本数：${backupStatus.generations.length} | 占用：${backupStatus.storageBytes}B`,
+      );
+      for (const ev of backupDiag.events ?? []) {
+        extraLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
+      }
+    }
+  } catch {
+    // 忽略备份诊断读取失败
+  }
+  if (extraLines.length === 0) return base;
+  return maskPatterns(`${base}${extraLines.join('\n')}\n`);
 }
 
 let installed = false;
