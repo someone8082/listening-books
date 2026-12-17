@@ -8,7 +8,6 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import type {
-  AudioCacheEntry,
   Chapter,
   CloneSceneMode,
   ClonedVoice,
@@ -24,7 +23,7 @@ import {
   type SkipResult,
   type SleepTimerMode,
 } from '../core/playerEngine';
-import { AudioPlaybackError, audioBackend } from '../core/audioBackend';
+import { AudioPlaybackError, audioBackend, type AudioPlaybackFailureKind } from '../core/audioBackend';
 import {
   buildCacheKey,
   deleteIndexedDbCachedAudioOnly,
@@ -32,6 +31,7 @@ import {
   getCachedAudio,
   getCachedAudioWithSource,
   putCachedAudio,
+  type CachedAudioHit,
   type CachedAudioSource,
 } from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
@@ -401,7 +401,7 @@ export async function waitForNativeInFlightSegment(
   key: string,
   signal?: AbortSignal,
   timeoutMs = 30_000,
-): Promise<AudioCacheEntry | undefined> {
+): Promise<CachedAudioHit | undefined> {
   const bridge = getNativeIdleCacheBridge();
   const getInFlight = bridge?.getInFlightCacheKey?.bind(bridge);
   if (!getInFlight) return undefined;
@@ -443,9 +443,9 @@ export async function waitForNativeInFlightSegment(
       return { timedOut: true, value: null };
     }
   };
-  const readCache = async (hardDeadline: number, capMs = 3000): Promise<AudioCacheEntry | undefined> => {
+  const readCache = async (hardDeadline: number, capMs = 3000): Promise<CachedAudioHit | undefined> => {
     try {
-      return await withBudget(getCachedAudio(key), capMs, hardDeadline);
+      return await withBudget(getCachedAudioWithSource(key), capMs, hardDeadline);
     } catch {
       return undefined;
     }
@@ -594,8 +594,11 @@ async function playSegmentWithAudio(
   let cacheSource: CachedAudioSource | undefined = hit?.source;
   if (!entry) {
     // 后台原生 Worker 可能正在合成同一段：等待其落盘，避免并发送两份请求
-    entry = await waitForNativeInFlightSegment(key, aborter.signal);
-    if (entry) cacheSource = 'native';
+    const inFlight = await waitForNativeInFlightSegment(key, aborter.signal);
+    if (inFlight) {
+      entry = inFlight.entry;
+      cacheSource = inFlight.source;
+    }
   }
   const cached = Boolean(entry);
   if (!entry) {
@@ -656,68 +659,98 @@ async function playSegmentWithAudio(
     const stale = (): boolean => aborter.signal.aborted || generation !== myGeneration;
     const shortKey = key.slice(0, 8);
 
+    type PlayResult = { ok: true } | { ok: false; kind: AudioPlaybackFailureKind; error: unknown };
+
+    // 单次播放的完整事件统一在这一个方法里记录：主来源与备用来源语义完全一致
+    // requested → started → ended / interrupted / decode_failed / playback_failed
     const playOnce = async (
       blob: Blob,
       source: CachedAudioSource | undefined,
       fallback: boolean,
-    ): Promise<void> => {
+    ): Promise<PlayResult> => {
       const sourceName = source ?? 'unknown';
       logDiag('info', 'player.audio.requested', { lineIndex, source: sourceName, cacheKey: shortKey, fallback });
-      await audioBackend.play(blob, {
-        ...playOptions,
-        onPlaying: () => {
-          logDiag('info', 'player.audio.started', {
+      try {
+        await audioBackend.play(blob, {
+          ...playOptions,
+          onPlaying: () => {
+            logDiag('info', 'player.audio.started', {
+              lineIndex,
+              source: sourceName,
+              cacheKey: shortKey,
+              fallback,
+            });
+          },
+        });
+        logDiag('info', 'player.audio.ended', { lineIndex, source: sourceName, cacheKey: shortKey, fallback });
+        return { ok: true };
+      } catch (error) {
+        const kind = error instanceof AudioPlaybackError ? error.kind : 'unknown';
+        if (kind === 'interrupted' || aborter.signal.aborted) {
+          logDiag('info', 'player.audio.interrupted', {
             lineIndex,
             source: sourceName,
             cacheKey: shortKey,
             fallback,
           });
-        },
-      });
-      logDiag('info', 'player.audio.ended', { lineIndex, source: sourceName, cacheKey: shortKey, fallback });
+        } else if (kind === 'decode') {
+          logDiag('warn', 'player.audio.decode_failed', {
+            lineIndex,
+            source: sourceName,
+            cacheKey: shortKey,
+            fallback,
+            bytes: blob.size,
+            mimeType: blob.type,
+            errorKind: kind,
+          });
+        } else {
+          logDiag('warn', 'player.audio.playback_failed', {
+            lineIndex,
+            source: sourceName,
+            cacheKey: shortKey,
+            fallback,
+            errorKind: kind,
+          });
+        }
+        return { ok: false, kind, error };
+      }
     };
 
+    const first = await playOnce(entry.blob, cacheSource, false);
+    if (first.ok) return;
+    if (stale()) return;
+    // 只有「确认解码失败」才进入坏缓存处理；permission/unsupported/unknown 不得删缓存
+    if (first.kind !== 'decode') throw first.error;
+
+    const failedSource = cacheSource;
+    const alternate = failedSource ? await getAlternateCachedAudioSource(key, failedSource) : undefined;
+    if (stale()) return;
+    if (!alternate) throw first.error;
+    logDiag('info', 'player.audio.fallback', {
+      lineIndex,
+      from: failedSource,
+      to: alternate.source,
+      cacheKey: shortKey,
+    });
+    // 先验证备用音频真的能播完，再清理原副本（避免在备用可用前就删除有效数据）；最多回退一次
+    const second = await playOnce(alternate.entry.blob, alternate.source, true);
+    if (stale()) return;
+    if (!second.ok) throw second.error;
+    // 清理是独立维护操作：失败只告警，绝不能让已成功播完的播放因清理异常中断
     try {
-      await playOnce(entry.blob, cacheSource, false);
-    } catch (error) {
-      const kind = error instanceof AudioPlaybackError ? error.kind : 'unknown';
-      if (stale() || kind === 'interrupted') {
-        logDiag('info', 'player.audio.interrupted', {
-          lineIndex,
-          source: cacheSource ?? 'unknown',
-          cacheKey: shortKey,
-        });
-        throw error;
-      }
-      // 只有「确认解码失败」才进入坏缓存处理；permission/unsupported/unknown 不得删缓存
-      if (kind !== 'decode') throw error;
-      logDiag('warn', 'player.audio.decode_failed', {
-        lineIndex,
-        source: cacheSource ?? 'unknown',
-        cacheKey: shortKey,
-        bytes: entry.sizeBytes,
-        mimeType: entry.mimeType,
-        errorKind: kind,
-      });
-      const alternate = cacheSource ? await getAlternateCachedAudioSource(key, cacheSource) : undefined;
-      if (stale()) return;
-      if (!alternate) throw error;
-      logDiag('info', 'player.audio.fallback', {
-        lineIndex,
-        from: cacheSource,
-        to: alternate.source,
-        cacheKey: shortKey,
-      });
-      // 先验证备用音频真的能播完，再清理原副本（避免在备用可用前就删除有效数据）
-      await playOnce(alternate.entry.blob, alternate.source, true);
-      if (stale()) return;
       // 只清已确认坏的单侧记录，绝不能用 deleteCachedAudio（会连另一侧有效副本一起删）
-      if (cacheSource === 'indexeddb') await deleteIndexedDbCachedAudioOnly(key);
+      if (failedSource === 'indexeddb') await deleteIndexedDbCachedAudioOnly(key);
       else await deleteNativeCachedAudio(key);
-      if (stale()) return;
-      entry = alternate.entry;
-      cacheSource = alternate.source;
+    } catch (cleanupError) {
+      logDiag('warn', 'player.cache.cleanup_failed', {
+        cacheKey: shortKey,
+        source: failedSource,
+        errorKind: cleanupError instanceof Error ? cleanupError.name : 'unknown',
+      });
     }
+    if (stale()) return;
+    entry = alternate.entry;
+    cacheSource = alternate.source;
   } finally {
     clearInterval(progressTimer);
     aborter.signal.removeEventListener('abort', onAbort);
@@ -840,7 +873,7 @@ export async function cacheSegmentAudio(
 
   // 若原生后台 Worker 正在合成同一段，等待其结果而非重复提交（P2 并发去重）
   const inFlight = await waitForNativeInFlightSegment(key, signal);
-  if (inFlight) return { entry: inFlight, cached: true as const };
+  if (inFlight) return { entry: inFlight.entry, cached: true as const };
 
   const result = await requestSegmentSynthesis(key, plan, segment, signal, {
     ...options,

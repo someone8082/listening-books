@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearBookAudioCache, getCachedAudio, putCachedAudio, type CachedAudioHit } from '../src/core/audioCache';
 import * as audioCache from '../src/core/audioCache';
 import { AudioPlaybackError, audioBackend } from '../src/core/audioBackend';
-import { makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
+import { makeCharacterProfile, makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
 import { clearDiagnostics, getDiagnostics } from '../src/core/diagnostics';
+import * as nativeIdleCache from '../src/core/nativeIdleCache';
 import { DEFAULT_SETTINGS } from '../src/storage/settings';
 import type { Chapter } from '../src/types/models';
 import {
@@ -60,6 +61,21 @@ const otherBookChapter: Chapter = {
 const settings = { ...DEFAULT_SETTINGS, mimo: { ...DEFAULT_SETTINGS.mimo, apiKey: 'test-key' } };
 const resolver = (line: (typeof ch1.lines)[number]) =>
   resolveVoiceForLine({ book, characters: [narrator], clonedVoices: [], settings, line });
+
+const hero = { ...makeCharacterProfile(bookId, '乔南', 1), engine: 'mimo_preset' as const, presetVoice: '苏打' };
+const chTwo: Chapter = {
+  id: `${bookId}:two`,
+  bookId,
+  index: 2,
+  title: '第二章',
+  charCount: 10,
+  lines: [
+    { id: 't1', index: 0, text: '暮色四合。', speakerId: narrator.id, isDialogue: false },
+    { id: 't2', index: 1, text: '长街无声。', speakerId: hero.id, isDialogue: false },
+  ],
+};
+const resolver2 = (line: (typeof chTwo.lines)[number]) =>
+  resolveVoiceForLine({ book, characters: [narrator, hero], clonedVoices: [], settings, line });
 
 function segKey(): string {
   const { segments, plans } = planChapterSegments(ch1.lines, resolver);
@@ -198,5 +214,128 @@ describe('播放失败分类与异步回退取消（Batch 4.1.2 P1）', () => {
     events = getDiagnostics().map((e) => e.event);
     expect(events).toContain('player.audio.interrupted');
     expect(events).not.toContain('player.audio.ended');
+  });
+
+  it('备用音频成功播放后，清理 IndexedDB 坏副本失败只告警，下一段仍播放', async () => {
+    const { segments, plans } = planChapterSegments(chTwo.lines, resolver2);
+    const k1 = computeSegmentCacheKey(plans[segments[0].startIndex], segments[0]);
+    const k2 = computeSegmentCacheKey(plans[segments[1].startIndex], segments[1]);
+    await putCachedAudio({ key: k1, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    await putCachedAudio({ key: k2, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    const hit1 = (await getCachedAudio(k1))!;
+
+    const playSpy = vi
+      .spyOn(audioBackend, 'play')
+      .mockRejectedValueOnce(new AudioPlaybackError('decode', 'decode failed'))
+      .mockImplementationOnce(async (_blob, opts) => {
+        opts.onPlaying?.();
+      })
+      .mockImplementation(async (_blob, opts) => {
+        opts.onPlaying?.();
+      });
+    vi.spyOn(audioCache, 'getAlternateCachedAudioSource').mockResolvedValue({ entry: hit1, source: 'native' });
+    vi.spyOn(audioCache, 'deleteIndexedDbCachedAudioOnly').mockRejectedValue(new Error('idb delete failed'));
+
+    playerEngine.loadChapter(chTwo);
+    setVoiceResolver(resolver2);
+    playPlayer();
+    await vi.waitFor(() => expect(playSpy.mock.calls.length).toBeGreaterThanOrEqual(3), { timeout: 3000 });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const events = getDiagnostics().map((e) => e.event);
+    expect(events).toContain('player.cache.cleanup_failed');
+    expect(events).not.toContain('player.speak.failed');
+  });
+
+  it('备用音频成功播放后，清理原生坏副本失败只告警，不中止播放', async () => {
+    const key = segKey();
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    const entry = (await getCachedAudio(key))!;
+    vi.spyOn(audioCache, 'getCachedAudioWithSource').mockResolvedValue({ entry, source: 'native' });
+    vi.spyOn(audioCache, 'getAlternateCachedAudioSource').mockResolvedValue({ entry, source: 'indexeddb' });
+    vi.spyOn(nativeIdleCache, 'deleteNativeCachedAudio').mockRejectedValue(new Error('native delete failed'));
+    const playSpy = vi
+      .spyOn(audioBackend, 'play')
+      .mockRejectedValueOnce(new AudioPlaybackError('decode', 'decode failed'))
+      .mockImplementation(async (_blob, opts) => {
+        opts.onPlaying?.();
+      });
+
+    playPlayer();
+    await vi.waitFor(() => expect(playSpy.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 3000 });
+    await new Promise((r) => setTimeout(r, 30));
+    const events = getDiagnostics().map((e) => e.event);
+    expect(events).toContain('player.cache.cleanup_failed');
+    expect(events).not.toContain('player.speak.failed');
+  });
+
+  it('备用音频播放期间暂停 → 记录 interrupted，且不重试其它回退', async () => {
+    const key = segKey();
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    const hit = (await getCachedAudio(key))!;
+    let rejectAlt!: (e: unknown) => void;
+    const altPlay = new Promise<void>((_res, rej) => {
+      rejectAlt = rej;
+    });
+    const playSpy = vi
+      .spyOn(audioBackend, 'play')
+      .mockRejectedValueOnce(new AudioPlaybackError('decode', 'decode failed'))
+      .mockImplementationOnce(async (_blob, opts) => {
+        opts.onPlaying?.();
+        return altPlay;
+      });
+    vi.spyOn(audioCache, 'getAlternateCachedAudioSource').mockResolvedValue({ entry: hit, source: 'native' });
+
+    playPlayer();
+    await vi.waitFor(() => expect(playSpy).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    pausePlayer();
+    rejectAlt(new AudioPlaybackError('interrupted', 'paused'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const events = getDiagnostics().map((e) => e.event);
+    expect(events).toContain('player.audio.interrupted');
+    expect(events).not.toContain('player.audio.ended');
+    expect(playSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('备用音频播放期间切章 → 记录 interrupted，不重试其它回退', async () => {
+    const key = segKey();
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    const hit = (await getCachedAudio(key))!;
+    let rejectAlt!: (e: unknown) => void;
+    const altPlay = new Promise<void>((_res, rej) => {
+      rejectAlt = rej;
+    });
+    const playSpy = vi
+      .spyOn(audioBackend, 'play')
+      .mockRejectedValueOnce(new AudioPlaybackError('decode', 'decode failed'))
+      .mockImplementationOnce(async (_blob, opts) => {
+        opts.onPlaying?.();
+        return altPlay;
+      });
+    vi.spyOn(audioCache, 'getAlternateCachedAudioSource').mockResolvedValue({ entry: hit, source: 'native' });
+
+    playPlayer();
+    await vi.waitFor(() => expect(playSpy).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    loadChapter(ch2);
+    rejectAlt(new AudioPlaybackError('interrupted', 'chapter-changed'));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getDiagnostics().map((e) => e.event)).toContain('player.audio.interrupted');
+    expect(playSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('备用音频自身再次解码失败 → 最多回退一次，不再重试', async () => {
+    const key = segKey();
+    await putCachedAudio({ key, bookId, bytes: validWav(16), mimeType: 'audio/wav' });
+    const hit = (await getCachedAudio(key))!;
+    const playSpy = vi.spyOn(audioBackend, 'play').mockRejectedValue(new AudioPlaybackError('decode', 'decode failed'));
+    vi.spyOn(audioCache, 'getAlternateCachedAudioSource').mockResolvedValue({ entry: hit, source: 'native' });
+
+    playPlayer();
+    await vi.waitFor(() => expect(playSpy).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(getDiagnostics().filter((e) => e.event === 'player.audio.decode_failed').length).toBeGreaterThanOrEqual(2);
+    expect(getDiagnostics().map((e) => e.event)).not.toContain('player.cache.cleanup_failed');
   });
 });
