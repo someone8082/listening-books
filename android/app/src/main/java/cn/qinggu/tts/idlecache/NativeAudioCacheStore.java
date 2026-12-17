@@ -32,11 +32,18 @@ public final class NativeAudioCacheStore {
     private static final Pattern SAFE_KEY_PATTERN = Pattern.compile("^[0-9a-f]{16}$");
 
     private static volatile NativeAudioCacheStore instance;
+    private static volatile boolean failNextDeleteForMockTest = false;
+
+    /** 仅用于 mockTest R06 故障注入或单测：让下一次 delete() 显式抛出 IOException */
+    public static void setFailNextDeleteForMockTest(boolean fail) {
+        failNextDeleteForMockTest = fail;
+    }
 
     /** 测试用：重置单例。 */
     static void resetSingletonForTest() {
         synchronized (NativeAudioCacheStore.class) {
             instance = null;
+            failNextDeleteForMockTest = false;
         }
     }
 
@@ -273,6 +280,10 @@ public final class NativeAudioCacheStore {
     public void delete(@Nullable String key) throws IOException {
         if (!isValidKey(key)) {
             return;
+        }
+        if (failNextDeleteForMockTest) {
+            failNextDeleteForMockTest = false;
+            throw new IOException("模拟原生音频缓存删除失败");
         }
         synchronized (lock) {
             //noinspection ResultOfMethodCallIgnored

@@ -200,6 +200,8 @@ let installed = false;
 export function installGlobalDiagnostics(target: Window | undefined = typeof window === 'undefined' ? undefined : window): void {
   if (installed || !target) return;
   installed = true;
+  // 只读脱敏诊断直读入口（供测试工具直接读取内存日志，无需导航设置页）
+  (target as unknown as Record<string, unknown>).__qingguReadDiagnostics = () => formatDiagnosticsAsync();
   target.addEventListener('error', (event) => {
     const err = (event as ErrorEvent).error;
     logDiag('error', 'window.error', {

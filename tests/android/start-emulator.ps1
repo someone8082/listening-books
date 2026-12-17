@@ -1,6 +1,6 @@
 # Start a qinggu AVD headless (api36 default / api37 compatibility).
-# Usage: powershell -File tests/android/start-emulator.ps1 -Avd qinggu_api36 [-DisableSystemUi] [-TimeoutSec 300]
-param([string]$Avd = 'qinggu_api36', [switch]$DisableSystemUi, [switch]$WritableSystem, [int]$TimeoutSec = 300)
+# Usage: powershell -File tests/android/start-emulator.ps1 -Avd qinggu_api36 [-GpuMode swiftshader_indirect|auto|host] [-DisableSystemUi] [-TimeoutSec 300]
+param([string]$Avd = 'qinggu_api36', [string]$GpuMode = 'swiftshader_indirect', [switch]$DisableSystemUi, [switch]$WritableSystem, [int]$TimeoutSec = 300)
 . "$PSScriptRoot\env.ps1"
 Initialize-AndroidTestEnv
 
@@ -27,12 +27,17 @@ try {
 
   $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
   $log = Join-Path $script:LogDir "emulator-$Avd-$ts.log"
+  $stdoutLog = Join-Path $script:LogDir "emulator-$Avd-$ts.stdout.log"
+  $stderrLog = Join-Path $script:LogDir "emulator-$Avd-$ts.stderr.log"
   $eargs = @('-avd', $Avd, '-no-window', '-no-audio', '-no-boot-anim',
-             '-gpu', 'swiftshader_indirect', '-screen', 'multi-touch', '-no-snapshot')
+             '-gpu', $GpuMode, '-screen', 'multi-touch', '-no-snapshot')
   if ($WritableSystem) { $eargs += '-writable-system' }
-  Write-Host "[start-emulator] $($script:Emulator) $($eargs -join ' ')"
-  # Start-Process with -RedirectStandardOutput throws on PS5 when NO_PROXY/no_proxy duplicate keys exist.
-  $proc = Start-Process -FilePath $script:Emulator -ArgumentList $eargs -PassThru -WindowStyle Hidden
+  Write-Host "[start-emulator] $($script:Emulator) $($eargs -join ' ') (gpu=$GpuMode)"
+  # Bypass PS5 Start-Process duplicate NO_PROXY/no_proxy bug by launching via cmd.exe redirection so stdout/stderr are preserved.
+  $quotedExe = '"' + $script:Emulator + '"'
+  $quotedArgs = ($eargs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+  $cmdLine = "/c $quotedExe $quotedArgs 1>`"$stdoutLog`" 2>`"$stderrLog`""
+  $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdLine -PassThru -WindowStyle Hidden
   $emuPid = $proc.Id
 
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
@@ -80,10 +85,11 @@ try {
   $createdAt = if ($procRecords.Count -gt 0 -and $procRecords[0].creationDate) { $procRecords[0].creationDate } else { (Get-Date -Format o) }
 
   $state = [ordered]@{
-    avd = $Avd; serial = $serial; emulatorPid = $emuPid; qemuPids = @($qemuPids)
+    avd = $Avd; gpuMode = $GpuMode; serial = $serial; emulatorPid = $emuPid; qemuPids = @($qemuPids)
     exePath = $script:Emulator; createdAt = $createdAt
     processes = @($procRecords)
     systemUiDisabled = $sysUiDisabled; startedAt = (Get-Date -Format o); log = $log
+    stdoutLog = $stdoutLog; stderrLog = $stderrLog
   }
   $state | ConvertTo-Json | Out-File -Encoding utf8 (Get-StateFile $Avd)
   $ok = (& $script:Adb -s $serial shell 'service check activity' 2>$null | Out-String).Trim()

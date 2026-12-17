@@ -337,6 +337,10 @@ jobs:
               echo "::error::$AP 不应包含 qinggu_mock_ca 测试 CA 资源"
               exit 1
             fi
+            if unzip -p "$AP" 'classes*.dex' | grep -qa 'MockTestFaultPlugin'; then
+              echo "::error::$AP 不应包含 mockTest 专用 MockTestFaultPlugin"
+              exit 1
+            fi
           done
 
           if [ "$HAS_MOCKTEST" = "true" ]; then
@@ -359,6 +363,10 @@ jobs:
             CA_FP=$(unzip -p "$MOCK_APK" res/raw/qinggu_mock_ca.crt | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':' | tr 'A-F' 'a-f')
             if [ "$CA_FP" != "7544f25ba581a55dc19768bbbb606055c9cb4edb89fb8ec019a82377a265575a" ]; then
               echo "::error::mockTest 内置测试 CA 指纹不符: $CA_FP"
+              exit 1
+            fi
+            if ! unzip -p "$MOCK_APK" 'classes*.dex' | grep -qa 'MockTestFaultPlugin'; then
+              echo "::error::mockTest APK 缺少 MockTestFaultPlugin"
               exit 1
             fi
           elif [ "$EVENT_NAME" = "pull_request" ]; then

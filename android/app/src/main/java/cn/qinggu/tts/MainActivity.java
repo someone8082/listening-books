@@ -6,6 +6,7 @@ import cn.qinggu.tts.backup.NativeBackupPlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNativePlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNotifier;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.Plugin;
 
 public class MainActivity extends BridgeActivity {
 
@@ -18,6 +19,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(IdleCacheNativePlugin.class);
         registerPlugin(AnnotationPlugin.class);
         registerPlugin(NativeBackupPlugin.class);
+        registerMockTestPluginIfPresent();
         super.onCreate(savedInstanceState);
         captureOpenAction(getIntent());
     }
@@ -56,6 +58,22 @@ public class MainActivity extends BridgeActivity {
         boolean value = pendingOpenIdleCache;
         pendingOpenIdleCache = false;
         return value;
+    }
+
+    /** 仅当运行包为 mockTest 变体且类已打包进 mockTest DEX 时注册受控故障注入插件 */
+    @SuppressWarnings("unchecked")
+    private void registerMockTestPluginIfPresent() {
+        if (!getPackageName().endsWith(".mocktest")) {
+            return;
+        }
+        try {
+            Class<?> cls = Class.forName("cn.qinggu.tts.mocktest.MockTestFaultPlugin");
+            if (Plugin.class.isAssignableFrom(cls)) {
+                registerPlugin((Class<? extends Plugin>) cls);
+            }
+        } catch (ClassNotFoundException ignored) {
+            // 非 mockTest 构建不包含该类
+        }
     }
 
     /** 前端消费一次待打开的书本 id。 */
