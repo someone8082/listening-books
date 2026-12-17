@@ -11,6 +11,7 @@ import type {
   ClonedVoice,
   CharacterProfile,
 } from '../types/models';
+import { validateBackupDbSnapshot } from '../core/backupValidation';
 
 export const DB_NAME = 'qinggu_tts_db';
 export const DB_VERSION = 1;
@@ -671,12 +672,16 @@ export interface DbIntegrityReport {
   characterCount: number;
   clonedVoiceCount: number;
   aiHistoryCount: number;
+  bookIds: string[];
+  clonedVoiceIds: string[];
   issues: string[];
   errorMessage?: string;
 }
 
 /**
- * 数据库启动自检：不依赖单一 UI 文案，直接核验对象存储完整性、记录数与书籍-章节关系。
+ * 数据库启动与备份前完整性自检（P1-4）：
+ * 在单一 readonly 事务内读取受保护 5 表，全面校验章节数严格相等、序号连续唯一、
+ * 章节/角色归属、台词说话人归属、克隆音色引用、阅读进度范围、AI 解析数与重跑断点。
  */
 export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
   try {
@@ -691,56 +696,54 @@ export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
         characterCount: 0,
         clonedVoiceCount: 0,
         aiHistoryCount: 0,
+        bookIds: [],
+        clonedVoiceIds: [],
         issues: [`缺少必需的对象存储: ${missingStores.join(', ')}`],
         errorMessage: `对象存储不完整: ${missingStores.join(', ')}`,
       };
     }
 
     const tx = db.transaction(requiredStores, 'readonly');
-    const [books, chapterCount, characterCount, clonedVoiceCount, aiHistoryCount] = await Promise.all([
+    const [books, chapters, characters, clonedVoices, aiHistory] = await Promise.all([
       wrapRequest<Book[]>(tx.objectStore('books').getAll() as IDBRequest<Book[]>),
-      wrapRequest<number>(tx.objectStore('chapters').count()),
-      wrapRequest<number>(tx.objectStore('characters').count()),
-      wrapRequest<number>(tx.objectStore('clonedVoices').count()),
-      wrapRequest<number>(tx.objectStore('aiHistory').count()),
+      wrapRequest<Chapter[]>(tx.objectStore('chapters').getAll() as IDBRequest<Chapter[]>),
+      wrapRequest<CharacterProfile[]>(tx.objectStore('characters').getAll() as IDBRequest<CharacterProfile[]>),
+      wrapRequest<ClonedVoice[]>(tx.objectStore('clonedVoices').getAll() as IDBRequest<ClonedVoice[]>),
+      wrapRequest<AiHistoryRecord[]>(tx.objectStore('aiHistory').getAll() as IDBRequest<AiHistoryRecord[]>),
     ]);
 
-    if (books.length === 0 && chapterCount === 0 && characterCount === 0 && clonedVoiceCount === 0) {
+    if (books.length === 0 && chapters.length === 0 && characters.length === 0 && clonedVoices.length === 0) {
       return {
         status: 'empty',
         bookCount: 0,
         chapterCount: 0,
         characterCount: 0,
         clonedVoiceCount: 0,
-        aiHistoryCount,
+        aiHistoryCount: aiHistory.length,
+        bookIds: [],
+        clonedVoiceIds: [],
         issues: [],
       };
     }
 
-    const issues: string[] = [];
-    if (books.length === 0 && chapterCount > 0) {
-      issues.push(`书架为空，但仍残留 ${chapterCount} 条孤儿章节记录`);
-    }
-
-    // 校验每本书的章节是否存在（按索引计数，无需加载全部正文）
-    const chapterIndex = db.transaction('chapters', 'readonly').objectStore('chapters').index('by_bookId');
-    for (const book of books) {
-      if (book.chapterCount > 0) {
-        const actual = await wrapRequest<number>(chapterIndex.count(book.id));
-        if (actual === 0) {
-          issues.push(`《${book.title}》声明 ${book.chapterCount} 章，但本地章节数为 0`);
-        }
-      }
-    }
+    const validation = validateBackupDbSnapshot({
+      books,
+      chapters,
+      characters,
+      clonedVoices,
+      aiHistory,
+    });
 
     return {
-      status: issues.length > 0 ? 'partial_missing' : 'healthy',
+      status: validation.valid ? 'healthy' : 'partial_missing',
       bookCount: books.length,
-      chapterCount,
-      characterCount,
-      clonedVoiceCount,
-      aiHistoryCount,
-      issues,
+      chapterCount: chapters.length,
+      characterCount: characters.length,
+      clonedVoiceCount: clonedVoices.length,
+      aiHistoryCount: aiHistory.length,
+      bookIds: books.map((b) => b.id),
+      clonedVoiceIds: clonedVoices.map((v) => v.id),
+      issues: validation.errors,
     };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -751,6 +754,8 @@ export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
       characterCount: 0,
       clonedVoiceCount: 0,
       aiHistoryCount: 0,
+      bookIds: [],
+      clonedVoiceIds: [],
       issues: [`读取本地数据库失败：${msg}`],
       errorMessage: msg,
     };

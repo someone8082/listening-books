@@ -3,12 +3,13 @@
  *
  * 约束：
  * - 纯 TypeScript 实现，不依赖 Preact 或 DOM；
- * - 严格校验业务对象结构与关系一致性（章节归属书籍、角色归属书籍、克隆音色音频完整、不含任何 API Key）；
+ * - 严格校验业务对象结构与关系一致性（章节数严格相等、序号唯一连续、章节/角色归属、
+ *   台词说话人归属、克隆音色绑定有效、阅读进度合法、AI 已解析数与 pendingReparse 一致、不含 API Key）；
  * - 确定性排序后计算 contentDigest，确保同内容两次恢复/导出摘要完全一致。
  */
 
 import type { AiHistoryRecord, BackupDbSnapshot } from '../storage/db';
-import type { Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
+import { NARRATOR_ID, UNKNOWN_SPEAKER_ID, type Book, type Chapter, type CharacterProfile, type ClonedVoice } from '../types/models';
 import { digestBase64 } from './contentDigest';
 import type { BackupSummary } from './nativeBackup';
 
@@ -112,8 +113,8 @@ const MAX_CHAPTERS = 100_000;
 const MAX_VOICES = 500;
 
 /**
- * 严格校验完整恢复快照的结构、类型、边界与关系一致性。
- * 必须在触碰 IndexedDB 之前调用，任一错误均中止恢复。
+ * 严格校验完整业务快照的结构、类型、边界与关系一致性（P1-4）。
+ * 同步用于：备份前预检、恢复前预检、以及数据库启动完整性核验。
  */
 export function validateBackupDbSnapshot(raw: unknown): SnapshotValidationResult {
   const errors: string[] = [];
@@ -141,64 +142,6 @@ export function validateBackupDbSnapshot(raw: unknown): SnapshotValidationResult
   if (chapters.length > MAX_CHAPTERS) errors.push(`章节数量超过上限 (${MAX_CHAPTERS})`);
   if (clonedVoices.length > MAX_VOICES) errors.push(`克隆音色数量超过上限 (${MAX_VOICES})`);
 
-  const bookIds = new Set<string>();
-  const chaptersByBook = new Map<string, number>();
-
-  for (const b of books) {
-    if (!b || typeof b.id !== 'string' || !b.id.trim()) {
-      errors.push('存在缺少合法 id 的书籍记录');
-      continue;
-    }
-    if (bookIds.has(b.id)) errors.push(`重复的书籍 id: ${b.id}`);
-    bookIds.add(b.id);
-    if (typeof b.title !== 'string') errors.push(`书籍 ${b.id} 缺少标题`);
-    if (typeof b.chapterCount !== 'number' || b.chapterCount < 0) {
-      errors.push(`书籍 ${b.id} chapterCount 非法`);
-    }
-    if (typeof b.lastChapterIndex !== 'number' || b.lastChapterIndex < 0) {
-      errors.push(`书籍 ${b.id} lastChapterIndex 非法`);
-    }
-    if (typeof b.lastLineIndex !== 'number' || b.lastLineIndex < 0) {
-      errors.push(`书籍 ${b.id} lastLineIndex 非法`);
-    }
-  }
-
-  const chapterIds = new Set<string>();
-  for (const ch of chapters) {
-    if (!ch || typeof ch.id !== 'string' || !ch.id.trim() || typeof ch.bookId !== 'string') {
-      errors.push('存在缺少 id/bookId 的章节记录');
-      continue;
-    }
-    if (chapterIds.has(ch.id)) errors.push(`重复的章节 id: ${ch.id}`);
-    chapterIds.add(ch.id);
-    if (!bookIds.has(ch.bookId)) {
-      errors.push(`孤儿章节 ${ch.id} 引用了不存在的书籍 ${ch.bookId}`);
-    }
-    if (!Array.isArray(ch.lines)) {
-      errors.push(`章节 ${ch.id} 缺少 lines 数组`);
-    }
-    chaptersByBook.set(ch.bookId, (chaptersByBook.get(ch.bookId) ?? 0) + 1);
-  }
-
-  for (const b of books) {
-    if (b.chapterCount > 0 && (chaptersByBook.get(b.id) ?? 0) === 0) {
-      errors.push(`书籍 ${b.id} 声明 ${b.chapterCount} 章但快照内章节数为 0`);
-    }
-  }
-
-  const charIds = new Set<string>();
-  for (const c of characters) {
-    if (!c || typeof c.id !== 'string' || !c.id.trim() || typeof c.bookId !== 'string') {
-      errors.push('存在缺少 id/bookId 的角色记录');
-      continue;
-    }
-    if (charIds.has(c.id)) errors.push(`重复的角色 id: ${c.id}`);
-    charIds.add(c.id);
-    if (!bookIds.has(c.bookId)) {
-      errors.push(`孤儿角色 ${c.id} 引用了不存在的书籍 ${c.bookId}`);
-    }
-  }
-
   const voiceIds = new Set<string>();
   for (const v of clonedVoices) {
     if (!v || typeof v.id !== 'string' || !v.id.trim()) {
@@ -215,9 +158,144 @@ export function validateBackupDbSnapshot(raw: unknown): SnapshotValidationResult
     }
   }
 
+  const bookIds = new Set<string>();
+  const chaptersByBook = new Map<string, Chapter[]>();
+  const charsByBook = new Map<string, Set<string>>();
+
+  for (const b of books) {
+    if (!b || typeof b.id !== 'string' || !b.id.trim()) {
+      errors.push('存在缺少合法 id 的书籍记录');
+      continue;
+    }
+    if (bookIds.has(b.id)) errors.push(`重复的书籍 id: ${b.id}`);
+    bookIds.add(b.id);
+    chaptersByBook.set(b.id, []);
+    charsByBook.set(b.id, new Set());
+    if (typeof b.title !== 'string') errors.push(`书籍 ${b.id} 缺少标题`);
+    if (!Number.isInteger(b.chapterCount) || b.chapterCount < 0) {
+      errors.push(`书籍 ${b.id} chapterCount 非法`);
+    }
+    if (!Number.isInteger(b.lastChapterIndex) || b.lastChapterIndex < 0) {
+      errors.push(`书籍 ${b.id} lastChapterIndex 非法`);
+    } else if (b.chapterCount > 0 && b.lastChapterIndex >= b.chapterCount) {
+      errors.push(`书籍 ${b.id} 阅读进度章节号越界 (${b.lastChapterIndex}/${b.chapterCount})`);
+    }
+    if (!Number.isInteger(b.lastLineIndex) || b.lastLineIndex < 0) {
+      errors.push(`书籍 ${b.id} lastLineIndex 非法`);
+    }
+    if (!Number.isInteger(b.aiParsedChapters) || b.aiParsedChapters < 0 || b.aiParsedChapters > b.chapterCount) {
+      errors.push(`书籍 ${b.id} aiParsedChapters 越界 (${b.aiParsedChapters}/${b.chapterCount})`);
+    }
+  }
+
+  const charIds = new Set<string>();
+  for (const c of characters) {
+    if (!c || typeof c.id !== 'string' || !c.id.trim() || typeof c.bookId !== 'string') {
+      errors.push('存在缺少 id/bookId 的角色记录');
+      continue;
+    }
+    if (charIds.has(c.id)) errors.push(`重复的角色 id: ${c.id}`);
+    charIds.add(c.id);
+    if (!bookIds.has(c.bookId)) {
+      errors.push(`孤儿角色 ${c.id} 引用了不存在的书籍 ${c.bookId}`);
+      continue;
+    }
+    charsByBook.get(c.bookId)!.add(c.id);
+    if (c.engine === 'mimo_clone' && c.clonedVoiceId && !voiceIds.has(c.clonedVoiceId)) {
+      errors.push(`角色 ${c.name || c.id} 绑定的克隆音色 ${c.clonedVoiceId} 不存在`);
+    }
+  }
+
+  const chapterIds = new Set<string>();
+  for (const ch of chapters) {
+    if (!ch || typeof ch.id !== 'string' || !ch.id.trim() || typeof ch.bookId !== 'string') {
+      errors.push('存在缺少 id/bookId 的章节记录');
+      continue;
+    }
+    if (chapterIds.has(ch.id)) errors.push(`重复的章节 id: ${ch.id}`);
+    chapterIds.add(ch.id);
+    if (!bookIds.has(ch.bookId)) {
+      errors.push(`孤儿章节 ${ch.id} 引用了不存在的书籍 ${ch.bookId}`);
+      continue;
+    }
+    if (!Array.isArray(ch.lines)) {
+      errors.push(`章节 ${ch.id} 缺少 lines 数组`);
+      continue;
+    }
+    if (!Number.isInteger(ch.index) || ch.index < 0) {
+      errors.push(`章节 ${ch.id} 序号非法: ${ch.index}`);
+    }
+    chaptersByBook.get(ch.bookId)!.push(ch);
+
+    const bookChars = charsByBook.get(ch.bookId)!;
+    for (const line of ch.lines) {
+      const sp = line?.speakerId;
+      if (
+        typeof sp === 'string' &&
+        sp.length > 0 &&
+        sp !== NARRATOR_ID &&
+        sp !== UNKNOWN_SPEAKER_ID &&
+        !bookChars.has(sp)
+      ) {
+        errors.push(`章节 ${ch.id} 存在无效说话人归属 ${sp}`);
+        break;
+      }
+    }
+  }
+
+  // 逐书严格校验：章节数严格相等、序号唯一连续 0..N-1、AI 已解析数一致、重跑断点合法
+  for (const b of books) {
+    const bookChapters = chaptersByBook.get(b.id) ?? [];
+    if (bookChapters.length !== b.chapterCount) {
+      errors.push(
+        `书籍《${b.title}》(${b.id}) 实际章节数 (${bookChapters.length}) 与声明章节数 (${b.chapterCount}) 不一致`,
+      );
+    }
+    const indexSet = new Set<number>();
+    const bookChapterIdSet = new Set<string>();
+    let actualAnnotated = 0;
+    for (const ch of bookChapters) {
+      if (indexSet.has(ch.index)) {
+        errors.push(`书籍 ${b.id} 存在重复章节序号 ${ch.index}`);
+      }
+      indexSet.add(ch.index);
+      bookChapterIdSet.add(ch.id);
+      if (ch.aiAnnotated) actualAnnotated += 1;
+    }
+    if (bookChapters.length === b.chapterCount) {
+      for (let i = 0; i < b.chapterCount; i += 1) {
+        if (!indexSet.has(i)) {
+          errors.push(`书籍 ${b.id} 章节序号不连续，缺少第 ${i} 章`);
+          break;
+        }
+      }
+    }
+    if (b.aiParsedChapters !== actualAnnotated) {
+      errors.push(
+        `书籍 ${b.id} aiParsedChapters (${b.aiParsedChapters}) 与实际已解析章节数 (${actualAnnotated}) 不一致`,
+      );
+    }
+    if (b.pendingReparse) {
+      const seenPending = new Set<string>();
+      for (const cid of b.pendingReparse.remainingChapterIds) {
+        if (seenPending.has(cid)) {
+          errors.push(`书籍 ${b.id} 重跑断点包含重复章节 ${cid}`);
+          break;
+        }
+        seenPending.add(cid);
+        if (!bookChapterIdSet.has(cid)) {
+          errors.push(`书籍 ${b.id} 重跑断点引用了不存在或跨书的章节 ${cid}`);
+          break;
+        }
+      }
+    }
+  }
+
   for (const h of aiHistory) {
     if (!h || typeof h.bookId !== 'string' || !Array.isArray(h.messages)) {
       errors.push('存在结构非法的 aiHistory 记录');
+    } else if (!bookIds.has(h.bookId)) {
+      errors.push(`孤儿 aiHistory 引用了不存在的书籍 ${h.bookId}`);
     }
   }
 

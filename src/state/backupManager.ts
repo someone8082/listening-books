@@ -1,12 +1,14 @@
 /**
- * 本地数据保护与异常恢复管理器（Batch 4.2 核心编排层）。
+ * 本地数据保护与异常恢复管理器（Batch 4.2.1 加固版）。
  *
- * 职责：
- * 1. 增量分片自动备份：按书籍/章节/音频摘要去重分片，防抖合并写入原生加密存储；
- * 2. 可恢复删除意图跟踪：删书/清库/删音色先落原生 pending 意图，成功后 committed，崩溃后启动对账；
- * 3. 启动异常检测与保护冻结：区分正常空书库 vs 异常空库/读错/部分缺失；异常时冻结轮转并弹窗由用户确认；
- * 4. 可验证的精确灾难恢复：先解密校验 → 停写并排空主/后台写源 → 独立保存恢复前快照 → 单事务精确替换 →
- *    恢复后摘要核验 → 失败自动回滚 → 重载前端状态，不触碰设置与 API Key，不自动触发联网请求。
+ * 职责与安全保障：
+ * 1. 增量分片自动备份：按书籍/章节/音频摘要去重分片，带优先级与 maxWait 防抖调度；
+ *    仅在世代提交成功后才清除本次已处理的变更标记，并基于原生世代号检测跨 WebView 并发冲突（防旧缓存倒退）。
+ * 2. 可恢复删除意图跟踪：删书/清库/删音色先落原生 pending 意图（失败则中止破坏性删除），成功后 committed。
+ * 3. 完整性与整书/音色意外消失检测：严格核验章节数/序号/归属/音色/断点，并对照最近有效备份与删除日志识别意外消失。
+ * 4. 强制恢复前快照与分阶段持久化恢复事务（prepared → snapshot_saved → applying → applied → verified → committed）：
+ *    健康数据存在时恢复前快照失败必须中止；恢复中途崩溃后启动时按实际摘要决定提交、回滚或冻结；
+ *    明确指定的恢复版本不存在时直接报错，绝不静默切换其他版本。
  */
 
 import type { AiHistoryRecord, BackupDbSnapshot } from '../storage/db';
@@ -37,13 +39,16 @@ import {
 import { logDiag } from '../core/diagnostics';
 import {
   getNativeBackupBridge,
+  StaleGenerationError,
   type BackupBookManifestRef,
   type BackupChunkRef,
   type BackupGenerationManifest,
   type BackupGenerationMeta,
+  type BackupOperationRecord,
   type BackupSummary,
   type BackupVerifyReport,
   type NativeBackupBridge,
+  type NativeBackupStatus,
 } from '../core/nativeBackup';
 import { createStore } from './signal';
 
@@ -94,6 +99,11 @@ export interface RestoreExecutionResult {
   usedFallbackGeneration: boolean;
 }
 
+export interface RestoreOptions {
+  /** 仅当当前库已部分损坏且用户显式确认放弃未救出数据时允许覆盖 */
+  forceDisasterOverwrite?: boolean;
+}
+
 const DEFAULT_STATUS: BackupStatusView = {
   available: false,
   encrypted: true,
@@ -125,7 +135,7 @@ export function registerBackupRuntimeHooks(hooks: BackupRuntimeHooks): void {
 }
 
 // ---------------------------------------------------------------------------
-// 内部增量缓存、恢复纪元与防抖调度
+// 内部增量缓存、恢复纪元、事务性脏追踪与优先级/maxWait 调度
 // ---------------------------------------------------------------------------
 
 interface CachedBookBackupState {
@@ -146,25 +156,41 @@ interface CachedVoicesBackupState {
 const bookCache = new Map<string, CachedBookBackupState>();
 let voicesCache: CachedVoicesBackupState | null = null;
 let cacheInitialized = false;
+/** 当前 WebView 本地缓存对应的最新原生世代号，用于识别另一 WebView 的并发写入 */
+let lastSyncedGeneration = 0;
 
 let localRestoreEpoch = 0;
 let autoBackupFrozen = false;
 let freezeReason: string | null = null;
 let backupChain: Promise<unknown> = Promise.resolve();
 
-// 脏标记与防抖计时器
-const dirtyBookIds = new Set<string>();
-const deletedBookIds = new Set<string>();
-let dirtyVoices = false;
-let dirtyProgressOnly = false;
+// 事务性脏标记：每个变更带单调序号，仅在提交成功后清除本次已处理的变更
+let mutationSeq = 0;
+const dirtyBookSeq = new Map<string, number>();
+const deletedBookSeq = new Map<string, number>();
+let dirtyVoicesSeq = 0;
+let dirtyProgressSeq = 0;
 let dirtyAll = true;
+let hasPendingDirty = false;
+
+type BackupPriority = 'high' | 'low';
 let pendingReason = 'auto';
+let pendingPriority: BackupPriority = 'low';
+let firstPendingAt: number | null = null;
+let activeMaxWaitMs = 60_000;
+let scheduledFireAt: number | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** 仅用于测试：注入恢复写库失败（D08-04） */
-let testRestoreWriteFailureOnce = false;
+/** 仅用于测试：注入恢复阶段失败（before_apply 触发回滚 / after_applied 模拟确认前强杀） */
+export type RestoreFailurePhaseInjection = 'before_apply' | 'after_applied' | null;
+let testRestoreFailurePhase: RestoreFailurePhaseInjection = null;
+
 export function injectRestoreWriteFailureOnceForTest(enable: boolean): void {
-  testRestoreWriteFailureOnce = enable;
+  testRestoreFailurePhase = enable ? 'before_apply' : null;
+}
+
+export function injectRestoreFailurePhaseOnceForTest(phase: RestoreFailurePhaseInjection): void {
+  testRestoreFailurePhase = phase;
 }
 
 export function getRestoreEpoch(): number {
@@ -173,6 +199,21 @@ export function getRestoreEpoch(): number {
 
 export function isAutoBackupFrozen(): boolean {
   return autoBackupFrozen;
+}
+
+export function hasPendingBackupMutations(): boolean {
+  return (
+    hasPendingDirty ||
+    dirtyBookSeq.size > 0 ||
+    deletedBookSeq.size > 0 ||
+    dirtyVoicesSeq > 0 ||
+    dirtyProgressSeq > 0
+  );
+}
+
+/** 等待当前正在执行的串行备份/恢复链完成 */
+export async function waitForBackupIdle(): Promise<void> {
+  await backupChain;
 }
 
 function enqueueSerialized<T>(task: () => Promise<T>): Promise<T> {
@@ -191,6 +232,14 @@ function clearPendingDebounce(): void {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
+  scheduledFireAt = null;
+}
+
+function resetScheduleTracking(): void {
+  clearPendingDebounce();
+  firstPendingAt = null;
+  pendingPriority = 'low';
+  activeMaxWaitMs = 60_000;
 }
 
 function invalidateIncrementalCache(): void {
@@ -201,7 +250,95 @@ function invalidateIncrementalCache(): void {
 }
 
 // ---------------------------------------------------------------------------
-// 分片构建与增量落盘
+// 整书 / 音色意外消失检测（P1-4）
+// ---------------------------------------------------------------------------
+
+async function detectUnexpectedMissingFromLatestBackup(
+  bridge: NativeBackupBridge,
+  integrity: DbIntegrityReport,
+  status: NativeBackupStatus,
+): Promise<string[]> {
+  if (integrity.status !== 'healthy') return [];
+  const latestMeta = status.generations[0];
+  if (!latestMeta) return [];
+  if (latestMeta.summary.bookCount === 0 && latestMeta.summary.clonedVoiceCount === 0) return [];
+
+  // 后台 AnnotationHost 桥接不支持 readGenerationManifest/getOperationLog，跳过跨世代清单比对（只由完整主桥接执行）
+  let latestManifest: BackupGenerationManifest;
+  let opLogOps: BackupOperationRecord[] = [];
+  try {
+    latestManifest = await bridge.readGenerationManifest(latestMeta.generation);
+    const opLog = await bridge.getOperationLog();
+    opLogOps = opLog.operations;
+  } catch {
+    return [];
+  }
+
+  const since = latestMeta.createdAt - 5000;
+  const committedCleared = opLogOps.some(
+    (op) => op.type === 'clear_library' && op.status === 'committed' && (op.updatedAt ?? op.createdAt) >= since,
+  );
+  if (committedCleared) return [];
+
+  const committedDeletedBooks = new Set(
+    opLogOps
+      .filter(
+        (op) =>
+          op.type === 'delete_book' &&
+          (op.status === 'committed' || op.status === 'pending') &&
+          (op.updatedAt ?? op.createdAt) >= since,
+      )
+      .map((op) => op.targetId),
+  );
+  const committedDeletedVoices = new Set(
+    opLogOps
+      .filter(
+        (op) =>
+          op.type === 'delete_voice' &&
+          (op.status === 'committed' || op.status === 'pending') &&
+          (op.updatedAt ?? op.createdAt) >= since,
+      )
+      .map((op) => op.targetId),
+  );
+
+  const currentBooks = new Set(integrity.bookIds);
+  const currentVoices = new Set(integrity.clonedVoiceIds);
+  const issues: string[] = [];
+
+  for (const bRef of latestManifest.books) {
+    if (!currentBooks.has(bRef.bookId) && !committedDeletedBooks.has(bRef.bookId)) {
+      issues.push(`检测到书籍 ${bRef.bookId} 意外消失（无正常删除记录，上次备份 v${latestMeta.generation} 中存在）`);
+    }
+  }
+
+  if (latestMeta.summary.clonedVoiceCount > 0) {
+    try {
+      const voiceMetaChunk = await bridge.readChunk('voices', latestManifest.voices.meta.key);
+      const voiceMetas = JSON.parse(voiceMetaChunk.text) as BackupVoiceMeta[];
+      const missingVoices = voiceMetas.filter(
+        (vm) => !currentVoices.has(vm.id) && !committedDeletedVoices.has(vm.id),
+      );
+      if (missingVoices.length > 0) {
+        if (currentVoices.size === 0) {
+          issues.push(
+            `检测到克隆音色库意外清空（缺少 ${missingVoices.length} 个音色，无正常删除记录）`,
+          );
+        } else {
+          issues.push(
+            `检测到 ${missingVoices.length} 个克隆音色意外消失（如 ${missingVoices[0].name}，无正常删除记录）`,
+          );
+        }
+      }
+    } catch {
+      // 忽略语音元数据读取失败
+    }
+  }
+
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
+// 分片构建与增量落盘（含分片校验自愈与事务性脏标记快照）
 // ---------------------------------------------------------------------------
 
 async function uploadBookBundleChunks(
@@ -211,8 +348,6 @@ async function uploadBookBundleChunks(
 ): Promise<CachedBookBackupState> {
   const safeBookDir = toSafePathSegment(bundle.book.id);
 
-  // 元数据不含易频繁变动的阅读进度字段仍完整保存在 meta（保证单本元数据自包含），
-  // 纯进度变更时走轻量 progress/ 分片并同步更新书本进度即可。
   const metaJson = JSON.stringify(bundle.book);
   const metaSha = await sha256Hex(metaJson);
   const metaKey = `${safeBookDir}/meta-${metaSha.slice(0, 16)}`;
@@ -258,13 +393,18 @@ async function uploadBookBundleChunks(
     }
   }
 
-  const allKeys = [
-    metaKey,
-    charsKey,
-    ...(histRef ? [histRef.key] : []),
-    ...chapterCandidates.map((c) => c.key),
-  ];
-  const existing = await bridge.hasChunks('books', allKeys);
+  const expectedHashes: Record<string, string> = {
+    [metaKey]: metaSha,
+    [charsKey]: charsSha,
+    ...(histRef ? { [histRef.key]: histRef.sha256 } : {}),
+  };
+  for (const item of chapterCandidates) {
+    expectedHashes[item.key] = item.sha256;
+  }
+
+  const allKeys = Object.keys(expectedHashes);
+  // 传入 expectedHashes：损坏或摘要不符的分片不会命中 existing，迫使重新上传自愈（P1-5）
+  const existing = await bridge.hasChunks('books', allKeys, expectedHashes);
 
   if (!existing.has(metaKey)) {
     await bridge.putChunk({ category: 'books', key: metaKey, text: metaJson, sha256: metaSha });
@@ -324,8 +464,12 @@ async function uploadVoicesChunks(
   const metaSha = await sha256Hex(metaJson);
   const metaKey = `meta-${metaSha.slice(0, 16)}`;
 
-  const keysToCheck = [metaKey, ...audioByKey.keys()];
-  const existing = await bridge.hasChunks('voices', keysToCheck);
+  const expectedHashes: Record<string, string> = { [metaKey]: metaSha };
+  for (const [key, item] of audioByKey.entries()) {
+    expectedHashes[key] = item.sha256;
+  }
+
+  const existing = await bridge.hasChunks('voices', Object.keys(expectedHashes), expectedHashes);
 
   if (!existing.has(metaKey)) {
     await bridge.putChunk({ category: 'voices', key: metaKey, text: metaJson, sha256: metaSha });
@@ -359,19 +503,22 @@ async function uploadProgressChunk(
   const json = JSON.stringify(entries);
   const sha = await sha256Hex(json);
   const key = `prog-${sha.slice(0, 16)}`;
-  const existing = await bridge.hasChunks('progress', [key]);
+  const existing = await bridge.hasChunks('progress', [key], { [key]: sha });
   if (!existing.has(key)) {
     await bridge.putChunk({ category: 'progress', key, text: json, sha256: sha });
   }
   return { key, sha256: sha };
 }
 
-function buildSnapshotFromCache(): BackupDbSnapshot {
+function buildSnapshotFromMap(
+  booksMap: Map<string, CachedBookBackupState>,
+  voicesState: CachedVoicesBackupState | null,
+): BackupDbSnapshot {
   const books: Book[] = [];
   const chapters: Chapter[] = [];
   const characters: CharacterProfile[] = [];
   const aiHistory: AiHistoryRecord[] = [];
-  for (const entry of bookCache.values()) {
+  for (const entry of booksMap.values()) {
     books.push(entry.book);
     chapters.push(...entry.chapters);
     characters.push(...entry.characters);
@@ -381,90 +528,138 @@ function buildSnapshotFromCache(): BackupDbSnapshot {
     books,
     chapters,
     characters,
-    clonedVoices: voicesCache ? voicesCache.voices : [],
+    clonedVoices: voicesState ? voicesState.voices : [],
     aiHistory,
   };
+}
+
+interface CapturedDirtyBatch {
+  capturedSeq: number;
+  fullRefresh: boolean;
+  books: string[];
+  deletedBooks: string[];
+  voicesDirty: boolean;
+  progressDirty: boolean;
+}
+
+function captureDirtyBatch(forceFull: boolean): CapturedDirtyBatch {
+  return {
+    capturedSeq: mutationSeq,
+    fullRefresh: forceFull || !cacheInitialized || dirtyAll,
+    books: [...dirtyBookSeq.keys()],
+    deletedBooks: [...deletedBookSeq.keys()],
+    voicesDirty: dirtyVoicesSeq > 0 || !voicesCache,
+    progressDirty: dirtyProgressSeq > 0,
+  };
+}
+
+function clearCommittedDirtyBatch(batch: CapturedDirtyBatch): void {
+  if (batch.fullRefresh && mutationSeq === batch.capturedSeq) {
+    dirtyAll = false;
+  } else if (batch.fullRefresh) {
+    dirtyAll = false;
+  }
+  for (const id of batch.books) {
+    const seq = dirtyBookSeq.get(id);
+    if (seq !== undefined && seq <= batch.capturedSeq) dirtyBookSeq.delete(id);
+  }
+  for (const id of batch.deletedBooks) {
+    const seq = deletedBookSeq.get(id);
+    if (seq !== undefined && seq <= batch.capturedSeq) deletedBookSeq.delete(id);
+  }
+  if (dirtyVoicesSeq <= batch.capturedSeq) dirtyVoicesSeq = 0;
+  if (dirtyProgressSeq <= batch.capturedSeq) dirtyProgressSeq = 0;
+
+  hasPendingDirty =
+    dirtyBookSeq.size > 0 ||
+    deletedBookSeq.size > 0 ||
+    dirtyVoicesSeq > 0 ||
+    dirtyProgressSeq > 0;
 }
 
 async function buildManifestFromCurrentDb(
   bridge: NativeBackupBridge,
   reason: string,
-  options: { fullRefresh?: boolean; emptyLibraryIntent?: boolean } = {},
-): Promise<{ manifest: BackupGenerationManifest; snapshot: BackupDbSnapshot }> {
-  const needFull = options.fullRefresh || !cacheInitialized || dirtyAll;
+  batch: CapturedDirtyBatch,
+  options: { emptyLibraryIntent?: boolean; allowPartialRescue?: boolean } = {},
+): Promise<{
+  manifest: BackupGenerationManifest;
+  snapshot: BackupDbSnapshot;
+  nextBookCache: Map<string, CachedBookBackupState>;
+  nextVoicesCache: CachedVoicesBackupState;
+}> {
+  // 在工作副本上构建，提交成功后才替换内存 cache，避免失败留下半更新缓存
+  const nextBookCache = new Map<string, CachedBookBackupState>();
+  if (!batch.fullRefresh) {
+    for (const [k, v] of bookCache.entries()) nextBookCache.set(k, v);
+  }
+  let nextVoicesCache: CachedVoicesBackupState | null = batch.fullRefresh ? null : voicesCache;
 
-  if (needFull) {
-    bookCache.clear();
+  if (batch.fullRefresh) {
     const [allBooks, allVoices] = await Promise.all([listBooks(), listClonedVoices()]);
     for (const b of allBooks) {
       const bundle = await readBookBackupBundle(b.id);
       if (bundle) {
-        const uploaded = await uploadBookBundleChunks(bridge, bundle);
-        bookCache.set(b.id, uploaded);
+        nextBookCache.set(b.id, await uploadBookBundleChunks(bridge, bundle));
       }
     }
-    voicesCache = await uploadVoicesChunks(bridge, allVoices);
-    cacheInitialized = true;
-    dirtyAll = false;
-    dirtyBookIds.clear();
-    deletedBookIds.clear();
-    dirtyVoices = false;
-    dirtyProgressOnly = false;
+    nextVoicesCache = await uploadVoicesChunks(bridge, allVoices);
   } else {
-    for (const delId of deletedBookIds) {
-      bookCache.delete(delId);
+    for (const delId of batch.deletedBooks) {
+      nextBookCache.delete(delId);
     }
-    deletedBookIds.clear();
 
-    if (dirtyBookIds.size > 0) {
-      const targets = [...dirtyBookIds];
-      dirtyBookIds.clear();
-      for (const bookId of targets) {
+    if (batch.books.length > 0) {
+      for (const bookId of batch.books) {
         const bundle = await readBookBackupBundle(bookId);
         if (!bundle) {
-          bookCache.delete(bookId);
+          nextBookCache.delete(bookId);
         } else {
-          const uploaded = await uploadBookBundleChunks(bridge, bundle, bookCache.get(bookId));
-          bookCache.set(bookId, uploaded);
+          nextBookCache.set(
+            bookId,
+            await uploadBookBundleChunks(bridge, bundle, nextBookCache.get(bookId)),
+          );
         }
       }
-    } else if (dirtyProgressOnly) {
-      // 仅更新内存缓存中的书本进度字段，不重读所有章节正文
+    } else if (batch.progressDirty) {
       const freshBooks = await listBooks();
       for (const fresh of freshBooks) {
-        const cached = bookCache.get(fresh.id);
+        const cached = nextBookCache.get(fresh.id);
         if (cached) {
-          cached.book = {
-            ...cached.book,
-            lastChapterIndex: fresh.lastChapterIndex,
-            lastLineIndex: fresh.lastLineIndex,
-          };
+          nextBookCache.set(fresh.id, {
+            ...cached,
+            book: {
+              ...cached.book,
+              lastChapterIndex: fresh.lastChapterIndex,
+              lastLineIndex: fresh.lastLineIndex,
+            },
+          });
         } else {
           const bundle = await readBookBackupBundle(fresh.id);
-          if (bundle) bookCache.set(fresh.id, await uploadBookBundleChunks(bridge, bundle));
+          if (bundle) nextBookCache.set(fresh.id, await uploadBookBundleChunks(bridge, bundle));
         }
       }
     }
-    dirtyProgressOnly = false;
 
-    if (dirtyVoices || !voicesCache) {
-      dirtyVoices = false;
+    if (batch.voicesDirty || !nextVoicesCache) {
       const allVoices = await listClonedVoices();
-      voicesCache = await uploadVoicesChunks(bridge, allVoices);
+      nextVoicesCache = await uploadVoicesChunks(bridge, allVoices);
     }
   }
 
-  const snapshot = buildSnapshotFromCache();
-  const validation = validateBackupDbSnapshot(snapshot);
-  if (!validation.valid) {
-    throw new Error(`备份前数据结构校验失败：${validation.errors.slice(0, 3).join('；')}`);
+  const snapshot = buildSnapshotFromMap(nextBookCache, nextVoicesCache);
+  if (!options.allowPartialRescue) {
+    const validation = validateBackupDbSnapshot(snapshot);
+    if (!validation.valid) {
+      throw new Error(`备份前数据结构校验失败：${validation.errors.slice(0, 3).join('；')}`);
+    }
   }
 
   const progressRef = await uploadProgressChunk(bridge, snapshot.books);
   const summary = buildBackupSummary(snapshot);
   const contentDigest = await computeSnapshotContentDigest(snapshot);
 
-  const bookRefs = [...bookCache.values()]
+  const bookRefs = [...nextBookCache.values()]
     .sort((a, b) => a.book.id.localeCompare(b.book.id))
     .map((entry) => entry.manifestRef);
 
@@ -477,12 +672,12 @@ async function buildManifestFromCurrentDb(
     summary,
     books: bookRefs,
     voices: {
-      meta: voicesCache.metaRef,
-      audioBlobs: voicesCache.audioBlobs,
+      meta: nextVoicesCache.metaRef,
+      audioBlobs: nextVoicesCache.audioBlobs,
     },
     progress: progressRef,
   };
-  return { manifest, snapshot };
+  return { manifest, snapshot, nextBookCache, nextVoicesCache };
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +687,7 @@ async function buildManifestFromCurrentDb(
 async function loadAndVerifyManifestSnapshot(
   bridge: NativeBackupBridge,
   manifest: BackupGenerationManifest,
+  options: { allowPartial?: boolean } = {},
 ): Promise<BackupDbSnapshot> {
   const books: Book[] = [];
   const chapters: Chapter[] = [];
@@ -530,7 +726,6 @@ async function loadAndVerifyManifestSnapshot(
     }
   }
 
-  // 合并轻量 progress 分片中的最新阅读进度
   if (manifest.progress) {
     const progChunk = await bridge.readChunk('progress', manifest.progress.key);
     if (progChunk.sha256 !== manifest.progress.sha256) {
@@ -550,7 +745,6 @@ async function loadAndVerifyManifestSnapshot(
     }
   }
 
-  // 重组克隆音色（元数据 + 去重音频分片）
   const voiceMetaChunk = await bridge.readChunk('voices', manifest.voices.meta.key);
   if (voiceMetaChunk.sha256 !== manifest.voices.meta.sha256) {
     throw new Error('克隆音色元数据分片摘要不匹配');
@@ -590,9 +784,11 @@ async function loadAndVerifyManifestSnapshot(
   }
 
   const snapshot: BackupDbSnapshot = { books, chapters, characters, clonedVoices, aiHistory };
-  const validation = validateBackupDbSnapshot(snapshot);
-  if (!validation.valid) {
-    throw new Error(`备份内容结构校验失败：${validation.errors.slice(0, 3).join('；')}`);
+  if (!options.allowPartial) {
+    const validation = validateBackupDbSnapshot(snapshot);
+    if (!validation.valid) {
+      throw new Error(`备份内容结构校验失败：${validation.errors.slice(0, 3).join('；')}`);
+    }
   }
   const digest = await computeSnapshotContentDigest(snapshot);
   if (digest !== manifest.contentDigest) {
@@ -602,7 +798,7 @@ async function loadAndVerifyManifestSnapshot(
 }
 
 // ---------------------------------------------------------------------------
-// 公共状态刷新、手动备份、校验、自动触发与恢复 API
+// 公共状态刷新、手动/自动备份、校验与精确恢复 API
 // ---------------------------------------------------------------------------
 
 export async function refreshBackupStatus(): Promise<BackupStatusView> {
@@ -651,7 +847,7 @@ export async function refreshBackupStatus(): Promise<BackupStatusView> {
   }
 }
 
-/** 立即执行一次加密增量/全量备份 */
+/** 立即执行一次加密增量/全量备份（支持跨 WebView 并发冲突自动重试、失败保留脏标记） */
 export async function runEncryptedBackupNow(
   reason = 'manual',
   options: { fullRefresh?: boolean; allowWhenEmptyIntent?: boolean; bypassFreeze?: boolean } = {},
@@ -676,13 +872,21 @@ export async function runEncryptedBackupNow(
       if (integrity.status === 'read_error' || integrity.status === 'partial_missing') {
         autoBackupFrozen = true;
         freezeReason = integrity.issues[0] ?? '数据库完整性异常，已冻结自动备份';
-        logDiag('warn', 'backup.auto.frozen_integrity', { status: integrity.status });
+        logDiag('warn', 'backup.auto.frozen_integrity', {
+          status: integrity.status,
+          issue: integrity.issues[0],
+        });
+        await refreshBackupStatus();
         return { committed: false, skippedReason: 'db_integrity_abnormal' };
+      }
+
+      const status = await bridge.getStatus();
+      if (!status.keystoreHealthy) {
+        throw new Error(status.lastError || 'Android Keystore 密钥不可用，已保留历史备份');
       }
 
       const isEmpty = integrity.status === 'empty';
       if (isEmpty && !options.allowWhenEmptyIntent) {
-        const status = await bridge.getStatus();
         const latest = status.generations[0];
         const hadData = Boolean(
           latest && (latest.summary.bookCount > 0 || latest.summary.clonedVoiceCount > 0),
@@ -691,23 +895,76 @@ export async function runEncryptedBackupNow(
           autoBackupFrozen = true;
           freezeReason = '检测到本地书库异常为空，已冻结自动备份以保护历史版本';
           logDiag('warn', 'backup.auto.frozen_empty_guard', { reason });
+          await refreshBackupStatus();
           return { committed: false, skippedReason: 'abnormal_empty_protected' };
         }
       }
 
-      if (!isEmpty) {
-        await bridge.setEmptyLibraryIntent(false);
-        if (autoBackupFrozen && options.bypassFreeze) {
-          autoBackupFrozen = false;
-          freezeReason = null;
+      // 检测整书/整音色库意外消失（非正常删除）：冻结轮转，绝不覆盖最后有效版本（P1-4）
+      if (!isEmpty && !options.bypassFreeze) {
+        const unexpectedMissing = await detectUnexpectedMissingFromLatestBackup(bridge, integrity, status);
+        if (unexpectedMissing.length > 0) {
+          autoBackupFrozen = true;
+          freezeReason = unexpectedMissing[0];
+          logDiag('warn', 'backup.auto.frozen_unexpected_missing', {
+            reason,
+            issue: unexpectedMissing[0],
+          });
+          await refreshBackupStatus();
+          return { committed: false, skippedReason: 'unexpected_missing_protected' };
         }
       }
 
-      const { manifest } = await buildManifestFromCurrentDb(bridge, reason, {
-        fullRefresh: options.fullRefresh,
-        emptyLibraryIntent: isEmpty && Boolean(options.allowWhenEmptyIntent),
-      });
-      const committed = await bridge.commitGeneration(manifest, 2);
+      if (!isEmpty && autoBackupFrozen && options.bypassFreeze) {
+        autoBackupFrozen = false;
+        freezeReason = null;
+      }
+
+      // 跨 WebView 并发防倒退：若磁盘最新世代高于本 WebView 上次同步世代，强制从最新 IndexedDB 重建（P2-#9）
+      let diskLatestGen = status.generations[0]?.generation ?? 0;
+      let forceFull = Boolean(options.fullRefresh) || diskLatestGen > lastSyncedGeneration;
+
+      let committed: BackupGenerationMeta | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const batch = captureDirtyBatch(forceFull);
+        const built = await buildManifestFromCurrentDb(bridge, reason, batch, {
+          emptyLibraryIntent: isEmpty && Boolean(options.allowWhenEmptyIntent),
+        });
+        try {
+          // 原生 commitGeneration 会在新世代落盘成功后原子更新 emptyLibraryIntent，不提前写入（P1-1）
+          committed = await bridge.commitGeneration(built.manifest, 2, diskLatestGen);
+          // 仅在提交确认成功后才更新内存缓存与清除本次已处理的脏标记（P2-#8）
+          bookCache.clear();
+          for (const [k, v] of built.nextBookCache.entries()) bookCache.set(k, v);
+          voicesCache = built.nextVoicesCache;
+          cacheInitialized = true;
+          lastSyncedGeneration = committed.generation;
+          clearCommittedDirtyBatch(batch);
+          break;
+        } catch (err) {
+          if (err instanceof StaleGenerationError && attempt === 0) {
+            logDiag('info', 'backup.commit.stale_retry', { reason, diskLatestGen });
+            invalidateIncrementalCache();
+            const freshStatus = await bridge.getStatus();
+            diskLatestGen = freshStatus.generations[0]?.generation ?? diskLatestGen + 1;
+            forceFull = true;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!committed) {
+        throw new Error('备份提交未完成');
+      }
+
+      if (!hasPendingBackupMutations()) {
+        resetScheduleTracking();
+      } else {
+        // 备份执行期间产生了新变更，保持未清除的脏标记并继续安排下一次备份
+        scheduleAutoBackup('concurrent_change', 1000, 'high', 5000);
+      }
+
       logDiag('info', 'backup.generation.committed', {
         generation: committed.generation,
         reason,
@@ -765,23 +1022,24 @@ export async function verifyBackupGeneration(generation?: number): Promise<Backu
 }
 
 /**
- * 精确灾难恢复：
- * 1. 先读取、解密、全量校验目标世代（若未指定世代且最新世代损坏，自动回退上一有效世代）；
- * 2. 开启原生 + 本地恢复写保护锁，暂停主/后台 AI、播放、闲时缓存并排空在途写事务；
- * 3. 保存独立恢复前快照（recovery/pre-restore.enc，不挤占正式双版本）；
- * 4. 在单事务内原子替换 5 个受保护表；
- * 5. 恢复后重新读取并核验 contentDigest；失败时自动从 pre-restore 回滚；
- * 6. 重载内存书架与音色状态，不触碰 localStorage 设置与 API Key。
+ * 精确灾难恢复（P1-2 + P1-3 + P2-#10 加固版）：
+ * 1. 指定版本恢复：版本不存在或损坏直接失败，绝不静默切换其他版本；自动推荐模式才顺次寻找最新可恢复版本。
+ * 2. 触碰 IndexedDB 前完成目标解密、分片校验与完整业务结构核验。
+ * 3. 开启原生 + 本地恢复写保护锁并排空主/后台写源。
+ * 4. 当前库存在健康数据时，**必须**成功保存并验证独立恢复前快照（含全部分片），失败立即中止不覆盖原库。
+ * 5. 分阶段持久化恢复事务（prepared → snapshot_saved → applying → applied → verified → committed）。
+ * 6. 单事务精确替换 + 回读摘要核验；失败自动回滚恢复前快照。
  */
 export async function restoreFromBackupGeneration(
   preferredGeneration?: number,
+  options: RestoreOptions = {},
 ): Promise<RestoreExecutionResult> {
   return enqueueSerialized(async () => {
     const bridge = getNativeBackupBridge();
     if (!bridge) {
       throw new Error('当前环境不支持原生加密备份恢复');
     }
-    clearPendingDebounce();
+    resetScheduleTracking();
     backupStatusStore.set((prev) => ({ ...prev, busy: true }));
 
     let guardAcquired = false;
@@ -790,46 +1048,56 @@ export async function restoreFromBackupGeneration(
 
     try {
       const listed = await bridge.listGenerations();
-      const candidates = preferredGeneration
-        ? [
-            ...listed.generations.filter((g) => g.generation === preferredGeneration),
-            ...listed.generations.filter((g) => g.generation !== preferredGeneration),
-          ]
-        : listed.generations;
-
-      if (candidates.length === 0) {
+      if (listed.generations.length === 0) {
         throw new Error('没有可用的历史备份版本');
       }
 
-      // 1) 在触碰 IndexedDB 之前完成解密与完整结构/摘要校验
+      // 1) 严格区分「指定版本恢复」与「自动推荐恢复」（P2-#10）
       let targetManifest: BackupGenerationManifest | null = null;
       let targetSnapshot: BackupDbSnapshot | null = null;
       let usedFallback = false;
-      const candidateErrors: string[] = [];
 
-      for (let i = 0; i < candidates.length; i += 1) {
-        const meta = candidates[i];
-        if (preferredGeneration && i > 0) {
-          // 用户明确指定某个世代时，不静默替换成其他世代
-          break;
+      if (preferredGeneration !== undefined) {
+        const matched = listed.generations.find((g) => g.generation === preferredGeneration);
+        if (!matched) {
+          throw new Error(
+            `指定的历史备份版本 v${preferredGeneration} 不存在或已损坏，已中止恢复（未修改本地书库）`,
+          );
         }
         try {
-          const manifest = await bridge.readGenerationManifest(meta.generation);
+          const manifest = await bridge.readGenerationManifest(preferredGeneration);
           const snapshot = await loadAndVerifyManifestSnapshot(bridge, manifest);
           targetManifest = manifest;
           targetSnapshot = snapshot;
-          usedFallback = i > 0;
-          break;
         } catch (err) {
-          candidateErrors.push(`v${meta.generation}: ${err instanceof Error ? err.message : String(err)}`);
+          throw new Error(
+            `指定的历史备份版本 v${preferredGeneration} 校验失败，已中止恢复（未修改本地书库）：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      } else {
+        const candidateErrors: string[] = [];
+        for (let i = 0; i < listed.generations.length; i += 1) {
+          const meta = listed.generations[i];
+          try {
+            const manifest = await bridge.readGenerationManifest(meta.generation);
+            const snapshot = await loadAndVerifyManifestSnapshot(bridge, manifest);
+            targetManifest = manifest;
+            targetSnapshot = snapshot;
+            usedFallback = i > 0;
+            break;
+          } catch (err) {
+            candidateErrors.push(`v${meta.generation}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (!targetManifest || !targetSnapshot) {
+          throw new Error(`备份校验失败，已中止恢复（未修改本地书库）：${candidateErrors.join(' | ')}`);
         }
       }
 
-      if (!targetManifest || !targetSnapshot) {
-        throw new Error(`备份校验失败，已中止恢复（未修改本地书库）：${candidateErrors.join(' | ')}`);
-      }
-
-      const targetGen = targetManifest.generation ?? candidates[0].generation;
+      const targetGen = targetManifest.generation ?? preferredGeneration ?? listed.generations[0].generation;
+      const targetDigest = targetManifest.contentDigest;
       logDiag('info', 'backup.restore.started', {
         generation: targetGen,
         usedFallback,
@@ -844,46 +1112,114 @@ export async function restoreFromBackupGeneration(
       setDbWritesBlocked(true);
       await waitForInFlightDbWrites();
 
-      // 3) 保存独立恢复前快照（若当前库可读且非空）
+      // 3) 检查当前库状态并按严格分级处理恢复前快照（P1-2）
       const currentIntegrity = await inspectDatabaseIntegrity();
+      let previousDigest: string | undefined;
       if (currentIntegrity.status === 'healthy' || currentIntegrity.status === 'partial_missing') {
         try {
-          const pre = await buildManifestFromCurrentDb(bridge, 'pre-restore', { fullRefresh: true });
-          await bridge.savePreRestoreSnapshot(pre.manifest);
-          preRestoreSaved = true;
-        } catch (preErr) {
-          logDiag('warn', 'backup.pre_restore.save_failed', {
-            error: preErr instanceof Error ? preErr.message : String(preErr),
-          });
+          const currentSnap = await exportBackupDbSnapshot();
+          previousDigest = await computeSnapshotContentDigest(currentSnap);
+        } catch {
+          previousDigest = undefined;
         }
       }
 
-      // 4) 记录恢复操作意图
+      // 4) 持久化恢复事务：prepared 阶段（P1-3）
       opId = makeOpId('restore');
-      await bridge.recordOperation(opId, 'restore_generation', String(targetGen));
+      await bridge.recordOperation(opId, 'restore_generation', String(targetGen), {
+        phase: 'prepared',
+        targetGeneration: targetGen,
+        targetDigest,
+        ...(previousDigest ? { previousDigest } : {}),
+      });
 
-      // 5) 单事务精确替换 + 6) 恢复后核验 + 7) 失败自动回滚
+      if (currentIntegrity.status === 'healthy') {
+        // 健康且有有效数据：必须成功保存并校验恢复前快照（含全部分片），否则立即中止恢复！
+        try {
+          const pre = await buildManifestFromCurrentDb(bridge, 'pre-restore', captureDirtyBatch(true));
+          await bridge.savePreRestoreSnapshot(pre.manifest);
+          // 再次从桥接端回读并完整验证恢复前快照及全部分片
+          const savedPre = await bridge.readPreRestoreSnapshot();
+          if (!savedPre) throw new Error('恢复前快照写后不可读');
+          await loadAndVerifyManifestSnapshot(bridge, savedPre);
+          preRestoreSaved = true;
+          await bridge.updateOperationStatus(opId, 'pending', undefined, 'snapshot_saved');
+        } catch (preErr) {
+          const detail = preErr instanceof Error ? preErr.message : String(preErr);
+          logDiag('error', 'backup.pre_restore.abort', { detail });
+          await bridge.updateOperationStatus(opId, 'aborted', undefined, 'aborted').catch(() => {});
+          throw new Error(`无法保存并验证当前书库的恢复前快照，已中止恢复以保护现有数据：${detail}`);
+        }
+      } else if (currentIntegrity.status === 'partial_missing') {
+        // 部分损坏但仍有可读数据：优先抢救保存，失败时除非显式强制灾难覆盖，否则中止提示
+        try {
+          const pre = await buildManifestFromCurrentDb(bridge, 'pre-restore-rescue', captureDirtyBatch(true), {
+            allowPartialRescue: true,
+          });
+          await bridge.savePreRestoreSnapshot(pre.manifest);
+          const savedPre = await bridge.readPreRestoreSnapshot();
+          if (!savedPre) throw new Error('抢救快照回读为空');
+          await loadAndVerifyManifestSnapshot(bridge, savedPre, { allowPartial: true });
+          preRestoreSaved = true;
+          await bridge.updateOperationStatus(opId, 'pending', undefined, 'snapshot_saved');
+        } catch (rescueErr) {
+          const detail = rescueErr instanceof Error ? rescueErr.message : String(rescueErr);
+          logDiag('warn', 'backup.pre_restore.rescue_failed', { detail });
+          if (!options.forceDisasterOverwrite) {
+            await bridge.updateOperationStatus(opId, 'aborted', undefined, 'aborted').catch(() => {});
+            throw new Error(
+              `当前书库部分损坏且抢救快照保存失败（${detail}），已中止覆盖；请先释放空间或确认后再执行灾难恢复`,
+            );
+          }
+        }
+      } else if (currentIntegrity.status === 'read_error') {
+        logDiag('warn', 'backup.restore.disaster_mode_unreadable', {
+          generation: targetGen,
+          error: currentIntegrity.errorMessage,
+        });
+      }
+
+      // 5) 分阶段写入与核验：applying → applied → verified → committed
+      await bridge.updateOperationStatus(opId, 'pending', undefined, 'applying');
+      let appliedOk = false;
       try {
-        if (testRestoreWriteFailureOnce) {
-          testRestoreWriteFailureOnce = false;
+        if (testRestoreFailurePhase === 'before_apply') {
+          testRestoreFailurePhase = null;
           throw new Error('模拟恢复写库中途失败');
         }
         await restoreExactSnapshot(targetSnapshot);
+        appliedOk = true;
+        await bridge.updateOperationStatus(opId, 'pending', undefined, 'applied');
+
+        // 测试钩子：模拟「事务已替换 IndexedDB、尚未完成校验提交确认」时进程被强杀（不触发回滚，留待重启对账）
+        if (testRestoreFailurePhase === 'after_applied') {
+          testRestoreFailurePhase = null;
+          throw new Error('SIMULATED_CRASH_AFTER_APPLIED');
+        }
+
         const verifySnap = await exportBackupDbSnapshot();
         const verifyDigest = await computeSnapshotContentDigest(verifySnap);
-        if (verifyDigest !== targetManifest.contentDigest) {
+        if (verifyDigest !== targetDigest) {
           throw new Error('恢复后回读校验失败：数据库摘要与备份清单不一致');
         }
+        await bridge.updateOperationStatus(opId, 'pending', undefined, 'verified');
       } catch (writeErr) {
+        if (writeErr instanceof Error && writeErr.message === 'SIMULATED_CRASH_AFTER_APPLIED') {
+          // 模拟进程直接被杀：保留 pending(applied) 现场，供 checkStartupRecovery() 真实对账
+          throw writeErr;
+        }
         logDiag('error', 'backup.restore.write_failed_rollback', {
           generation: targetGen,
+          appliedOk,
           error: writeErr instanceof Error ? writeErr.message : String(writeErr),
         });
         if (preRestoreSaved) {
           try {
             const preManifest = await bridge.readPreRestoreSnapshot();
             if (preManifest) {
-              const preSnap = await loadAndVerifyManifestSnapshot(bridge, preManifest);
+              const preSnap = await loadAndVerifyManifestSnapshot(bridge, preManifest, {
+                allowPartial: currentIntegrity.status === 'partial_missing',
+              });
               await restoreExactSnapshot(preSnap);
               logDiag('info', 'backup.restore.rollback_ok', { generation: targetGen });
             }
@@ -894,16 +1230,19 @@ export async function restoreFromBackupGeneration(
           }
         }
         if (opId) {
-          await bridge.updateOperationStatus(opId, 'aborted').catch(() => {});
+          await bridge
+            .updateOperationStatus(opId, 'aborted', undefined, preRestoreSaved ? 'rolled_back' : 'aborted')
+            .catch(() => {});
         }
         throw writeErr;
       }
 
-      // 8) 标记恢复提交成功，解除冻结并重载应用状态
+      // 6) 提交确认并解除冻结、重载前端状态
       await bridge.updateOperationStatus(
         opId,
         'committed',
         targetSnapshot.books.length === 0 && targetSnapshot.clonedVoices.length === 0,
+        'committed',
       );
       if (preRestoreSaved) {
         await bridge.clearPreRestoreSnapshot().catch(() => {});
@@ -912,8 +1251,8 @@ export async function restoreFromBackupGeneration(
       freezeReason = null;
       recoveryPromptStore.set(null);
       invalidateIncrementalCache();
+      lastSyncedGeneration = targetGen;
 
-      // 释放写锁后再重载内存书架/音色（不触发新的收费请求）
       setDbWritesBlocked(false);
       await bridge.endRestore();
       guardAcquired = false;
@@ -932,7 +1271,7 @@ export async function restoreFromBackupGeneration(
       return {
         generation: targetGen,
         summary: targetManifest.summary,
-        contentDigest: targetManifest.contentDigest,
+        contentDigest: targetDigest,
         usedFallbackGeneration: usedFallback,
       };
     } finally {
@@ -946,7 +1285,7 @@ export async function restoreFromBackupGeneration(
 }
 
 // ---------------------------------------------------------------------------
-// 启动自检、待处理删除意图对账与异常分类
+// 启动自检、未完成恢复/删除意图对账与异常分类（P1-3 + P1-4）
 // ---------------------------------------------------------------------------
 
 export async function checkStartupRecovery(): Promise<RecoveryPromptState | null> {
@@ -966,8 +1305,11 @@ export async function checkStartupRecovery(): Promise<RecoveryPromptState | null
     return null;
   }
 
-  // 对账崩溃前遗留的 pending 操作记录
+  lastSyncedGeneration = status.generations[0]?.generation ?? lastSyncedGeneration;
+
   let reconciledEmptyIntent = status.emptyLibraryIntent;
+  const restoreMismatchIssues: string[] = [];
+
   for (const op of status.pendingOperations) {
     if (op.type === 'delete_book') {
       const stillExists = op.targetId ? Boolean(await getBook(op.targetId).catch(() => undefined)) : false;
@@ -991,11 +1333,53 @@ export async function checkStartupRecovery(): Promise<RecoveryPromptState | null
         : false;
       await bridge.updateOperationStatus(op.opId, stillExists ? 'aborted' : 'committed');
     } else if (op.type === 'restore_generation') {
-      await bridge.updateOperationStatus(op.opId, 'aborted');
+      // P1-3：按实际数据库摘要对账未完成恢复，绝不盲目标为 aborted
+      if (integrity.status === 'read_error') {
+        restoreMismatchIssues.push('上次恢复中断且当前数据库无法读取，已进入灾难恢复模式');
+      } else {
+        let actualDigest: string | null = null;
+        try {
+          actualDigest = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+        } catch {
+          actualDigest = null;
+        }
+        if (actualDigest && op.targetDigest && actualDigest === op.targetDigest) {
+          // 数据库已是目标版本：补齐校验与提交确认
+          await bridge.updateOperationStatus(op.opId, 'committed', undefined, 'committed');
+          await bridge.clearPreRestoreSnapshot().catch(() => {});
+          logDiag('info', 'backup.restore.reconciled_committed', {
+            opId: op.opId,
+            generation: op.targetGeneration,
+          });
+        } else if (actualDigest && op.previousDigest && actualDigest === op.previousDigest) {
+          // 原库完整未变：安全标记回滚/取消，允许用户重新发起恢复
+          await bridge.updateOperationStatus(op.opId, 'aborted', undefined, 'rolled_back');
+          logDiag('info', 'backup.restore.reconciled_original_intact', {
+            opId: op.opId,
+            generation: op.targetGeneration,
+          });
+        } else {
+          // 既不是目标摘要也不是原库摘要：冻结轮转并保留现场提示用户
+          restoreMismatchIssues.push(
+            `上次恢复（目标 v${op.targetGeneration ?? op.targetId}，阶段 ${op.phase ?? 'unknown'}）中途中断，当前数据库与恢复前后摘要均不一致`,
+          );
+          logDiag('warn', 'backup.restore.reconciled_mismatch', {
+            opId: op.opId,
+            phase: op.phase,
+          });
+        }
+      }
     }
   }
 
-  // 收集可验证的有效历史版本（带真实数据）
+  // 检测整书/整音色库意外消失（P1-4）
+  const unexpectedMissingIssues = await detectUnexpectedMissingFromLatestBackup(
+    bridge,
+    integrity,
+    status,
+  );
+
+  // 收集真正可完整恢复的历史版本
   const verifiableGenerations: BackupGenerationMeta[] = [];
   for (const meta of status.generations) {
     const check = await bridge.verifyGeneration(meta.generation);
@@ -1007,11 +1391,16 @@ export async function checkStartupRecovery(): Promise<RecoveryPromptState | null
   const hasValidBackup = verifiableGenerations.length > 0;
   let anomalyKind: RecoveryAnomalyKind | null = null;
   let message = '';
+  const allIssues = [...integrity.issues, ...restoreMismatchIssues, ...unexpectedMissingIssues];
 
   if (integrity.status === 'read_error') {
     anomalyKind = 'read_error';
     message = '本地书库读取异常，发现可用的历史备份。';
-  } else if (integrity.status === 'partial_missing') {
+  } else if (
+    integrity.status === 'partial_missing' ||
+    restoreMismatchIssues.length > 0 ||
+    unexpectedMissingIssues.length > 0
+  ) {
     anomalyKind = 'partial_missing';
     message = '检测到本地书库数据不完整，发现可用的历史备份。';
   } else if (integrity.status === 'empty' && !reconciledEmptyIntent && hasValidBackup) {
@@ -1021,11 +1410,11 @@ export async function checkStartupRecovery(): Promise<RecoveryPromptState | null
 
   if (anomalyKind && hasValidBackup) {
     autoBackupFrozen = true;
-    freezeReason = message;
+    freezeReason = allIssues[0] ?? message;
     const prompt: RecoveryPromptState = {
       anomalyKind,
       message,
-      issues: integrity.issues,
+      issues: allIssues,
       recommendedGeneration: verifiableGenerations[0],
       availableGenerations: verifiableGenerations,
       dismissed: false,
@@ -1040,6 +1429,14 @@ export async function checkStartupRecovery(): Promise<RecoveryPromptState | null
     return prompt;
   }
 
+  if (anomalyKind && !hasValidBackup) {
+    // 即使尚无历史备份，遇到读错/部分损坏仍冻结自动轮转以免覆写现场
+    autoBackupFrozen = true;
+    freezeReason = allIssues[0] ?? message;
+    await refreshBackupStatus();
+    return null;
+  }
+
   autoBackupFrozen = false;
   freezeReason = null;
   recoveryPromptStore.set(null);
@@ -1052,64 +1449,113 @@ export function dismissRecoveryPrompt(): void {
 }
 
 // ---------------------------------------------------------------------------
-// 自动备份防抖触发与可恢复删除包装
+// 优先级防抖 + maxWait 调度、应用切后台刷新与可恢复删除包装（P2-#7 + P1-4）
 // ---------------------------------------------------------------------------
 
-function scheduleAutoBackup(reason: string, delayMs: number): void {
+function scheduleAutoBackup(
+  reason: string,
+  delayMs: number,
+  priority: BackupPriority,
+  maxWaitMs: number,
+): void {
   if (!getNativeBackupBridge()) return;
   if (autoBackupFrozen) {
     logDiag('warn', 'backup.auto.frozen_skip', { reason });
     return;
   }
-  pendingReason = reason;
+  const now = Date.now();
+  hasPendingDirty = true;
+
+  if (firstPendingAt === null) {
+    firstPendingAt = now;
+    pendingPriority = priority;
+    activeMaxWaitMs = maxWaitMs;
+    pendingReason = reason;
+  } else {
+    // 高优先级可升级当前待办并收紧 maxWait；低优先级绝不得推迟已安排的高优先级备份
+    if (priority === 'high') {
+      pendingPriority = 'high';
+      pendingReason = reason;
+      activeMaxWaitMs = Math.min(activeMaxWaitMs, maxWaitMs);
+    } else if (pendingPriority === 'high') {
+      // 已有高优先级待办在排队：不重置定时器，让它按原计划先执行
+      return;
+    } else {
+      pendingReason = reason;
+      activeMaxWaitMs = Math.min(activeMaxWaitMs, maxWaitMs);
+    }
+  }
+
+  const maxDeadline = firstPendingAt + activeMaxWaitMs;
+  const desiredFireAt = Math.min(now + delayMs, maxDeadline);
+
+  // 高优先级待办已有更早触发点时，不得被低优先级向后推迟；同级低优先级允许在 maxWait 上限内合并防抖
+  if (scheduledFireAt !== null && pendingPriority === 'high' && priority === 'low') {
+    return;
+  }
+
+  const waitMs = Math.max(0, desiredFireAt - now);
   clearPendingDebounce();
+  scheduledFireAt = now + waitMs;
   debounceTimer = setTimeout(() => {
     debounceTimer = null;
-    void runEncryptedBackupNow(pendingReason).catch(() => {
-      // 错误已记入 backupStatusStore 与诊断日志，不打断前台交互
+    scheduledFireAt = null;
+    const runReason = pendingReason;
+    void runEncryptedBackupNow(runReason).catch(() => {
+      // 错误已记入 backupStatusStore 与诊断日志，且脏标记保留供下次重试
     });
-  }, delayMs);
+  }, waitMs);
 }
 
-/** 立即刷新当前待处理的自动备份（用于后台 AI 解析批次结束或测试确定性同步） */
+/** 立即刷新当前待处理的自动备份 */
 export async function flushPendingAutoBackup(reason?: string): Promise<BackupTriggerResult> {
-  clearPendingDebounce();
+  resetScheduleTracking();
   return runEncryptedBackupNow(reason ?? pendingReason);
 }
 
-export function notifyBookImported(bookId: string): void {
-  dirtyBookIds.add(bookId);
-  deletedBookIds.delete(bookId);
-  if (autoBackupFrozen) {
-    // 用户主动新导入书籍时，如果此前因异常空库冻结，先不自动解除，等显式恢复或手动备份
-    return;
+/** 应用进入后台时尝试刷新尚未落盘的变更 */
+export async function flushAutoBackupOnBackground(): Promise<BackupTriggerResult> {
+  if (!hasPendingBackupMutations()) {
+    return { committed: false, skippedReason: 'no_pending_changes' };
   }
-  scheduleAutoBackup('import_book', 500);
+  return flushPendingAutoBackup(pendingReason || 'app_background');
+}
+
+export function notifyBookImported(bookId: string): void {
+  mutationSeq += 1;
+  dirtyBookSeq.set(bookId, mutationSeq);
+  deletedBookSeq.delete(bookId);
+  if (autoBackupFrozen) return;
+  scheduleAutoBackup('import_book', 500, 'high', 2000);
 }
 
 export function notifyVoiceChanged(): void {
-  dirtyVoices = true;
-  scheduleAutoBackup('voice_changed', 500);
+  mutationSeq += 1;
+  dirtyVoicesSeq = mutationSeq;
+  scheduleAutoBackup('voice_changed', 500, 'high', 2000);
 }
 
 export function notifyBookMetadataOrCharactersChanged(bookId: string): void {
-  dirtyBookIds.add(bookId);
-  scheduleAutoBackup('character_binding', 2000);
+  mutationSeq += 1;
+  dirtyBookSeq.set(bookId, mutationSeq);
+  scheduleAutoBackup('character_binding', 2000, 'high', 8000);
 }
 
 export function notifyAiChapterAnnotated(bookId: string): void {
-  dirtyBookIds.add(bookId);
-  scheduleAutoBackup('ai_annotation', 3000);
+  mutationSeq += 1;
+  dirtyBookSeq.set(bookId, mutationSeq);
+  scheduleAutoBackup('ai_annotation', 3000, 'high', 12000);
 }
 
 export function notifyReadingProgressChanged(): void {
-  dirtyProgressOnly = true;
-  scheduleAutoBackup('reading_progress', 15000);
+  mutationSeq += 1;
+  dirtyProgressSeq = mutationSeq;
+  scheduleAutoBackup('reading_progress', 15000, 'low', 60000);
 }
 
 /**
- * 可恢复的正常删书协议（P1-4）：
- * 1. 先向原生写入 pending delete_book 意图；
+ * 可恢复的正常删书协议（P1-4 加固）：
+ * 1. 先向原生写入 pending delete_book 意图；若意图记录失败则中止删除，禁止无保护破坏性删库；
  * 2. 执行 IndexedDB 级联删除；
  * 3. 标记 committed（若已删空书库，同步写入 emptyLibraryIntent=true）；
  * 4. 增量更新有效备份世代（允许合法空库提交）。
@@ -1124,10 +1570,9 @@ export async function runTrackedBookDeletion(
     try {
       await bridge.recordOperation(opId, 'delete_book', bookId);
     } catch (err) {
-      logDiag('warn', 'backup.op.record_failed', {
-        type: 'delete_book',
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const detail = err instanceof Error ? err.message : String(err);
+      logDiag('error', 'backup.op.record_failed_abort', { type: 'delete_book', detail });
+      throw new Error(`无法记录删除意图，为避免误恢复已中止删书：${detail}`);
     }
   }
   try {
@@ -1137,8 +1582,9 @@ export async function runTrackedBookDeletion(
     throw err;
   }
 
-  deletedBookIds.add(bookId);
-  dirtyBookIds.delete(bookId);
+  mutationSeq += 1;
+  deletedBookSeq.set(bookId, mutationSeq);
+  dirtyBookSeq.delete(bookId);
   const remainingBooks = await listBooks();
   const remainingVoices = await listClonedVoices();
   const isNowEmpty = remainingBooks.length === 0 && remainingVoices.length === 0;
@@ -1152,12 +1598,18 @@ export async function runTrackedBookDeletion(
   }
 }
 
-/** 可恢复的正常清空书库协议 */
+/** 可恢复的正常清空书库协议（意图写入失败则中止） */
 export async function runTrackedLibraryClear(clearFn: () => Promise<void>): Promise<void> {
   const bridge = getNativeBackupBridge();
   const opId = makeOpId('clearlib');
   if (bridge) {
-    await bridge.recordOperation(opId, 'clear_library', '*').catch(() => {});
+    try {
+      await bridge.recordOperation(opId, 'clear_library', '*');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      logDiag('error', 'backup.op.record_failed_abort', { type: 'clear_library', detail });
+      throw new Error(`无法记录清空书库意图，已中止清空操作：${detail}`);
+    }
   }
   try {
     await clearFn();
@@ -1176,7 +1628,7 @@ export async function runTrackedLibraryClear(clearFn: () => Promise<void>): Prom
   }
 }
 
-/** 可恢复的正常删除克隆音色协议 */
+/** 可恢复的正常删除克隆音色协议（意图写入失败则中止） */
 export async function runTrackedVoiceDeletion(
   voiceId: string,
   deleteFn: () => Promise<void>,
@@ -1184,7 +1636,13 @@ export async function runTrackedVoiceDeletion(
   const bridge = getNativeBackupBridge();
   const opId = makeOpId('delvoice');
   if (bridge) {
-    await bridge.recordOperation(opId, 'delete_voice', voiceId).catch(() => {});
+    try {
+      await bridge.recordOperation(opId, 'delete_voice', voiceId);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      logDiag('error', 'backup.op.record_failed_abort', { type: 'delete_voice', detail });
+      throw new Error(`无法记录删除音色意图，已中止删除操作：${detail}`);
+    }
   }
   try {
     await deleteFn();
@@ -1192,7 +1650,8 @@ export async function runTrackedVoiceDeletion(
     if (bridge) await bridge.updateOperationStatus(opId, 'aborted').catch(() => {});
     throw err;
   }
-  dirtyVoices = true;
+  mutationSeq += 1;
+  dirtyVoicesSeq = mutationSeq;
   const remainingBooks = await listBooks();
   const remainingVoices = await listClonedVoices();
   const isNowEmpty = remainingBooks.length === 0 && remainingVoices.length === 0;
@@ -1206,24 +1665,32 @@ export async function runTrackedVoiceDeletion(
   }
 }
 
-/** 仅用于测试：重置管理器全部内存态 */
+/** 仅用于测试：重置管理器全部内存态（含可选保留 lastSyncedGeneration 以模拟双 WebView） */
 export function resetBackupManagerForTest(): void {
-  clearPendingDebounce();
+  resetScheduleTracking();
   bookCache.clear();
   voicesCache = null;
   cacheInitialized = false;
-  dirtyBookIds.clear();
-  deletedBookIds.clear();
-  dirtyVoices = false;
-  dirtyProgressOnly = false;
+  lastSyncedGeneration = 0;
+  mutationSeq = 0;
+  dirtyBookSeq.clear();
+  deletedBookSeq.clear();
+  dirtyVoicesSeq = 0;
+  dirtyProgressSeq = 0;
   dirtyAll = true;
+  hasPendingDirty = false;
   pendingReason = 'auto';
   localRestoreEpoch = 0;
   autoBackupFrozen = false;
   freezeReason = null;
-  testRestoreWriteFailureOnce = false;
+  testRestoreFailurePhase = null;
   backupChain = Promise.resolve();
   setDbWritesBlocked(false);
   backupStatusStore.set(DEFAULT_STATUS);
   recoveryPromptStore.set(null);
+}
+
+/** 仅用于测试（D08-24）：模拟另一 WebView 写入后本 WebView 仍持有旧缓存世代 */
+export function setStaleCacheGenerationForTest(staleGen: number): void {
+  lastSyncedGeneration = staleGen;
 }
