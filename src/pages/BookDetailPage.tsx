@@ -55,6 +55,39 @@ export function resolveBookDefaultVoiceId(
   return globalDefaultVoiceId && validIds.has(globalDefaultVoiceId) ? globalDefaultVoiceId : undefined;
 }
 
+export interface BookDefaultVoiceState {
+  selectedValue: string;
+  effectiveId?: string;
+  source: 'book' | 'global' | 'none';
+  staleBookVoiceId?: string;
+  fallbackNote?: string;
+}
+
+/** 选择框绑定本书自己的 override（空串=跟随全局），不把有效全局值冒充成本书设置。 */
+export function getBookDefaultVoiceState(
+  book: { defaultClonedVoiceId?: string },
+  voices: readonly ClonedVoice[],
+  globalDefaultVoiceId?: string,
+): BookDefaultVoiceState {
+  const byId = new Map(voices.map((voice) => [voice.id, voice]));
+  const overrideId = book.defaultClonedVoiceId?.trim() || undefined;
+  const bookVoice = overrideId ? byId.get(overrideId) : undefined;
+  const globalVoice = globalDefaultVoiceId ? byId.get(globalDefaultVoiceId) : undefined;
+  const effectiveVoice = bookVoice ?? globalVoice;
+  const staleBookVoiceId = overrideId && !bookVoice ? overrideId : undefined;
+  return {
+    selectedValue: bookVoice?.id ?? '',
+    effectiveId: effectiveVoice?.id,
+    source: bookVoice ? 'book' : globalVoice ? 'global' : 'none',
+    staleBookVoiceId,
+    fallbackNote: staleBookVoiceId
+      ? globalVoice
+        ? `原选定音色已删除，当前回退到全局默认「${globalVoice.name}」。`
+        : '原选定音色已删除，当前没有可用默认克隆音色，将按预置或系统音色回退。'
+      : undefined,
+  };
+}
+
 const ENGINE_LABEL: Record<CharacterProfile['engine'], string> = {
   mimo_clone: '克隆',
   mimo_design: '捏声',
@@ -253,11 +286,12 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     return '系统离线';
   };
 
-  const bookDefaultVoiceId = resolveBookDefaultVoiceId(
+  const bookDefaultVoiceState = getBookDefaultVoiceState(
     book,
     clonedVoices,
     settings.globalDefaultClonedVoiceId,
   );
+  const bookDefaultVoiceId = bookDefaultVoiceState.effectiveId;
   const bookDefaultVoice = clonedVoices.find((voice) => voice.id === bookDefaultVoiceId) ?? null;
 
   const previewBookDefaultVoice = async (): Promise<void> => {
@@ -605,10 +639,17 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               <span class="field__label">本书默认音色</span>
               <select
                 class="select-input"
-                value={bookDefaultVoiceId ?? ''}
+                value={bookDefaultVoiceState.selectedValue}
                 onChange={(event) => void setBookDefaultClonedVoice(event.currentTarget.value || undefined)}
               >
-                <option value="">跟随全局默认{settings.globalDefaultClonedVoiceId ? '（克隆）' : ''}</option>
+                <option value="">
+                  跟随全局默认
+                  {bookDefaultVoiceState.source === 'global' && bookDefaultVoice
+                    ? `（${bookDefaultVoice.name}）`
+                    : settings.globalDefaultClonedVoiceId
+                      ? '（当前无有效音色）'
+                      : '（未设置）'}
+                </option>
                 {clonedVoices.map((voice) => (
                   <option key={voice.id} value={voice.id}>
                     {voice.name} · {voice.gender === 'female' ? '女声' : voice.gender === 'male' ? '男声' : '中性'}
@@ -622,8 +663,8 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                 <button type="button" class="btn btn--ghost btn--sm" onClick={() => setVoiceSheetOpen(true)}>
                   ＋ 新建音色
                 </button>
-                {book.defaultClonedVoiceId && !bookDefaultVoice ? (
-                  <span class="field__hint">原本书音色已删除，当前已安全回退到有效全局默认。</span>
+                {bookDefaultVoiceState.fallbackNote ? (
+                  <span class="field__hint">{bookDefaultVoiceState.fallbackNote}</span>
                 ) : null}
               </div>
               <p class="field__hint">音色试听会请求 MiMo 生成语音，可能消耗 API 额度；未填写 Key 时不会发起请求。</p>

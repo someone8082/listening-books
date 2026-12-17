@@ -8,7 +8,8 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { CharacterProfile, ScriptLine } from '../types/models';
 import { findSpeakerCharacter, speakerColorVar } from '../core/characterBinding';
 import { audioBackend } from '../core/audioBackend';
-import { getCachedAudioWithSource } from '../core/audioCache';
+import { getCachedAudioPresenceBatch, subscribeAudioCacheChanged } from '../core/audioCache';
+import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { formatRate, formatSeekStep, formatRemaining } from '../core/playerEngine';
 import {
   AlarmIcon,
@@ -39,6 +40,7 @@ import {
   next,
   pause,
   play,
+  playFromOffset,
   prev,
   resumeWithSystemTts,
   setRate,
@@ -54,6 +56,7 @@ import {
   planChapterSegments,
   playerEngine,
 } from '../state/player';
+import { idleCacheProgress } from '../state/idleCache';
 import {
   appStore,
   addCharacter,
@@ -66,6 +69,25 @@ import {
 import { LineCorrectionSheet, type LineCorrectionDraft } from '../components/LineCorrectionSheet';
 interface PlayerPageProps {
   onNavigate: (tab: TabKey) => void;
+}
+
+export function isLineCorrectionContextCurrent(input: {
+  signalAborted: boolean;
+  sequence: number;
+  currentSequence: number;
+  activeBookId: string | null;
+  expectedBookId: string | undefined;
+  playerChapterId: string | undefined;
+  expectedChapterId: string;
+  chapterHasLine: boolean;
+}): boolean {
+  return (
+    !input.signalAborted &&
+    input.sequence === input.currentSequence &&
+    input.activeBookId === input.expectedBookId &&
+    input.playerChapterId === input.expectedChapterId &&
+    input.chapterHasLine
+  );
 }
 
 export function PlayerPage({ onNavigate }: PlayerPageProps) {
@@ -89,11 +111,23 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const [correctionTarget, setCorrectionTarget] = useState<ScriptLine | null>(null);
   const [correctionBusy, setCorrectionBusy] = useState<'preview' | 'save' | null>(null);
   const [cacheStates, setCacheStates] = useState<Record<string, 'querying' | 'cached-indexeddb' | 'cached-native' | 'missing'>>({});
+  const [cacheRefreshTick, setCacheRefreshTick] = useState(0);
   const correctionAbortRef = useRef<AbortController | null>(null);
   const correctionSeqRef = useRef(0);
+  const previewHandleRef = useRef<AudioPlaybackHandle | null>(null);
+  const correctionRestoreRef = useRef<{
+    wasPlaying: boolean;
+    chapterId: string;
+    lineIndex: number;
+    positionSec?: number;
+  } | null>(null);
   const [readerOpen, setReaderOpen] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const listRef = useRef<HTMLDivElement>(null);
+  const plannedChapter = useMemo(
+    () => planChapterSegments(chapters[chapterIndex]?.lines ?? []),
+    [chapters, chapterIndex, characters, settings, book?.castMode, book?.defaultClonedVoiceId],
+  );
 
   useEffect(() => {
     const sync = (): void => setAiSnap(aiAnnotationProgress.get());
@@ -105,6 +139,9 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   useEffect(() => {
     const hadCorrection = correctionTarget !== null || correctionBusy !== null;
     correctionAbortRef.current?.abort();
+    previewHandleRef.current?.stop();
+    previewHandleRef.current = null;
+    correctionRestoreRef.current = null;
     if (hadCorrection) audioBackend.stop();
     correctionAbortRef.current = null;
     correctionSeqRef.current += 1;
@@ -122,54 +159,44 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     const chapterId = chapter.id;
     let cancelled = false;
     const next: Record<string, 'querying' | 'cached-indexeddb' | 'cached-native' | 'missing'> = {};
-    const { segments, plans } = plannedChapter;
-    for (const segment of segments) {
-      next[computeSegmentCacheKey(plans[segment.startIndex], segment)] = 'querying';
+    const keys = new Set<string>();
+    for (const segment of plannedChapter.segments) {
+      const key = computeSegmentCacheKey(plannedChapter.plans[segment.startIndex], segment);
+      keys.add(key);
+      next[key] = 'querying';
     }
     setCacheStates(next);
-    void Promise.all(
-      segments.map(async (segment) => {
-        const plan = plans[segment.startIndex];
-        const key = computeSegmentCacheKey(plan, segment);
-        const hit = await getCachedAudioWithSource(key);
-        if (
-          cancelled ||
-          appStore.get().activeBookId !== bookId ||
-          playerEngine.getSnapshot().chapterId !== chapterId
-        ) {
-          return null;
-        }
-        return {
-          key,
-          status: hit
-            ? hit.source === 'native'
-              ? ('cached-native' as const)
-              : ('cached-indexeddb' as const)
-            : ('missing' as const),
-        };
-      }),
-    ).then((results) => {
+    void getCachedAudioPresenceBatch([...keys]).then((presence) => {
       if (cancelled) return;
-      setCacheStates((current) => {
-        const merged = { ...current };
-        for (const result of results) {
-          if (result) merged[result.key] = result.status;
-        }
-        return merged;
-      });
+      if (appStore.get().activeBookId !== bookId || playerEngine.getSnapshot().chapterId !== chapterId) return;
+      setCacheStates((current) => ({ ...current, ...presence }));
     });
     return () => {
       cancelled = true;
     };
-  }, [chapters, chapterIndex, characters, settings, book?.id, book?.castMode, book?.defaultClonedVoiceId]);
+  }, [chapters, chapterIndex, characters, settings, book?.id, book?.castMode, book?.defaultClonedVoiceId, plannedChapter, cacheRefreshTick]);
+
+  useEffect(() => {
+    const bump = (): void => setCacheRefreshTick((tick) => tick + 1);
+    const unsubCache = subscribeAudioCacheChanged(bump);
+    const unsubIdle = idleCacheProgress.subscribe(bump);
+    return () => {
+      unsubCache();
+      unsubIdle();
+    };
+  }, []);
+
+  const lineCacheKeys = useMemo(() => {
+    const keys: (string | undefined)[] = [];
+    for (const segment of plannedChapter.segments) {
+      const key = computeSegmentCacheKey(plannedChapter.plans[segment.startIndex], segment);
+      for (let i = segment.startIndex; i <= segment.endIndex; i += 1) keys[i] = key;
+    }
+    return keys;
+  }, [plannedChapter]);
 
   useEffect(() => () => correctionAbortRef.current?.abort(), []);
   const aiBusy = aiSnap?.status === 'running';
-
-  const plannedChapter = useMemo(
-    () => planChapterSegments(chapters[chapterIndex]?.lines ?? []),
-    [chapters, chapterIndex, characters, settings, book?.castMode, book?.defaultClonedVoiceId],
-  );
 
   const speakerLabel = (speakerId: string): string => {
     const character = findSpeakerCharacter(characters, speakerId);
@@ -228,34 +255,61 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   };
 
   const cacheStatusForLine = (lineIndex: number): 'querying' | 'cached-indexeddb' | 'cached-native' | 'missing' => {
-    const chapter = chapters[chapterIndex];
-    if (!chapter) return 'missing';
-    const { segments, plans } = planChapterSegments(chapter.lines);
-    const segment = segments.find((item) => lineIndex >= item.startIndex && lineIndex <= item.endIndex);
-    if (!segment) return 'missing';
-    return cacheStates[computeSegmentCacheKey(plans[segment.startIndex], segment)] ?? 'querying';
+    const key = lineCacheKeys[lineIndex];
+    return key ? (cacheStates[key] ?? 'querying') : 'missing';
   };
 
   const correctionContextIsCurrent = (line: ScriptLine, sequence: number, signal: AbortSignal): boolean => {
     const current = appStore.get();
     const player = playerEngine.getSnapshot();
-    return (
-      !signal.aborted &&
-      sequence === correctionSeqRef.current &&
-      current.activeBookId === book?.id &&
-      player.chapterId === snapshot.chapterId &&
-      current.activeChapters.some(
+    return isLineCorrectionContextCurrent({
+      signalAborted: signal.aborted,
+      sequence,
+      currentSequence: correctionSeqRef.current,
+      activeBookId: current.activeBookId,
+      expectedBookId: book?.id,
+      playerChapterId: player.chapterId,
+      expectedChapterId: snapshot.chapterId,
+      chapterHasLine: current.activeChapters.some(
         (chapter) => chapter.id === snapshot.chapterId && chapter.lines.some((item) => item.id === line.id),
-      )
-    );
+      ),
+    });
   };
 
-  const restoreAfterCorrection = (wasPlaying: boolean, chapterId: string, lineIndex: number): void => {
+  const restoreAfterCorrection = (
+    wasPlaying: boolean,
+    chapterId: string,
+    lineIndex: number,
+    positionSec = 0,
+  ): void => {
     const currentState = appStore.get();
     const chapter = currentState.activeChapters.find((item) => item.id === chapterId);
     if (!chapter || lineIndex < 0 || lineIndex >= chapter.lines.length) return;
     loadChapter(chapter, lineIndex, { skipFlush: true });
-    if (wasPlaying) play();
+    if (wasPlaying) {
+      if (positionSec > 0) playFromOffset(positionSec);
+      else play();
+    }
+  };
+
+  const restoreAfterPreview = (restore: { wasPlaying: boolean; chapterId: string; lineIndex: number; positionSec?: number }): void => {
+    const currentState = appStore.get();
+    if (currentState.activeBookId !== book?.id) return;
+    if (playerEngine.getSnapshot().chapterId !== restore.chapterId) return;
+    restoreAfterCorrection(restore.wasPlaying, restore.chapterId, restore.lineIndex, restore.positionSec ?? 0);
+  };
+
+  const closeCorrection = (): void => {
+    correctionSeqRef.current += 1;
+    correctionAbortRef.current?.abort();
+    correctionAbortRef.current = null;
+    previewHandleRef.current?.stop();
+    previewHandleRef.current = null;
+    setCorrectionBusy(null);
+    setCorrectionTarget(null);
+    const restore = correctionRestoreRef.current;
+    correctionRestoreRef.current = null;
+    if (restore) restoreAfterPreview(restore);
   };
 
   const previewCorrection = async (line: ScriptLine, draft: LineCorrectionDraft): Promise<void> => {
@@ -267,8 +321,10 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     const wasPlaying = snapshot.status === 'playing';
     const chapterId = snapshot.chapterId;
     const playbackLineIndex = snapshot.lineIndex;
-    let previewFailed = false;
-    pause();
+    correctionRestoreRef.current = wasPlaying
+      ? { wasPlaying, chapterId, lineIndex: playbackLineIndex, positionSec: playback.positionSec }
+      : null;
+    if (wasPlaying) pause();
     setCorrectionBusy('preview');
     try {
       const previewLine: ScriptLine = {
@@ -285,18 +341,27 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
       });
       if (!correctionContextIsCurrent(line, sequence, controller.signal)) return;
       const previewBytes = new Uint8Array(result.bytes);
-      await audioBackend.play(new Blob([previewBytes.buffer], { type: result.mimeType }), {
+      const handle = playAudioBlob(new Blob([previewBytes.buffer], { type: result.mimeType }), {
         rate: snapshot.rate,
       });
+      previewHandleRef.current = handle;
+      const onAbort = (): void => handle.stop();
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+      await handle.finished.catch(() => undefined);
+      controller.signal.removeEventListener('abort', onAbort);
+      if (previewHandleRef.current === handle) previewHandleRef.current = null;
       if (!correctionContextIsCurrent(line, sequence, controller.signal)) return;
     } catch (error) {
-      previewFailed = true;
       if (!controller.signal.aborted) showToast(error instanceof Error ? error.message : '试听失败', 'error');
     } finally {
       if (correctionSeqRef.current === sequence) {
         setCorrectionBusy(null);
         correctionAbortRef.current = null;
-        if (previewFailed) restoreAfterCorrection(wasPlaying, chapterId, playbackLineIndex);
+      }
+      const restore = correctionRestoreRef.current;
+      if (restore) {
+        correctionRestoreRef.current = null;
+        restoreAfterPreview(restore);
       }
     }
   };
@@ -321,6 +386,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         inlineTag: draft.inlineTag,
         directingHint: draft.directingHint,
         manualDirecting: draft.directingTouched || line.manualDirecting,
+        audioVersion: (line.audioVersion ?? 0) + 1,
       };
       const result = await forceSynthesizeLineAudio(correctedLine, {
         cacheMode: 'replace',
@@ -336,6 +402,7 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
               directingHint: draft.directingHint,
             }
           : {}),
+        audioVersion: correctedLine.audioVersion,
       });
       if (!correctionContextIsCurrent(line, sequence, controller.signal) || !updated) return;
       loadChapter(updated, updated.lines.findIndex((item) => item.id === line.id), { skipFlush: true });
@@ -344,13 +411,35 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
       if (wasPlaying) play();
     } catch (error) {
       if (!controller.signal.aborted) showToast(error instanceof Error ? error.message : '重新合成失败，已保留原音频', 'error');
-      restoreAfterCorrection(wasPlaying, chapterId, playbackLineIndex);
+      if (
+        appStore.get().activeBookId === book?.id &&
+        playerEngine.getSnapshot().chapterId === chapterId
+      ) {
+        restoreAfterCorrection(wasPlaying, chapterId, playbackLineIndex);
+      }
     } finally {
       if (correctionSeqRef.current === sequence) {
         setCorrectionBusy(null);
         correctionAbortRef.current = null;
       }
     }
+  };
+
+  const saveCorrectionOnly = async (line: ScriptLine, draft: LineCorrectionDraft): Promise<void> => {
+    const chapterId = snapshot.chapterId;
+    const wasPlaying = snapshot.status === 'playing';
+    const updated = await saveLineCorrection(chapterId, line.id, {
+      ...(draft.speakerId !== line.speakerId ? { speakerId: draft.speakerId } : {}),
+      ...(draft.directingTouched
+        ? { styleTag: draft.styleTag, inlineTag: draft.inlineTag, directingHint: draft.directingHint }
+        : {}),
+    });
+    if (!updated) return;
+    if (appStore.get().activeBookId !== book?.id) return;
+    loadChapter(updated, updated.lines.findIndex((item) => item.id === line.id), { skipFlush: true });
+    setCorrectionTarget(null);
+    showToast('已保存逐句修改（未发起合成）', 'success');
+    if (wasPlaying) play();
   };
 
   const { lines, lineIndex, status } = snapshot;
@@ -758,13 +847,10 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         onSave={(draft) => {
           if (correctionTarget) void saveCorrection(correctionTarget, draft);
         }}
-        onClose={() => {
-          correctionAbortRef.current?.abort();
-          audioBackend.stop();
-          correctionAbortRef.current = null;
-          setCorrectionBusy(null);
-          setCorrectionTarget(null);
+        onSaveOnly={(draft) => {
+          if (correctionTarget) void saveCorrectionOnly(correctionTarget, draft);
         }}
+        onClose={closeCorrection}
       />
 
       <AiReaderModal

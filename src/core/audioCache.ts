@@ -12,6 +12,7 @@ import {
   clearNativeBookAudioCache,
   deleteNativeCachedAudio,
   getNativeAudioCacheStats,
+  hasNativeCachedAudioBatch,
   readNativeCachedAudioEntry,
 } from './nativeIdleCache';
 import { detectSupportedAudioMime } from './voiceRecorder';
@@ -56,6 +57,41 @@ export type CachedAudioSource = 'indexeddb' | 'native';
 export interface CachedAudioHit {
   entry: AudioCacheEntry;
   source: CachedAudioSource;
+}
+
+export type CachedAudioPresence = 'cached-indexeddb' | 'cached-native' | 'missing';
+
+const audioCacheListeners = new Set<() => void>();
+
+export function subscribeAudioCacheChanged(listener: () => void): () => void {
+  audioCacheListeners.add(listener);
+  return () => {
+    audioCacheListeners.delete(listener);
+  };
+}
+
+export function notifyAudioCacheChanged(): void {
+  for (const listener of audioCacheListeners) listener();
+}
+
+/** 只读缓存元数据（不读取 Blob 内容），供整章缓存徽章批量查询。 */
+export async function getCachedAudioPresenceBatch(
+  keys: readonly string[],
+): Promise<Record<string, CachedAudioPresence>> {
+  const result: Record<string, CachedAudioPresence> = {};
+  if (keys.length === 0) return result;
+  const db = await openDb();
+  const idbKeys = await wrapRequest(db.transaction('audioCache').objectStore('audioCache').getAllKeys());
+  const idbSet = new Set(idbKeys.filter((key): key is string => typeof key === 'string'));
+  const native = await hasNativeCachedAudioBatch([...keys]);
+  for (const key of keys) {
+    result[key] = idbSet.has(key)
+      ? 'cached-indexeddb'
+      : native.has(key)
+        ? 'cached-native'
+        : 'missing';
+  }
+  return result;
 }
 
 /** 轻量音频格式校验：拒绝空数据、纯垃圾、截断 WAV 以及声明 MIME 与魔数不符的记录。 */
@@ -205,6 +241,7 @@ export async function deleteIndexedDbCachedAudioOnly(key: string): Promise<void>
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('删除音频缓存失败'));
   });
+  notifyAudioCacheChanged();
 }
 
 export interface PutCachedAudioParams {
@@ -259,6 +296,7 @@ async function writeCachedAudio(
   } finally {
     signal?.removeEventListener('abort', abortTransaction);
   }
+  notifyAudioCacheChanged();
   return entry;
 }
 
@@ -320,4 +358,5 @@ export async function clearBookAudioCache(bookId: string): Promise<void> {
     tx.onerror = () => reject(tx.error ?? new Error('清理缓存失败'));
   });
   await clearNativeBookAudioCache(bookId);
+  notifyAudioCacheChanged();
 }

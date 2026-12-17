@@ -16,6 +16,7 @@ interface LineCorrectionSheetProps {
   busy: 'preview' | 'save' | null;
   onPreview: (draft: LineCorrectionDraft) => void;
   onSave: (draft: LineCorrectionDraft) => void;
+  onSaveOnly: (draft: LineCorrectionDraft) => void;
   onClose: () => void;
 }
 
@@ -39,6 +40,7 @@ export function LineCorrectionSheet({
   busy,
   onPreview,
   onSave,
+  onSaveOnly,
   onClose,
 }: LineCorrectionSheetProps) {
   const [draft, setDraft] = useState<LineCorrectionDraft>(() =>
@@ -165,8 +167,8 @@ export function LineCorrectionSheet({
         </div>
 
         <div class="modal__actions line-correction-sheet__actions">
-          <button type="button" class="btn btn--ghost btn--sm" disabled={busy !== null} onClick={onClose}>
-            取消
+          <button type="button" class="btn btn--ghost btn--sm" onClick={onClose}>
+            {busy !== null ? '取消等待' : '取消'}
           </button>
           <button
             type="button"
@@ -191,6 +193,14 @@ export function LineCorrectionSheet({
             onClick={() => onSave(draft)}
           >
             {busy === 'save' ? '合成中…' : '保存并重新合成'}
+          </button>
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm"
+            disabled={busy !== null || !draft.speakerId}
+            onClick={() => onSaveOnly(draft)}
+          >
+            仅保存修改
           </button>
         </div>
       </div>

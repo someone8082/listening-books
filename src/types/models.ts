@@ -94,6 +94,8 @@ export interface ScriptLine {
   manualSpeaker?: boolean;
   /** 用户手动确认过该句语气（包括主动清空标签）：重跑 AI 解析时保留人工选择 */
   manualDirecting?: boolean;
+  /** 强制重合成后持久化的独立音频版本；进入缓存键且将该句从同声合并段拆出。 */
+  audioVersion?: number;
 }
 
 export interface Chapter {

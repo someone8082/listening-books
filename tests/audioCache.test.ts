@@ -6,10 +6,12 @@ import {
   deleteCachedAudio,
   getBookCacheStat,
   getCachedAudio,
+  getCachedAudioPresenceBatch,
   hashKey,
   isValidAudioBytes,
   putCachedAudio,
 } from '../src/core/audioCache';
+import { registerNativeIdleCacheBridgeForTest, type NativeIdleCacheBridge } from '../src/core/nativeIdleCache';
 import { openDb, resetDbCacheForTest } from '../src/storage/db';
 import { validMp3, validWav } from './audioFixtures';
 
@@ -109,5 +111,23 @@ describe('音频格式轻量校验（Batch 4.1.1 P1-3）', () => {
     expect(await getCachedAudio('garbage')).toBeUndefined();
     await putCachedAudio({ key: 'trunc', bookId: 'b1', bytes: validWav(16).slice(0, 20), mimeType: 'audio/wav' });
     expect(await getCachedAudio('trunc')).toBeUndefined();
+  });
+});
+
+describe('整章缓存徽章元数据批量查询', () => {
+  it('批量区分 IndexedDB 与原生缓存，不读取音频内容', async () => {
+    await putCachedAudio({ key: 'idb-key', bookId: 'b1', bytes: validWav(16), mimeType: 'audio/wav' });
+    registerNativeIdleCacheBridgeForTest({
+      hasCachedAudioBatch: async (keys: string[]) => new Set(keys.filter((key) => key === 'native-key')),
+    } as unknown as NativeIdleCacheBridge);
+
+    const result = await getCachedAudioPresenceBatch(['idb-key', 'native-key', 'missing-key']);
+
+    expect(result).toEqual({
+      'idb-key': 'cached-indexeddb',
+      'native-key': 'cached-native',
+      'missing-key': 'missing',
+    });
+    registerNativeIdleCacheBridgeForTest(null);
   });
 });

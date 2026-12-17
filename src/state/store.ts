@@ -69,6 +69,7 @@ import {
 import { createStore, type WritableStore } from './signal';
 import { stopIdleCache, syncIdleCacheFromNative } from './idleCache';
 import { clearAllNativeAudioCache, clearNativeBookAudioCache } from '../core/nativeIdleCache';
+import { notifyAudioCacheChanged } from '../core/audioCache';
 import { getNativeBackupBridge } from '../core/nativeBackup';
 import {
   checkStartupRecovery,
@@ -266,6 +267,7 @@ export async function removeBook(bookId: string): Promise<void> {
   }
   await runTrackedBookDeletion(bookId, () => deleteBookRecord(bookId));
   await clearNativeBookAudioCache(bookId);
+  notifyAudioCacheChanged();
   if (appStore.get().activeBookId === bookId) {
     clearActiveBook();
     releasePlaybackResources();
@@ -770,7 +772,8 @@ export async function applyAnnotation(
       }
     }
     if (!existingId) {
-      if (hasNonManualLineReference(name)) ensureCharacter(name, ac);
+      const referencedAlias = (ac.aliases ?? []).some((alias) => hasNonManualLineReference(alias));
+      if (hasNonManualLineReference(name) || referencedAlias) ensureCharacter(name, ac);
       continue;
     }
     const idx = characters.findIndex((c) => c.id === existingId);
@@ -1010,6 +1013,7 @@ export async function saveLineCorrection(
     styleTag?: string;
     inlineTag?: string;
     directingHint?: string;
+    audioVersion?: number;
   },
 ): Promise<Chapter | null> {
   const state = appStore.get();
@@ -1020,7 +1024,8 @@ export async function saveLineCorrection(
   const hasDirectingChange = ['styleTag', 'inlineTag', 'directingHint'].some((key) =>
     Object.prototype.hasOwnProperty.call(patch, key),
   );
-  if (!hasSpeakerChange && !hasDirectingChange) return chapter;
+  const hasAudioVersionChange = Object.prototype.hasOwnProperty.call(patch, 'audioVersion');
+  if (!hasSpeakerChange && !hasDirectingChange && !hasAudioVersionChange) return chapter;
 
   const linePatch: Parameters<typeof updateChapterLine>[2] = {};
   if (hasSpeakerChange) {
@@ -1037,6 +1042,9 @@ export async function saveLineCorrection(
       const value = patch[key]?.trim();
       linePatch[key] = value || undefined;
     }
+  }
+  if (hasAudioVersionChange) {
+    linePatch.audioVersion = patch.audioVersion;
   }
 
   const updatedChapter = await updateChapterLine(chapterId, lineId, linePatch);
@@ -1180,6 +1188,7 @@ export async function clearAllAudioCache(): Promise<void> {
   await stopIdleCache();
   await clearAudioCacheDb();
   await clearAllNativeAudioCache();
+  notifyAudioCacheChanged();
   showToast('已清空全部音频缓存', 'success');
 }
 

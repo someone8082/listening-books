@@ -401,6 +401,40 @@ describe('M1-2 消歧动作端到端持久化（跨章同步 + 重启保持 + �
     expect(charsAfterReparse.filter((character) => character.name === '林老师')).toHaveLength(2);
   });
 
+  it('首次仅由别名发言时，正式角色资料归并到别名台词而不创建别名角色', async () => {
+    const { book, chapters } = buildDisambiguationFixture();
+    const minimalBook: Book = { ...book, id: `${BOOK_ID}:alias-only`, title: '别名首发测试书' };
+    const chapter: Chapter = {
+      ...chapters[0],
+      id: `${minimalBook.id}:0`,
+      bookId: minimalBook.id,
+      lines: [
+        {
+          id: `${minimalBook.id}:line0`,
+          index: 0,
+          text: '顾队，车门已经检查好了。',
+          isDialogue: true,
+          speakerId: `${minimalBook.id}:narrator`,
+        },
+      ],
+    };
+    const narrator = makeNarratorCharacter(minimalBook.id);
+    await saveBookWithChapters(minimalBook, [chapter], [narrator]);
+    await openBook(minimalBook.id);
+
+    await applyAnnotation(minimalBook.id, chapter.id, {
+      characters: [{ name: '顾沉', aliases: ['顾队'], gender: 'male', ageGroup: 'youth' }],
+      lines: [{ i: 0, speaker: '顾队' }],
+      omitPlainNarrator: false,
+    });
+
+    const charsAfter = await listCharacters(minimalBook.id);
+    const formal = charsAfter.find((character) => character.name === '顾沉');
+    expect(formal).toMatchObject({ gender: 'male', ageGroup: 'youth', aliases: ['顾队'] });
+    expect(charsAfter.some((character) => character.name === '顾队')).toBe(false);
+    expect((await listChapters(minimalBook.id))[0].lines[0].speakerId).toBe(formal?.id);
+  });
+
   it('逐句语气编辑拥有独立人工锁，主动清空后 AI 重跑不得恢复标签', async () => {
     const { book, chapters, characters } = buildDisambiguationFixture();
     chapters[0].lines[1] = {
@@ -433,6 +467,21 @@ describe('M1-2 消歧动作端到端持久化（跨章同步 + 重启保持 + �
     expect(afterReparse.lines[1].styleTag).toBeUndefined();
     expect(afterReparse.lines[1].inlineTag).toBeUndefined();
     expect(afterReparse.lines[1].directingHint).toBeUndefined();
+  });
+
+  it('逐句重合成保存独立 audioVersion，重启后缓存键继续保持独立', async () => {
+    const { book, chapters, characters } = buildDisambiguationFixture();
+    await saveBookWithChapters(book, chapters, characters);
+    await openBook(BOOK_ID);
+
+    const updated = await saveLineCorrection(`${BOOK_ID}:0`, 'c0:1', { audioVersion: 1 });
+
+    expect(updated?.lines[1].audioVersion).toBe(1);
+    expect(updated?.lines[1].manualDirecting).toBeUndefined();
+
+    appStore.set((prev) => ({ ...prev, activeBookId: null, activeBook: null, activeChapters: [], characters: [] }));
+    await openBook(BOOK_ID);
+    expect((await listChapters(BOOK_ID))[0].lines[1].audioVersion).toBe(1);
   });
 
   it('只改逐句说话人时不设置语气人工锁', async () => {

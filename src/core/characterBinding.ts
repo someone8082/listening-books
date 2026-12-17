@@ -146,6 +146,9 @@ function buildStyleKey(input: {
   // 换模型 / 换端点会改变音频字节；默认配置不追加，保证既有缓存继续命中
   const modelVariant = modelVariantKey(engine, settings);
   if (modelVariant) parts.push(modelVariant);
+  if (line.audioVersion && line.audioVersion > 0) {
+    parts.push(`line-version:${line.id}:${line.audioVersion}`);
+  }
   return parts.join('|');
 }
 

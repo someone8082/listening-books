@@ -1206,6 +1206,18 @@ export function play(): void {
   ensureTicker();
 }
 
+/** 恢复播放到指定句内的原秒数（试听返回原进度）。 */
+export function playFromOffset(startAtSec: number): void {
+  const snapshot = playerEngine.getSnapshot();
+  if (snapshot.lines.length === 0) return;
+  if (snapshot.status === 'playing') return;
+  if (snapshot.status === 'finished') playerEngine.goToLine(0);
+  playerEngine.play();
+  void speakCurrentLine(startAtSec);
+  void acquireWakeLock();
+  ensureTicker();
+}
+
 /** 限流冷却期间一键兜底：冷却未清除前持续改用系统离线音色连读，冷却归零后自动切回原音色 */
 export function resumeWithSystemTts(): void {
   const snapshot = playerEngine.getSnapshot();

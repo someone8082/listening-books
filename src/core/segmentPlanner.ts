@@ -94,6 +94,7 @@ export function coalesceLines(
       !line.inlineTag &&
       !line.directingHint &&
       !line.manualDirecting &&
+      !(line.audioVersion && line.audioVersion > 0) &&
       !line.skip &&
       line.text.trim().length > 0;
     const len = line.text.length;

@@ -221,7 +221,7 @@ export async function putChapter(chapter: Chapter): Promise<void> {
 export async function updateChapterLine(
   chapterId: string,
   lineId: string,
-  patch: Partial<Pick<ScriptLine, 'speakerId' | 'styleTag' | 'inlineTag' | 'directingHint' | 'manualSpeaker' | 'manualDirecting'>>,
+  patch: Partial<Pick<ScriptLine, 'speakerId' | 'styleTag' | 'inlineTag' | 'directingHint' | 'manualSpeaker' | 'manualDirecting' | 'audioVersion'>>,
 ): Promise<Chapter | null> {
   return trackDbWrite(async () => {
     const db = await openDb();

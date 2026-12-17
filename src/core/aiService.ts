@@ -664,6 +664,7 @@ export function applyAnnotationToLines(
       return mergeAnnotationLine(line, ann, speakerId);
     }
     if (!line.isDialogue && result.omitPlainNarrator) {
+      if (line.manualDirecting) return line;
       const next: ScriptLine = { ...line, speakerId: narratorId };
       delete next.inlineTag;
       return next;

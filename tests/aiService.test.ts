@@ -282,6 +282,33 @@ describe('applyAnnotationToLines 回填规则（省略旁白 / 漏行 / 人工�
     expect(omittedDialogueCount).toBe(1);
   });
 
+  it('省略普通旁白时保护未锁说话人的人工语气字段', () => {
+    const source = line({
+      id: 'narrator-directing',
+      index: 0,
+      isDialogue: false,
+      speakerId: 'narrator-id',
+      inlineTag: '[轻叹]',
+      directingHint: '压低声音',
+      styleTag: '(克制)',
+      manualDirecting: true,
+    });
+    const result = applyAnnotationToLines(
+      [source],
+      { characters: [], lines: [], omitPlainNarrator: true },
+      new Map(),
+      'narrator-id',
+    );
+
+    expect(result.lines[0]).toMatchObject({
+      speakerId: 'narrator-id',
+      inlineTag: '[轻叹]',
+      directingHint: '压低声音',
+      styleTag: '(克制)',
+      manualDirecting: true,
+    });
+  });
+
 });
 
 describe('BM25 检索排序', () => {

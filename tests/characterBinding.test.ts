@@ -335,6 +335,23 @@ describe('resolveVoiceForLine', () => {
     expect(hinted.styleKey).not.toBe(plain.styleKey);
   });
 
+  it('强制重合成版本进入单句缓存键而不依赖语气人工锁', () => {
+    const base = {
+      book: makeBook(),
+      characters: [narrator],
+      clonedVoices: voices,
+      settings: makeSettings(),
+    };
+    const original = makeLine(narrator.id, '嗯。');
+    const revised = { ...original, audioVersion: 1 } as ScriptLine;
+
+    const originalPlan = resolveVoiceForLine({ ...base, line: original });
+    const revisedPlan = resolveVoiceForLine({ ...base, line: revised });
+
+    expect(revised.manualDirecting).toBeUndefined();
+    expect(revisedPlan.styleKey).not.toBe(originalPlan.styleKey);
+  });
+
   it('句内音频标签进入缓存键，无标签台词键保持不变', () => {
     const base = {
       book: makeBook(),

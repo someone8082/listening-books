@@ -81,6 +81,22 @@ describe('coalesceLines 合并规则', () => {
     ]);
   });
 
+  it('有持久化音频版本的行独占一段，不使用 manualDirecting 代替版本状态', () => {
+    const lines = [
+      line(0, '早。'),
+      { ...line(1, '嗯。'), audioVersion: 1 } as ScriptLine,
+      line(2, '晚。'),
+      line(3, '嗯。'),
+    ];
+    const segs = coalesceLines(lines, constKey, { maxChars: 240 });
+
+    expect(segs.map((segment) => [segment.startIndex, segment.endIndex])).toEqual([
+      [0, 0],
+      [1, 1],
+      [2, 3],
+    ]);
+  });
+
   it('合并键为空的行（离线/不可合并）各自成段', () => {
     const lines = [line(0, '甲。'), line(1, '乙。')];
     const segs = coalesceLines(lines, () => '', { maxChars: 240 });
