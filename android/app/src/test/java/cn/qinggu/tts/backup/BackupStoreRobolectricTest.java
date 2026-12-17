@@ -505,6 +505,22 @@ public class BackupStoreRobolectricTest {
         assertTrue("v1 必须仍可完整恢复", store.verifyGeneration(1).getBoolean("valid"));
     }
 
+    @Test
+    public void pluginExtractOptionalLongHandlesJsonIntegersAndLongs() throws Exception {
+        // 回归：Capacitor/org.json 将 0、1 等小整数解析为 Integer，extractOptionalLong 绝不能返回 null
+        JSONObject smallInt = new JSONObject("{\"expectedRestoreEpoch\":0}");
+        assertEquals(Long.valueOf(0L), NativeBackupPlugin.extractOptionalLong(smallInt, "expectedRestoreEpoch"));
+        JSONObject oneInt = new JSONObject("{\"expectedRestoreEpoch\":1}");
+        assertEquals(Long.valueOf(1L), NativeBackupPlugin.extractOptionalLong(oneInt, "expectedRestoreEpoch"));
+        JSONObject bigLong = new JSONObject("{\"expectedRestoreEpoch\":3000000000}");
+        assertEquals(
+            Long.valueOf(3000000000L),
+            NativeBackupPlugin.extractOptionalLong(bigLong, "expectedRestoreEpoch")
+        );
+        JSONObject missing = new JSONObject("{}");
+        assertEquals(null, NativeBackupPlugin.extractOptionalLong(missing, "expectedRestoreEpoch"));
+    }
+
     // ---- helpers ----
 
     private JSONObject writeMultiBookGeneration(

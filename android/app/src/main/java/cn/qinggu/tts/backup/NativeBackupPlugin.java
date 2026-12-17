@@ -1,6 +1,7 @@
 package cn.qinggu.tts.backup;
 
 import android.util.Base64;
+import androidx.annotation.Nullable;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -138,9 +139,7 @@ public final class NativeBackupPlugin extends Plugin {
         final JSObject manifest = call.getObject("manifest");
         final int retainCount = call.getInt("retainCount", BackupStore.MIN_RETAINED_GENERATIONS);
         final Integer expectedLatestGeneration = call.getInt("expectedLatestGeneration");
-        final Long expectedRestoreEpoch = call.hasOption("expectedRestoreEpoch")
-            ? call.getLong("expectedRestoreEpoch")
-            : null;
+        final Long expectedRestoreEpoch = extractOptionalLong(call.getData(), "expectedRestoreEpoch");
         final boolean allowMissingOverride = Boolean.TRUE.equals(call.getBoolean("allowMissingOverride", false));
         if (manifest == null) {
             call.reject("缺少 manifest 参数");
@@ -314,6 +313,29 @@ public final class NativeBackupPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("events", BackupStore.getInstance(getContext()).getDiagnosticsEvents());
         call.resolve(ret);
+    }
+
+    /**
+     * Capacitor 的 PluginCall.getLong() 仅接受 instanceof Long，但 org.json 会把小整数（如 0/1）解析为 Integer，
+     * 导致 call.getLong("expectedRestoreEpoch") 静默返回 null。此处统一按 Number / String 提取。
+     */
+    @Nullable
+    static Long extractOptionalLong(@Nullable JSONObject data, @Nullable String key) {
+        if (data == null || key == null || !data.has(key) || data.isNull(key)) {
+            return null;
+        }
+        Object raw = data.opt(key);
+        if (raw instanceof Number) {
+            return ((Number) raw).longValue();
+        }
+        if (raw instanceof String) {
+            try {
+                return Long.parseLong(((String) raw).trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private interface IoTask {
