@@ -33,10 +33,10 @@ try {
              '-gpu', $GpuMode, '-screen', 'multi-touch', '-no-snapshot')
   if ($WritableSystem) { $eargs += '-writable-system' }
   Write-Host "[start-emulator] $($script:Emulator) $($eargs -join ' ') (gpu=$GpuMode)"
-  # Bypass PS5 Start-Process duplicate NO_PROXY/no_proxy bug by launching via cmd.exe redirection so stdout/stderr are preserved.
+  # Bypass PS5 Start-Process duplicate NO_PROXY/no_proxy bug by launching via cmd.exe /s /c with outer quotes so stdout/stderr redirection works reliably.
   $quotedExe = '"' + $script:Emulator + '"'
   $quotedArgs = ($eargs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
-  $cmdLine = "/c $quotedExe $quotedArgs 1>`"$stdoutLog`" 2>`"$stderrLog`""
+  $cmdLine = "/s /c `"$quotedExe $quotedArgs 1>`"$stdoutLog`" 2>`"$stderrLog`"`""
   $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdLine -PassThru -WindowStyle Hidden
   $emuPid = $proc.Id
 
