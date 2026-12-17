@@ -118,3 +118,10 @@
 - `tmp/secrets/api_config.txt`：存在、被 `.gitignore` 的 `tmp/` 忽略、未跟踪；本轮未读取。
 
 未执行（同前）：R11～R15 真实 API、候选 APK 构建、签名、权限与云端 Java Robolectric、模拟器最新包、实体手机。未推送、未构建。
+
+---
+
+## Build 22 后续验收与整改（2026-12-17 晚）
+
+审核方确认 Build 22（run 50046546444，head 42bce7f）成功。下载核验、M1-X01～X08 模拟器验收及本轮 P1-1 / P1-2 / P2-1 / P2-2 整改记录见
+[m1-build22-acceptance-report.md](m1-build22-acceptance-report.md)。
