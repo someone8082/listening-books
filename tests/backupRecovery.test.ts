@@ -1503,3 +1503,158 @@ describe('Batch 4.2.2 数据安全最终防线回归（D08-27 ~ D08-34）', () =
     expect(isAutoBackupFrozen()).toBe(true);
   });
 });
+
+describe('M0-3 恢复失败且回滚失败后的再次恢复保护（D08-35 ~ D08-37）', () => {
+  it('D08-35：旧恢复操作未解决时再次恢复不得覆盖唯一原库恢复前快照，且原生层拒绝直接覆写', async () => {
+    await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1 (book-main)
+
+    // 当前书库新增第二本书，形成最初健康原库状态
+    const origAdded = makeSyntheticBook('book-orig-keep', '最初原库新增书', 2, 'v-2');
+    await saveBookWithChapters(origAdded.book, origAdded.chapters, origAdded.characters);
+    const originalDigest = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+
+    // 第一次恢复 v1：落盘后校验失败 + 回滚读取快照失败 → op1 保持 pending(rollback_failed)，pre-restore.enc 保存最初原库
+    injectRestoreFailurePhaseOnceForTest('verify_mismatch');
+    const origReadPre = backupHandle.bridge.readPreRestoreSnapshot.bind(backupHandle.bridge);
+    let readCount = 0;
+    backupHandle.bridge.readPreRestoreSnapshot = async () => {
+      readCount += 1;
+      if (readCount === 2) {
+        throw new Error('模拟第一次回滚读取恢复前快照失败');
+      }
+      return origReadPre();
+    };
+    try {
+      await expect(restoreFromBackupGeneration(1)).rejects.toThrow(/自动回滚原书库失败/);
+    } finally {
+      backupHandle.bridge.readPreRestoreSnapshot = origReadPre;
+    }
+
+    const savedPreAfterFirst = await backupHandle.bridge.readPreRestoreSnapshot();
+    expect(savedPreAfterFirst?.contentDigest).toBe(originalDigest);
+
+    // 原生层直接再次 savePreRestoreSnapshot 必须被拒绝，防止覆写唯一原库快照
+    const v1Manifest = await backupHandle.bridge.readGenerationManifest(1);
+    await expect(backupHandle.bridge.savePreRestoreSnapshot(v1Manifest)).rejects.toThrow(
+      /拒绝覆盖唯一原库恢复前快照/,
+    );
+
+    // 即使在当前库被污染后再次发起恢复并再次失败，最初原库恢复前快照仍完好不变，且回滚可直接恢复回最初原库！
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '两次恢复间的污染数据' });
+    injectRestoreFailurePhaseOnceForTest('before_apply');
+    await expect(restoreFromBackupGeneration(1)).rejects.toThrow(/模拟恢复写库中途失败/);
+
+    const savedPreAfterRetryFail = await backupHandle.bridge.readPreRestoreSnapshot();
+    expect(savedPreAfterRetryFail?.contentDigest).toBe(originalDigest);
+    // 回滚基于最初原库恢复前快照成功恢复，原库完整找回！
+    const digestAfterRollback = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+    expect(digestAfterRollback).toBe(originalDigest);
+  });
+
+  it('D08-36：旧恢复处于 pending(rollback_failed) 期间，前后台备份均被原生屏障拦截，绝不轮转掉可恢复版本', async () => {
+    const { digest: v1Digest } = await seedStandardLibrary(3);
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1
+
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '第一章-v2' });
+    await runEncryptedBackupNow('character_binding', { fullRefresh: true }); // v2
+
+    // 制造一次恢复失败 + 回滚失败，留下 pending(rollback_failed)
+    const extraBook = makeSyntheticBook('book-pre-keep', '原库保留书', 2, 'v-3');
+    await saveBookWithChapters(extraBook.book, extraBook.chapters, extraBook.characters);
+    injectRestoreFailurePhaseOnceForTest('verify_mismatch');
+    const origReadPre = backupHandle.bridge.readPreRestoreSnapshot.bind(backupHandle.bridge);
+    let rc = 0;
+    backupHandle.bridge.readPreRestoreSnapshot = async () => {
+      rc += 1;
+      if (rc === 2) throw new Error('模拟回滚失败');
+      return origReadPre();
+    };
+    try {
+      await expect(restoreFromBackupGeneration(1)).rejects.toThrow(/自动回滚原书库失败/);
+    } finally {
+      backupHandle.bridge.readPreRestoreSnapshot = origReadPre;
+    }
+
+    // 模拟后台 WebView 进程重启（内存冻结标志清空）并连续尝试提交新备份：原生屏障必须全部拦截！
+    resetBackupManagerForTest();
+    const bgAttempt = await runEncryptedBackupNow('ai_background_batch', { fullRefresh: true });
+    expect(bgAttempt.committed).toBe(false);
+    expect(['restore_in_progress', 'restore_epoch_changed']).toContain(bgAttempt.skippedReason);
+
+    // 即使直接绕过管理器调用 bridge.commitGeneration（模拟后台宿主直写），原生层也必须拒绝并保留 v1 & v2！
+    const m2 = await backupHandle.bridge.readGenerationManifest(2);
+    await expect(
+      backupHandle.bridge.commitGeneration(m2, 2, {
+        expectedLatestGeneration: 2,
+        expectedRestoreEpoch: (await backupHandle.bridge.getRestoreState()).restoreEpoch,
+      }),
+    ).rejects.toThrow(/未解决的恢复/);
+
+    const listed = await backupHandle.bridge.listGenerations();
+    expect(listed.generations.map((g) => g.generation)).toEqual([2, 1]);
+    expect((await verifyBackupGeneration(1)).valid).toBe(true);
+    expect((await verifyBackupGeneration(2)).valid).toBe(true);
+    expect(v1Digest).not.toBe('');
+  });
+
+  it('D08-37：恢复失败且回滚失败后，明确完成新恢复且回读一致 → 结清被替代记录、清空原库快照，重启无重复提示且恢复正常备份', async () => {
+    await seedStandardLibrary(3);
+    const v1Digest = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+    await runEncryptedBackupNow('manual', { fullRefresh: true }); // v1
+
+    const ch0 = (await listChapters('book-main'))[0];
+    await putChapter({ ...ch0, title: '第一章-v2' });
+    const v2Digest = await computeSnapshotContentDigest(await exportBackupDbSnapshot());
+    await runEncryptedBackupNow('character_binding', { fullRefresh: true }); // v2
+
+    // 第一次尝试恢复 v1 时发生双重失败 → op1 保持 pending(rollback_failed)
+    injectRestoreFailurePhaseOnceForTest('verify_mismatch');
+    const origReadPre = backupHandle.bridge.readPreRestoreSnapshot.bind(backupHandle.bridge);
+    let rc = 0;
+    backupHandle.bridge.readPreRestoreSnapshot = async () => {
+      rc += 1;
+      if (rc === 2) throw new Error('模拟回滚失败');
+      return origReadPre();
+    };
+    try {
+      await expect(restoreFromBackupGeneration(1)).rejects.toThrow(/自动回滚原书库失败/);
+    } finally {
+      backupHandle.bridge.readPreRestoreSnapshot = origReadPre;
+    }
+
+    const pendingBefore = (await backupHandle.bridge.getStatus()).pendingOperations;
+    expect(pendingBefore).toHaveLength(1);
+    const failedOpId = pendingBefore[0].opId;
+    expect(pendingBefore[0].phase).toBe('rollback_failed');
+
+    // 用户随后明确选择恢复 v2（不同于第一次失败的目标 v1！）且回读一致
+    const retryRes = await restoreFromBackupGeneration(2);
+    expect(retryRes.generation).toBe(2);
+    expect(retryRes.contentDigest).toBe(v2Digest);
+    expect(await computeSnapshotContentDigest(await exportBackupDbSnapshot())).toBe(v2Digest);
+
+    // 验证：新恢复 committed，被替代的旧失败记录 op1 结清为 aborted(superseded)，pre-restore.enc 已清理
+    const opLogAfter = await backupHandle.bridge.getOperationLog();
+    const settledOld = opLogAfter.operations.find((o) => o.opId === failedOpId);
+    expect(settledOld?.status).toBe('aborted');
+    expect(settledOld?.phase).toBe('superseded');
+    expect((await backupHandle.bridge.getStatus()).pendingOperations).toHaveLength(0);
+    expect(backupHandle.getPreRestoreRaw()).toBeNull();
+    expect(isAutoBackupFrozen()).toBe(false);
+
+    // 模拟冷启动：checkStartupRecovery() 无重复恢复提示、不冻结，且后续正常备份可顺利生成 v3！
+    resetBackupManagerForTest();
+    const startupPrompt = await checkStartupRecovery();
+    expect(startupPrompt).toBeNull();
+    expect(isAutoBackupFrozen()).toBe(false);
+
+    await putChapter({ ...ch0, title: '第一章-恢复后新进展' });
+    const nextBackup = await runEncryptedBackupNow('character_binding', { fullRefresh: true });
+    expect(nextBackup.committed).toBe(true);
+    expect(nextBackup.generation?.generation).toBe(3);
+    expect(v1Digest).not.toBe(v2Digest);
+  });
+});

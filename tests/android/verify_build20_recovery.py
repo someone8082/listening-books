@@ -15,6 +15,9 @@ import hashlib
 import json
 import math
 import os
+import io
+import re
+import ssl
 import struct
 import subprocess
 import sys
@@ -22,7 +25,6 @@ import tarfile
 import time
 import urllib.request
 import wave
-import io
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -34,8 +36,116 @@ import cdp_setfile  # noqa: E402
 
 PKG = "cn.qinggu.tts.mocktest"
 ACTIVITY = "cn.qinggu.tts.mocktest/cn.qinggu.tts.MainActivity"
+EXPECTED_MOCKTEST_CERT_SHA256 = "77:4D:BB:F5:26:87:8C:51:77:C0:ED:D9:CE:95:E9:B2:B7:40:CA:33:36:70:B0:FA:8A:AD:8A:4D:6B:74:17:6E"
 SECRET_API_KEY = "sk-mimo-build20-secret-preserve-998877"
 SECRET_LLM_KEY = "sk-llm-build20-secret-preserve-665544"
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def inspect_apk_file(apk_path: Path) -> dict:
+    out = run_cmd([sys.executable, str(HERE / "inspect_apk.py"), str(apk_path)], check=True).stdout
+    def grab(pat):
+        m = re.search(pat, out)
+        return m.group(1).strip() if m else ""
+    return {
+        "package": grab(r"MANIFEST package:\s*(\S+)"),
+        "versionCode": grab(r"MANIFEST versionCode:\s*(\d+)"),
+        "versionName": grab(r"MANIFEST versionName:\s*(\S+)"),
+        "certSha256": grab(r"SHA-256:\s*([0-9A-Fa-f:]+)").upper(),
+        "fileSha256": file_sha256(apk_path),
+    }
+
+
+def verify_target_identity(
+    adb_bin: str,
+    serial: str,
+    expected_avd: str,
+    apk_path: Path,
+    expect_apk_sha256: str = "",
+) -> dict:
+    """M0-1 强身份核验：任何清数据操作前必须核对专用 AVD、serial、包名、版本、签名与 APK 哈希。"""
+    if not serial.startswith("emulator-"):
+        raise RuntimeError(f"REFUSE: serial '{serial}' 不是模拟器实例，严禁操作物理手机")
+    if PKG != "cn.qinggu.tts.mocktest":
+        raise RuntimeError(f"REFUSE: 仅允许专用测试包 cn.qinggu.tts.mocktest，当前={PKG}")
+    if not apk_path.exists():
+        raise RuntimeError(f"REFUSE: 本地 APK 不存在: {apk_path}")
+
+    actual_avd = adb(adb_bin, serial, "shell", "getprop", "ro.boot.qemu.avd_name", check=True).stdout.strip()
+    if actual_avd != expected_avd:
+        raise RuntimeError(f"REFUSE: AVD 名称不匹配（期望 {expected_avd}，实际 {actual_avd}）")
+
+    apk_info = inspect_apk_file(apk_path)
+    if apk_info["package"] != PKG:
+        raise RuntimeError(f"REFUSE: APK 包名不符（期望 {PKG}，实际 {apk_info['package']}）")
+    if apk_info["certSha256"] != EXPECTED_MOCKTEST_CERT_SHA256:
+        raise RuntimeError(f"REFUSE: APK 签名指纹不符（实际 {apk_info['certSha256']}）")
+    if expect_apk_sha256 and apk_info["fileSha256"] != expect_apk_sha256.upper():
+        raise RuntimeError(f"REFUSE: APK 文件 SHA-256 不符（期望 {expect_apk_sha256}，实际 {apk_info['fileSha256']}）")
+
+    dump = adb(adb_bin, serial, "shell", "dumpsys", "package", PKG, check=True).stdout
+    m_vc = re.search(r"versionCode=(\d+)", dump)
+    m_vn = re.search(r"versionName=([^\s]+)", dump)
+    inst_vc = m_vc.group(1) if m_vc else ""
+    inst_vn = m_vn.group(1) if m_vn else ""
+    if inst_vc != apk_info["versionCode"] or inst_vn != apk_info["versionName"]:
+        raise RuntimeError(
+            f"REFUSE: 模拟器已装版本 ({inst_vc}/{inst_vn}) 与本地 APK ({apk_info['versionCode']}/{apk_info['versionName']}) 不一致"
+        )
+
+    # 拉取设备上实际安装的 base.apk，核验与本地 APK 字节级 SHA-256 及签名完全一致
+    pm_path_out = adb(adb_bin, serial, "shell", "pm", "path", PKG, check=True).stdout.strip()
+    remote_apk = ""
+    for line in pm_path_out.splitlines():
+        if line.startswith("package:"):
+            remote_apk = line.split("package:", 1)[1].strip()
+            break
+    if not remote_apk:
+        raise RuntimeError(f"REFUSE: 无法定位设备已安装的 {PKG} APK 路径")
+    pulled = ROOT / "tmp" / "m0-installed-verify.apk"
+    pulled.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        adb(adb_bin, serial, "pull", remote_apk, str(pulled), check=True)
+        installed_info = inspect_apk_file(pulled)
+        if installed_info["fileSha256"] != apk_info["fileSha256"]:
+            raise RuntimeError(
+                f"REFUSE: 设备已装 APK 哈希 ({installed_info['fileSha256']}) != 本地 APK ({apk_info['fileSha256']})"
+            )
+        if installed_info["certSha256"] != EXPECTED_MOCKTEST_CERT_SHA256:
+            raise RuntimeError(f"REFUSE: 设备已装 APK 签名不符 ({installed_info['certSha256']})")
+    finally:
+        try:
+            pulled.unlink()
+        except OSError:
+            pass
+
+    return {
+        "avd": actual_avd,
+        "serial": serial,
+        "package": PKG,
+        "versionCode": inst_vc,
+        "versionName": inst_vn,
+        "certSha256": apk_info["certSha256"],
+        "apkSha256": apk_info["fileSha256"],
+    }
+
+
+def mock_admin_call(base_url: str, token: str, path: str, payload=None):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    headers = {"X-Admin-Token": token, "Content-Type": "application/json"}
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(base_url.rstrip("/") + path, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def run_cmd(cmd, timeout=60, check=False):
@@ -205,6 +315,17 @@ def dump_full_idb_state(port):
       for (const v of sortById(clonedVoices)) {
         voiceDigests[v.id] = await sha256(v.base64Data || '');
       }
+      const manualLines = [];
+      for (const ch of sortById(chapters)) {
+        for (const ln of ch.lines || []) {
+          if (ln.manualSpeaker || ln.styleTag || ln.inlineTag || ln.directingHint) {
+            manualLines.push({
+              id: ln.id, speakerId: ln.speakerId, manualSpeaker: Boolean(ln.manualSpeaker),
+              styleTag: ln.styleTag || '', inlineTag: ln.inlineTag || '', directingHint: ln.directingHint || '',
+            });
+          }
+        }
+      }
       const settingsRaw = localStorage.getItem('qinggu_tts_settings_v1') || '';
       let settings = {};
       try { settings = JSON.parse(settingsRaw); } catch {}
@@ -219,10 +340,18 @@ def dump_full_idb_state(port):
         chapterCount: chapters.length,
         annotatedChapters: chapters.filter(c => c.aiAnnotated).length,
         characterCount: characters.length,
-        boundCharacters: characters.filter(c => c.clonedVoiceId).map(c => ({ id: c.id, name: c.name, clonedVoiceId: c.clonedVoiceId })),
+        characters: sortById(characters).map(c => ({
+          id: c.id, name: c.name, isNarrator: Boolean(c.isNarrator), engine: c.engine,
+          clonedVoiceId: c.clonedVoiceId || '', aliases: c.aliases || [], colorIndex: c.colorIndex,
+          voiceDescription: c.voiceDescription || '', sentenceCount: c.sentenceCount,
+        })),
+        boundCharacters: characters.filter(c => c.clonedVoiceId).map(c => ({ id: c.id, name: c.name, engine: c.engine, clonedVoiceId: c.clonedVoiceId })),
         clonedVoiceCount: clonedVoices.length,
         voiceDigests,
         aiHistoryCount: aiHistory.length,
+        aiHistoryMessageCount: aiHistory.reduce((n, h) => n + ((h.messages || []).length), 0),
+        manualStyledLineCount: manualLines.length,
+        manualStyledLinesSample: manualLines.slice(0, 6),
         hasMimoKey: Boolean(settings?.mimo?.apiKey),
         mimoKeyMatch: settings?.mimo?.apiKey === __MIMO_KEY__,
         llmKeyMatch: settings?.llm?.apiKey === __LLM_KEY__,
@@ -314,9 +443,17 @@ def save_diag(port, out_path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--adb", default=str(ROOT / "tmp" / "android-sdk" / "platform-tools" / "adb.exe"))
+    ap.add_argument("--avd", default="qinggu_api36_clean", help="Dedicated test AVD name (required identity check)")
     ap.add_argument("--serial", required=True)
+    ap.add_argument("--apk", default=str(ROOT / "tmp" / "apk" / "app-mockTest.apk"))
+    ap.add_argument("--expect-apk-sha256", default="")
     ap.add_argument("--port", type=int, default=9333)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--mock-url", default="", help="In-emulator HTTPS mock baseUrl (e.g. https://10.0.2.2:8443/v1)")
+    ap.add_argument("--mock-admin-url", default="https://127.0.0.1:8443")
+    ap.add_argument("--mock-admin-token", default="qgt-admin")
+    ap.add_argument("--mock-logdir", default="", help="Directory containing mock-requests.jsonl from mock_llm_server")
+    ap.add_argument("--m0-business-only", action="store_true", help="Run M0 identity + recovery + post-restore AI/cache/offline closure")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -325,18 +462,30 @@ def main():
     serial = args.serial
     port = args.port
 
-    report = {"serial": serial, "pkg": PKG, "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"), "scenarios": {}}
+    report = {"serial": serial, "avd": args.avd, "pkg": PKG, "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"), "scenarios": {}}
 
     def record(name, ok, detail):
         report["scenarios"][name] = {"ok": bool(ok), "detail": detail}
         status_tag = "PASS" if ok else "FAIL"
-        print(f"[build20-e2e] {status_tag} {name}: {json.dumps(detail, ensure_ascii=False)[:300]}")
+        print(f"[build20-e2e] {status_tag} {name}: {json.dumps(detail, ensure_ascii=False)[:360]}")
         (out_dir / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         if not ok:
             raise RuntimeError(f"Scenario failed: {name} -> {detail}")
 
-    # 0) Clean app data & launch fresh Build 20 mockTest
+    # M0-1) 清数据前强制核验专用 AVD、serial、包名、版本、签名与 APK 哈希；任一不符立即中止
+    identity = verify_target_identity(
+        adb_bin=adb_bin,
+        serial=serial,
+        expected_avd=args.avd,
+        apk_path=Path(args.apk),
+        expect_apk_sha256=args.expect_apk_sha256,
+    )
+    record("S0a_identity_verified_before_clear", True, identity)
+
+    # 0) Clean app data (ONLY after strict identity verification!) & launch fresh mockTest
+    adb(adb_bin, serial, "shell", "cmd", "connectivity", "airplane-mode", "disable")
     adb(adb_bin, serial, "shell", "pm", "clear", PKG, check=True)
+    adb(adb_bin, serial, "shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
     adb(adb_bin, serial, "logcat", "-c")
     pid = cold_restart_app(adb_bin, serial, port, wait_after_sec=3.0)
     call_plugin(port, "MockTestFault", "resetFaults")
@@ -347,11 +496,22 @@ def main():
         {"pid": pid, "status": init_status},
     )
 
-    # 1) Configure secret API keys in localStorage & import 200-chapter book C via real UI input[type=file]
+    # 1) Configure secret API keys (& optional mock endpoint) in localStorage & import 200-chapter book C via real UI
+    mimo_extra = (
+        {"baseUrl": args.mock_url, "minIntervalMs": 50, "cloneMinIntervalMs": 50, "outputFormat": "wav"}
+        if args.mock_url
+        else {}
+    )
+    llm_extra = (
+        {"provider": "custom", "baseUrl": args.mock_url, "model": "deepseek-chat"}
+        if args.mock_url
+        else {}
+    )
     set_keys_js = f"""(() => {{
       const cur = JSON.parse(localStorage.getItem('qinggu_tts_settings_v1') || '{{}}');
-      cur.mimo = Object.assign({{}}, cur.mimo || {{}}, {{ apiKey: {json.dumps(SECRET_API_KEY)} }});
-      cur.llm = Object.assign({{}}, cur.llm || {{}}, {{ apiKey: {json.dumps(SECRET_LLM_KEY)} }});
+      cur.mimo = Object.assign({{}}, cur.mimo || {{}}, {{ apiKey: {json.dumps(SECRET_API_KEY)} }}, {json.dumps(mimo_extra)});
+      cur.llm = Object.assign({{}}, cur.llm || {{}}, {{ apiKey: {json.dumps(SECRET_LLM_KEY)} }}, {json.dumps(llm_extra)});
+      cur.playback = Object.assign({{}}, cur.playback || {{}}, {{ rate: 3.0, prefetchCount: 0 }});
       localStorage.setItem('qinggu_tts_settings_v1', JSON.stringify(cur));
       return true;
     }})()"""
@@ -375,10 +535,14 @@ def main():
         {"gen": v1_status["generations"][0]["generation"], "summary": v1_status["generations"][0]["summary"]},
     )
 
-    # 2) Add 3 synthetic cloned voices (real WAV Base64), AI-annotated chapters + bindings + pendingReparse + reading progress, then trigger v2 & v3
+    # 2) M0-2: Seed 3 genuine ClonedVoices + genuine CharacterProfile schema (engine=mimo_clone, aliases, colorIndex, voiceDescription, sentenceCount)
+    #    + non-empty aiHistory + manualSpeaker/styleTag/inlineTag/directingHint + genuine BookPendingReparse (26/200 -> 174 remaining)
     wav1 = make_synth_wav_b64(260)
     wav2 = make_synth_wav_b64(390)
     wav3 = make_synth_wav_b64(520)
+    wav1_sha = hashlib.sha256(wav1.encode("utf-8")).hexdigest()
+    wav2_sha = hashlib.sha256(wav2.encode("utf-8")).hexdigest()
+    wav3_sha = hashlib.sha256(wav3.encode("utf-8")).hexdigest()
 
     seed_rich_js = f"""(async () => {{
       const db = await new Promise((resolve, reject) => {{
@@ -386,47 +550,85 @@ def main():
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       }});
-      const tx = db.transaction(['books', 'chapters', 'characters', 'clonedVoices'], 'readwrite');
+      const tx = db.transaction(['books', 'chapters', 'characters', 'clonedVoices', 'aiHistory'], 'readwrite');
       const books = await new Promise((res, rej) => {{ const r = tx.objectStore('books').getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }});
       const book = books[0];
       const allChs = await new Promise((res, rej) => {{ const r = tx.objectStore('chapters').getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }});
       const bookChs = allChs.filter(c => c.bookId === book.id).sort((a, b) => a.index - b.index);
 
       const voices = [
-        {{ id: 'cv-build20-1', name: '男主合成声', gender: 'male', ageGroup: 'youth', tags: ['沉稳'], defaultStyle: '', mimeType: 'audio/wav', base64Data: {json.dumps(wav1)}, durationSec: 1.2, sizeBytes: {len(base64.b64decode(wav1))}, createdAt: 1700000001000 }},
-        {{ id: 'cv-build20-2', name: '女主合成声', gender: 'female', ageGroup: 'youth', tags: ['清亮'], defaultStyle: '', mimeType: 'audio/wav', base64Data: {json.dumps(wav2)}, durationSec: 1.2, sizeBytes: {len(base64.b64decode(wav2))}, createdAt: 1700000002000 }},
-        {{ id: 'cv-build20-3', name: '旁白合成声', gender: 'neutral', ageGroup: 'middle', tags: ['旁白'], defaultStyle: '', mimeType: 'audio/wav', base64Data: {json.dumps(wav3)}, durationSec: 1.2, sizeBytes: {len(base64.b64decode(wav3))}, createdAt: 1700000003000 }},
+        {{ id: 'cv-build20-1', name: '陆沉合成声', gender: 'male', ageGroup: 'middle', tags: ['低沉', '男主'], styleMode: 'pure', defaultStyle: '', mimeType: 'audio/wav', base64Data: {json.dumps(wav1)}, durationSec: 1.2, sizeBytes: {len(base64.b64decode(wav1))}, audioDigest: {json.dumps(wav1_sha[:16])}, createdAt: 1700000001000 }},
+        {{ id: 'cv-build20-2', name: '白芷合成声', gender: 'female', ageGroup: 'youth', tags: ['清亮', '女主'], styleMode: 'pure', defaultStyle: '', mimeType: 'audio/wav', base64Data: {json.dumps(wav2)}, durationSec: 1.2, sizeBytes: {len(base64.b64decode(wav2))}, audioDigest: {json.dumps(wav2_sha[:16])}, createdAt: 1700000002000 }},
+        {{ id: 'cv-build20-3', name: '旁白合成声', gender: 'neutral', ageGroup: 'middle', tags: ['旁白'], styleMode: 'pure', defaultStyle: '', mimeType: 'audio/wav', base64Data: {json.dumps(wav3)}, durationSec: 1.2, sizeBytes: {len(base64.b64decode(wav3))}, audioDigest: {json.dumps(wav3_sha[:16])}, createdAt: 1700000003000 }},
       ];
       for (const v of voices) tx.objectStore('clonedVoices').put(v);
 
+      const narratorId = book.id + ':narrator';
+      const luchenId = book.id + ':char:luchen';
+      const baizhiId = book.id + ':char:baizhi';
+
+      let narrCount = 0;
+      let luchenCount = 0;
+      let baizhiCount = 0;
+
+      // 标注前 25 章（索引 0..24），并在第 1 章写入手工改派（manualSpeaker）与情绪/动作标签
+      for (let i = 0; i < 25; i++) {{
+        const ch = bookChs[i];
+        const updatedLines = ch.lines.map((ln, idx) => {{
+          let spk = narratorId;
+          if (ln.isDialogue) {{
+            if ((ln.text || '').includes('白芷')) spk = baizhiId;
+            else if ((ln.text || '').includes('陆沉')) spk = luchenId;
+            else spk = idx % 2 === 0 ? luchenId : baizhiId;
+          }}
+          if (spk === narratorId) narrCount += 1;
+          else if (spk === luchenId) luchenCount += 1;
+          else baizhiCount += 1;
+          const patched = {{ ...ln, speakerId: spk }};
+          if (i === 0 && idx === 1) {{
+            patched.manualSpeaker = true;
+            patched.styleTag = '(低沉)';
+            patched.inlineTag = '[轻叹]';
+            patched.directingHint = '语速略慢，沉稳收尾';
+          }} else if (i === 0 && idx === 3) {{
+            patched.manualSpeaker = true;
+            patched.styleTag = '(轻快)';
+          }}
+          return patched;
+        }});
+        tx.objectStore('chapters').put({{ ...ch, lines: updatedLines, aiAnnotated: true, aiAnnotationStatus: 'complete' }});
+      }}
+
       const chars = [
-        {{ id: book.id + ':narrator', bookId: book.id, name: '旁白', gender: 'neutral', ageGroup: 'middle', description: '旁白', voiceSource: 'cloned', clonedVoiceId: 'cv-build20-3', isNarrator: true, color: '#6b7280', lineCount: 400 }},
-        {{ id: book.id + ':hero', bookId: book.id, name: '林舟', gender: 'male', ageGroup: 'youth', description: '主角', voiceSource: 'cloned', clonedVoiceId: 'cv-build20-1', isNarrator: false, color: '#2563eb', lineCount: 120 }},
-        {{ id: book.id + ':heroine', bookId: book.id, name: '沈晴', gender: 'female', ageGroup: 'youth', description: '女主', voiceSource: 'cloned', clonedVoiceId: 'cv-build20-2', isNarrator: false, color: '#db2777', lineCount: 110 }},
+        {{ id: narratorId, bookId: book.id, name: '旁白', aliases: ['解说'], isNarrator: true, colorIndex: 0, gender: 'neutral', ageGroup: 'middle', engine: 'mimo_clone', clonedVoiceId: 'cv-build20-3', voiceDescription: '沉稳温和旁白', sentenceCount: narrCount, manualVoice: true }},
+        {{ id: luchenId, bookId: book.id, name: '陆沉', aliases: ['陆先生', '老陆'], isNarrator: false, colorIndex: 1, gender: 'male', ageGroup: 'middle', engine: 'mimo_clone', clonedVoiceId: 'cv-build20-1', voiceDescription: '低沉克制中年男声', sentenceCount: luchenCount, manualVoice: true, manualProfile: true }},
+        {{ id: baizhiId, bookId: book.id, name: '白芷', aliases: ['阿芷'], isNarrator: false, colorIndex: 2, gender: 'female', ageGroup: 'youth', engine: 'mimo_clone', clonedVoiceId: 'cv-build20-2', voiceDescription: '清亮灵动青年女声', sentenceCount: baizhiCount, manualVoice: true, manualProfile: true }},
       ];
       for (const c of chars) tx.objectStore('characters').put(c);
 
-      // Mark first 25 chapters AI-annotated and keep a real pendingReparse breakpoint for remaining 175 chapters
-      for (let i = 0; i < 25; i++) {{
-        const ch = bookChs[i];
-        const updatedLines = ch.lines.map((ln, idx) => ({{
-          ...ln,
-          speakerId: ln.isDialogue ? (idx % 2 === 0 ? book.id + ':hero' : book.id + ':heroine') : book.id + ':narrator',
-        }}));
-        tx.objectStore('chapters').put({{ ...ch, lines: updatedLines, aiAnnotated: true, aiAnnotationStatus: 'complete' }});
-      }}
+      tx.objectStore('aiHistory').put({{
+        bookId: book.id,
+        messages: [
+          {{ role: 'user', content: '陆沉和白芷目前查到什么线索？' }},
+          {{ role: 'assistant', content: '两人已核对完前 25 章关键记录，准备继续推进后续章节。' }},
+        ],
+        updatedAt: 1700000009000,
+      }});
+
       const remainingIds = bookChs.slice(25).map(c => c.id);
       tx.objectStore('books').put({{
         ...book,
+        castMode: 'multi',
         aiParsedChapters: 25,
         lastChapterIndex: 18,
         lastLineIndex: 2,
         pendingReparse: {{
-          mode: 'unannotated',
+          kind: 'parse',
           remainingChapterIds: remainingIds,
           totalChapters: 200,
           completedChapters: 25,
-          startedAt: 1700000010000,
+          detailedDirecting: false,
+          updatedAt: 1700000010000,
         }},
       }});
       await new Promise((res, rej) => {{ tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }});
@@ -446,7 +648,7 @@ def main():
         label="manual backup v2",
     )
 
-    # Advance progress & add chapter 26 annotation, trigger v3 to test >=3 generations + rotation keeping 2 valid versions
+    # Advance progress & add chapter 26 annotation (index 25), trigger v3 to test >=3 generations + rotation keeping 2 valid versions
     eval_js(
         port,
         f"""(async () => {{
@@ -459,7 +661,14 @@ def main():
           const b = await new Promise((res, rej) => {{ const r = tx.objectStore('books').get({json.dumps(main_book_id)}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }});
           const ch25 = await new Promise((res, rej) => {{ const r = tx.objectStore('chapters').get({json.dumps(main_book_id)} + ':25'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }});
           if (ch25) {{
-            tx.objectStore('chapters').put({{ ...ch25, aiAnnotated: true, aiAnnotationStatus: 'complete' }});
+            const narratorId = {json.dumps(main_book_id)} + ':narrator';
+            const luchenId = {json.dumps(main_book_id)} + ':char:luchen';
+            const baizhiId = {json.dumps(main_book_id)} + ':char:baizhi';
+            const lines = ch25.lines.map((ln, idx) => ({{
+              ...ln,
+              speakerId: ln.isDialogue ? (idx % 2 === 0 ? luchenId : baizhiId) : narratorId,
+            }}));
+            tx.objectStore('chapters').put({{ ...ch25, lines, aiAnnotated: true, aiAnnotationStatus: 'complete' }});
           }}
           const rem = (b.pendingReparse?.remainingChapterIds || []).filter(id => id !== ({json.dumps(main_book_id)} + ':25'));
           tx.objectStore('books').put({{
@@ -467,7 +676,7 @@ def main():
             aiParsedChapters: 26,
             lastChapterIndex: 22,
             lastLineIndex: 3,
-            pendingReparse: {{ ...b.pendingReparse, remainingChapterIds: rem, completedChapters: 26 }},
+            pendingReparse: {{ ...b.pendingReparse, remainingChapterIds: rem, completedChapters: 26, updatedAt: 1700000012000 }},
           }});
           await new Promise((res, rej) => {{ tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }});
           db.close();
@@ -492,7 +701,7 @@ def main():
     fs_audit = audit_native_backup_files(
         adb_bin,
         serial,
-        [SECRET_API_KEY, SECRET_LLM_KEY, "testbook_C_200ch", "男主合成声", wav1[:48], "林舟"],
+        [SECRET_API_KEY, SECRET_LLM_KEY, "testbook_C_200ch", "陆沉合成声", wav1[:48], "陆沉", "白芷"],
     )
     (out_dir / "backup-files-audit.json").write_text(json.dumps(fs_audit, ensure_ascii=False, indent=2), encoding="utf-8")
     record(
@@ -542,9 +751,14 @@ def main():
         and snap_after_wipe_restore["chapterCount"] == 200
         and snap_after_wipe_restore["clonedVoiceCount"] == 3
         and snap_after_wipe_restore["voiceDigests"] == snap_before_wipe["voiceDigests"]
+        and snap_after_wipe_restore["aiHistoryCount"] == 1
+        and snap_after_wipe_restore["aiHistoryMessageCount"] == 2
+        and snap_after_wipe_restore["manualStyledLineCount"] >= 2
+        and all(c.get("engine") == "mimo_clone" for c in snap_after_wipe_restore["characters"])
         and snap_after_wipe_restore["books"][0]["lastChapterIndex"] == 22
         and snap_after_wipe_restore["books"][0]["aiParsedChapters"] == 26
         and snap_after_wipe_restore["books"][0]["pendingReparse"]["completedChapters"] == 26
+        and len(snap_after_wipe_restore["books"][0]["pendingReparse"]["remainingChapterIds"]) == 174
         and snap_after_wipe_restore["mimoKeyMatch"] is True
         and snap_after_wipe_restore["llmKeyMatch"] is True,
         {
@@ -553,10 +767,286 @@ def main():
             "digestAfter": snap_after_wipe_restore["digest"][:16],
             "chapters": snap_after_wipe_restore["chapterCount"],
             "voices": snap_after_wipe_restore["clonedVoiceCount"],
+            "aiHistoryMsgs": snap_after_wipe_restore["aiHistoryMessageCount"],
+            "manualStyledLines": snap_after_wipe_restore["manualStyledLineCount"],
+            "characters": snap_after_wipe_restore["characters"],
             "mimoKeyPreserved": snap_after_wipe_restore["mimoKeyMatch"],
             "llmKeyPreserved": snap_after_wipe_restore["llmKeyMatch"],
         },
     )
+
+    # M0-2: 恢复后真实业务闭环（断点续跑 26/200 -> 仅剩 174 章 C027..C200 + 缓存两章捕获三音色真实线上传输参考音频摘要 + 飞行断网连播 24/24 + 冷启动无重复恢复提示）
+    if args.mock_url:
+        mock_reqs_file = Path(args.mock_logdir) / "mock-requests.jsonl" if args.mock_logdir else None
+
+        def read_mock_reqs_after(offset_lines: int):
+            if not mock_reqs_file or not mock_reqs_file.exists():
+                return []
+            lines = mock_reqs_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            out = []
+            for raw in lines[offset_lines:]:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    out.append(json.loads(raw))
+                except Exception:
+                    pass
+            return out
+
+        def current_mock_line_count() -> int:
+            if not mock_reqs_file or not mock_reqs_file.exists():
+                return 0
+            return len(mock_reqs_file.read_text(encoding="utf-8", errors="replace").splitlines())
+
+        # M0-2A: 恢复后从第 27 章继续 26/200 断点，仅涉及剩余 174 章，按章节集合去重统计
+        mock_admin_call(args.mock_admin_url, args.mock_admin_token, "/__admin/reset", {})
+        llm_start_offset = current_mock_line_count()
+
+        # 打开本书 -> 切到「角色与音色」 -> 点击「继续本轮普通解析（剩 174 章）」
+        click_nav_tab(port, "书架")
+        eval_js(
+            port,
+            """(() => {
+              const card = [...document.querySelectorAll('article.book-card')].find(c => (c.querySelector('h3.book-title')?.textContent||'').includes('testbook_C_200ch'));
+              if (!card) throw new Error('testbook_C_200ch card not found');
+              card.querySelector('.book-actions button.btn--primary').click();
+              return true;
+            })()""",
+        )
+        time.sleep(0.8)
+        eval_js(
+            port,
+            """(() => {
+              const btn = [...document.querySelectorAll('button')].find(b => (b.textContent||'').trim().startsWith('角色与音色'));
+              if (btn) btn.click();
+              return true;
+            })()""",
+        )
+        time.sleep(0.5)
+        eval_js(
+            port,
+            """(() => {
+              const btn = [...document.querySelectorAll('button')].find(b => (b.textContent||'').includes('继续本轮普通解析'));
+              if (!btn) throw new Error('resume parse button not found: ' + [...document.querySelectorAll('button')].map(b => b.textContent.trim()).join('|'));
+              btn.click();
+              return btn.textContent.trim();
+            })()""",
+        )
+
+        # 等待 174 章续跑全部完成（aiParsedChapters === 200 且 pendingReparse === null）
+        wait_until(
+            lambda: (
+                (st := dump_full_idb_state(port))
+                and st["books"][0]["aiParsedChapters"] == 200
+                and st["books"][0]["pendingReparse"] is None
+            ),
+            timeout_sec=360,
+            interval=3.0,
+            label="resume AI parse remaining 174 chapters",
+        )
+        llm_reqs = [r for r in read_mock_reqs_after(llm_start_offset) if r.get("kind") == "llm"]
+        unique_llm_chapters = sorted({cid for r in llm_reqs for cid in (r.get("chapterIds") or [])})
+        overlap_old_26 = [cid for cid in unique_llm_chapters if cid <= "C026"]
+        snap_after_resume = dump_full_idb_state(port)
+        record(
+            "M0_2A_post_restore_resume_174ch",
+            len(unique_llm_chapters) == 174
+            and unique_llm_chapters[0] == "C027"
+            and unique_llm_chapters[-1] == "C200"
+            and len(overlap_old_26) == 0
+            and snap_after_resume["books"][0]["aiParsedChapters"] == 200
+            and snap_after_resume["books"][0]["pendingReparse"] is None
+            and snap_after_resume["manualStyledLineCount"] >= 2,
+            {
+                "llmBatchRequests": len(llm_reqs),
+                "uniqueChaptersRequested": len(unique_llm_chapters),
+                "firstChapter": unique_llm_chapters[0] if unique_llm_chapters else None,
+                "lastChapter": unique_llm_chapters[-1] if unique_llm_chapters else None,
+                "overlapWithFirst26": overlap_old_26,
+                "manualStyledLinesPreserved": snap_after_resume["manualStyledLineCount"],
+            },
+        )
+
+        # M0-2B: 闲时缓存第 1~2 章（24 句），从 Mock 服务端捕获旁白、陆沉、白芷实际线上传输的参考音频 SHA-256 摘要
+        mock_admin_call(args.mock_admin_url, args.mock_admin_token, "/__admin/reset", {})
+        tts_start_offset = current_mock_line_count()
+
+        # 切回「章节」或直接点击顶部「闲时缓存」按钮
+        eval_js(
+            port,
+            """(() => {
+              const btn = [...document.querySelectorAll('button')].find(b => (b.textContent||'').includes('闲时缓存'));
+              if (!btn) throw new Error('idle cache button not found');
+              btn.click();
+              return true;
+            })()""",
+        )
+        time.sleep(0.6)
+        # 在闲时缓存弹窗中分两步选择 起始章节=0 (第1章)、等待重渲染后再选 结束章节=1 (第2章)，点击「开始缓存」
+        eval_js(
+            port,
+            """(() => {
+              const dlg = document.querySelector('div[role="dialog"]');
+              if (!dlg) throw new Error('idle cache dialog not open');
+              const selects = [...dlg.querySelectorAll('select')];
+              if (selects.length < 2) throw new Error('range selects not found');
+              selects[0].value = '0';
+              selects[0].dispatchEvent(new Event('change', { bubbles: true }));
+              return true;
+            })()""",
+        )
+        time.sleep(0.4)
+        eval_js(
+            port,
+            """(() => {
+              const dlg = document.querySelector('div[role="dialog"]');
+              const selects = [...dlg.querySelectorAll('select')];
+              selects[1].value = '1';
+              selects[1].dispatchEvent(new Event('change', { bubbles: true }));
+              return dlg.innerText.slice(-260);
+            })()""",
+        )
+        time.sleep(0.4)
+        eval_js(
+            port,
+            """(() => {
+              const dlg = document.querySelector('div[role="dialog"]');
+              const btn = [...dlg.querySelectorAll('button')].find(b => (b.textContent||'').includes('开始缓存'));
+              if (!btn) throw new Error('start cache button not found: ' + [...dlg.querySelectorAll('button')].map(b => b.textContent.trim()).join('|'));
+              btn.click();
+              return btn.textContent.trim();
+            })()""",
+        )
+
+        wait_until(
+            lambda: "已完成" in (eval_js(port, "document.querySelector('div[role=\"dialog\"]')?.innerText || ''") or ""),
+            timeout_sec=120,
+            interval=1.0,
+            label="idle cache 2 chapters (24 lines) done",
+        )
+        # 关闭闲时缓存弹窗
+        eval_js(
+            port,
+            """(() => {
+              const dlg = document.querySelector('div[role="dialog"]');
+              const btn = dlg && [...dlg.querySelectorAll('button')].find(b => ['完成','关闭','收起'].includes((b.textContent||'').trim()));
+              if (btn) btn.click();
+              return true;
+            })()""",
+        )
+        time.sleep(0.5)
+
+        tts_reqs = [r for r in read_mock_reqs_after(tts_start_offset) if r.get("kind") == "tts"]
+        wire_voice_counts = {}
+        for r in tts_reqs:
+            vs = r.get("voiceSha256") or ""
+            wire_voice_counts[vs] = wire_voice_counts.get(vs, 0) + 1
+        models_used = sorted({r.get("model") or "" for r in tts_reqs})
+        record(
+            "M0_2B_idle_cache_2ch_wire_voice_digests",
+            len(tts_reqs) == 24
+            and wire_voice_counts.get(wav3_sha, 0) > 0
+            and wire_voice_counts.get(wav1_sha, 0) > 0
+            and wire_voice_counts.get(wav2_sha, 0) > 0
+            and models_used == ["mimo-v2.5-tts-voiceclone"],
+            {
+                "ttsRequests": len(tts_reqs),
+                "modelsUsed": models_used,
+                "narratorWireCount": wire_voice_counts.get(wav3_sha, 0),
+                "luchenWireCount": wire_voice_counts.get(wav1_sha, 0),
+                "baizhiWireCount": wire_voice_counts.get(wav2_sha, 0),
+                "expectedDigests": {"narrator": wav3_sha[:16], "luchen": wav1_sha[:16], "baizhi": wav2_sha[:16]},
+                "capturedDigests": {k[:16]: v for k, v in wire_voice_counts.items()},
+            },
+        )
+
+        # M0-2C: 飞行模式断网连播第 1~2 章（24/24），跨章 0 新增请求，冷启动 0 重复恢复提示
+        stats_before_offline = mock_admin_call(args.mock_admin_url, args.mock_admin_token, "/__admin/stats")["stats"]
+        adb(adb_bin, serial, "shell", "cmd", "connectivity", "airplane-mode", "enable", check=True)
+        time.sleep(1.0)
+
+        # 切到「章节」点第 1 章进入播放页并开播
+        eval_js(
+            port,
+            """(() => {
+              const chTab = [...document.querySelectorAll('button')].find(b => (b.textContent||'').trim().startsWith('章节'));
+              if (chTab) chTab.click();
+              return true;
+            })()""",
+        )
+        time.sleep(0.4)
+        eval_js(
+            port,
+            """(() => {
+              const firstCh = document.querySelector('.chapter-list .chapter-item button');
+              if (!firstCh) throw new Error('first chapter item not found');
+              firstCh.click();
+              return true;
+            })()""",
+        )
+        time.sleep(0.8)
+        # 在播放页点击「播放」（若未自动开播）
+        eval_js(
+            port,
+            """(() => {
+              const btn = document.querySelector('button[aria-label="播放"]');
+              if (btn) btn.click();
+              return Boolean(btn);
+            })()""",
+        )
+
+        def count_ended_events():
+            txt = eval_js(port, "(async () => await window.__qingguReadDiagnostics())()") or ""
+            return txt.count("player.audio.ended")
+
+        ended_count = wait_until(
+            lambda: (n := count_ended_events()) if False else (count_ended_events() if count_ended_events() >= 24 else 0),
+            timeout_sec=90,
+            interval=1.5,
+            label="offline cross-chapter playback 24/24",
+        )
+        # 停止播放避免进入未缓存第 3 章发请求
+        eval_js(
+            port,
+            """(() => {
+              const btn = document.querySelector('button[aria-label="暂停"]');
+              if (btn) btn.click();
+              return Boolean(btn);
+            })()""",
+        )
+        time.sleep(0.5)
+        adb(adb_bin, serial, "shell", "cmd", "connectivity", "airplane-mode", "disable", check=True)
+        time.sleep(1.0)
+        stats_after_offline = mock_admin_call(args.mock_admin_url, args.mock_admin_token, "/__admin/stats")["stats"]
+        new_requests_during_offline = stats_after_offline["total"] - stats_before_offline["total"]
+
+        # 冷启动：绝不应弹出重复恢复提示弹窗
+        cold_restart_app(adb_bin, serial, port, wait_after_sec=4.0)
+        dup_modal = eval_js(port, "document.querySelector('div[role=\"dialog\"]')?.innerText || ''") or ""
+        record(
+            "M0_2C_offline_24_24_and_clean_cold_restart",
+            ended_count >= 24 and new_requests_during_offline == 0 and dup_modal == "",
+            {
+                "endedEvents": ended_count,
+                "newHttpRequestsDuringOffline": new_requests_during_offline,
+                "duplicateRecoveryModalAfterRestart": dup_modal[:120],
+            },
+        )
+
+        if args.m0_business_only:
+            diag_len = save_diag(port, out_dir / "diag-export.txt")
+            mem_diag = call_plugin(port, "MockTestFault", "getMemoryDiagnostics")
+            (out_dir / "native-memory-diag.json").write_text(json.dumps(mem_diag, ensure_ascii=False, indent=2), encoding="utf-8")
+            logcat = adb(adb_bin, serial, "logcat", "-d", "-v", "time").stdout
+            (out_dir / "logcat.txt").write_text(logcat, encoding="utf-8")
+            report["finishedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            report["diagChars"] = diag_len
+            report["hasChromiumIdbCorruptionInLogcat"] = "missing start of fragmented record" in logcat or "recovering from a corrupted" in logcat
+            report["allPassed"] = all(v["ok"] for v in report["scenarios"].values())
+            (out_dir / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"[build20-e2e] M0 BUSINESS CLOSURE COMPLETE: allPassed={report['allPassed']} diagChars={diag_len}")
+            return
 
     # 4) Partial chapter loss (delete 1 chapter out of 200) -> cold start -> detects partial_missing -> freezes -> restores cleanly
     eval_js(

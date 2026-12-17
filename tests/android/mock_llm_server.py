@@ -211,6 +211,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             req = {}
         kind = 'tts' if (isinstance(req, dict) and isinstance(req.get('audio'), dict)) else 'llm'
+        voice_sha = ''
+        tts_model = ''
+        tts_text_preview = ''
+        if kind == 'tts':
+            tts_model = str(req.get('model') or '')
+            voice_raw = str((req.get('audio') or {}).get('voice') or '')
+            voice_b64 = voice_raw.split(',', 1)[1] if voice_raw.startswith('data:') and ',' in voice_raw else voice_raw
+            if voice_b64:
+                voice_sha = hashlib.sha256(voice_b64.encode('utf-8')).hexdigest()
+            msgs = req.get('messages') or []
+            for m in msgs:
+                if isinstance(m, dict) and m.get('role') == 'assistant':
+                    tts_text_preview = str(m.get('content') or '')[:80]
+                    break
         marks = re.findall(r'QG([ABC])(\d{3})L(\d{2})', text)
         book_ids = sorted(set(m[0] for m in marks))
         chapter_ids = sorted(set(f'{m[0]}{m[1]}' for m in marks))
@@ -241,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
                      "bookIds": book_ids, "chapterIds": chapter_ids, "markerCount": len(marks),
                      "mixedBooks": mixed, "sig": sig,
                      "chapter": (marks[0][1] if marks else ''), "line": (marks[0][2] if marks else ''),
+                     "voiceSha256": voice_sha, "model": tts_model, "ttsTextPreview": tts_text_preview,
                      "cred": lab, "len": len(body), "status": None, "outcome": "pending",
                      "durMs": None, "active": {"llm": st["activeLLM"], "tts": st["activeTTS"]}}
             STATE["requests"].append(entry)

@@ -521,6 +521,46 @@ public class BackupStoreRobolectricTest {
         assertEquals(null, NativeBackupPlugin.extractOptionalLong(missing, "expectedRestoreEpoch"));
     }
 
+    @Test
+    public void pendingRestoreProtectsPreRestoreSnapshotAndBlocksBackgroundRotation() throws Exception {
+        // M0-3 原生契约：挂起 restore_generation 期间禁止覆写唯一 pre-restore.enc 且拦截后台提交与轮转
+        JSONObject m1 = writeSimpleGeneration(store, "book-1", "书一", "内容1", "audio-1");
+        store.commitGeneration(m1, 2);
+        JSONObject m2 = writeSimpleGeneration(store, "book-1", "书二", "内容2", "audio-2");
+        store.commitGeneration(m2, 2);
+
+        JSONObject origPre = writeSimpleGeneration(store, "book-orig", "原库", "原库正文", "audio-orig");
+        store.savePreRestoreSnapshot(origPre);
+        String origPreDigest = origPre.getString("contentDigest");
+
+        // 记录未解决的 pending(rollback_failed) 恢复记录
+        JSONObject extra = new JSONObject();
+        extra.put("phase", "rollback_failed");
+        extra.put("targetGeneration", 1);
+        store.recordOperation("op-restore-fail", "restore_generation", "1", extra);
+
+        // 1) 再次 savePreRestoreSnapshot 必须被拒绝，唯一原库快照保持不变
+        JSONObject overwritePre = writeSimpleGeneration(store, "book-bad", "坏快照", "坏正文", "audio-bad");
+        assertThrows(IOException.class, () -> store.savePreRestoreSnapshot(overwritePre));
+        assertEquals(origPreDigest, store.readPreRestoreSnapshot().getString("contentDigest"));
+
+        // 2) 挂起恢复期间后台提交必须被原生屏障拒绝，绝不轮转淘汰 v1/v2
+        JSONObject m3 = writeSimpleGeneration(store, "book-1", "书三", "内容3", "audio-3");
+        assertThrows(
+            BackupStore.RestoreBarrierException.class,
+            () -> store.commitGeneration(m3, 2, 2, store.getRestoreEpoch(), false)
+        );
+        assertEquals(2, store.listGenerations().getJSONArray("generations").length());
+        assertTrue(store.verifyGeneration(1).getBoolean("valid"));
+        assertTrue(store.verifyGeneration(2).getBoolean("valid"));
+
+        // 3) 结清被替代记录后，恢复正常提交
+        store.updateOperationStatus("op-restore-fail", "aborted", null, "superseded");
+        store.clearPreRestoreSnapshot();
+        JSONObject committed3 = store.commitGeneration(m3, 2, 2, store.getRestoreEpoch(), false);
+        assertEquals(3, committed3.getInt("generation"));
+    }
+
     // ---- helpers ----
 
     private JSONObject writeMultiBookGeneration(
