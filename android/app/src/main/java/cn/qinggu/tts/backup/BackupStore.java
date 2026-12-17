@@ -559,7 +559,7 @@ public final class BackupStore {
             ensureDirectories();
             checkKeystoreFault();
 
-            // P1-4：在统一原生锁内检查恢复屏障（恢复进行中或恢复纪元已推进均拒绝提交过期快照）
+            // P1-4：在统一原生锁内检查恢复屏障（恢复进行中、恢复纪元已推进或存在未解决的挂起恢复均拒绝提交）
             if (restoreInProgress.get()) {
                 long curEpoch = restoreEpoch.get();
                 recordDiag("backup.commit.rejected_restore_active", "epoch=" + curEpoch);
@@ -576,6 +576,17 @@ public final class BackupStore {
                     "expected=" + expectedRestoreEpoch + " actual=" + curEpoch
                 );
                 throw new RestoreBarrierException(false, expectedRestoreEpoch.longValue(), curEpoch);
+            }
+
+            OpLogReadResult opLogRes = readOpLogCheckedLocked();
+            if (hasPendingRestoreOperationLocked(opLogRes.opLog)) {
+                long curEpoch = restoreEpoch.get();
+                recordDiag("backup.commit.rejected_pending_restore", "epoch=" + curEpoch);
+                throw new RestoreBarrierException(
+                    true,
+                    expectedRestoreEpoch != null ? expectedRestoreEpoch.longValue() : curEpoch,
+                    curEpoch
+                );
             }
 
             // P2-1：以磁盘最高已分配世代号作为并发提交基线，避免坏世代导致持续 STALE_GENERATION 冲突
@@ -597,7 +608,6 @@ public final class BackupStore {
             verifyAllManifestChunksStrictLocked(manifest);
 
             // P1-1：原生层统一拦截历史书籍/克隆音色意外消失（覆盖前台、后台 AnnotationHost 与普通手动备份）
-            OpLogReadResult opLogRes = readOpLogCheckedLocked();
             if (!allowMissingOverride) {
                 enforceNoUnexpectedDataLossLocked(manifest, opLogRes);
             }
@@ -625,7 +635,11 @@ public final class BackupStore {
             }
 
             ScanResult scan = scanManifestsLocked();
-            pruneOldGenerationsAndGarbageCollectLocked(scan, keep, opLogRes.corrupt);
+            pruneOldGenerationsAndGarbageCollectLocked(
+                scan,
+                keep,
+                opLogRes.corrupt || hasPendingRestoreOperationLocked(opLogRes.opLog)
+            );
             ScanResult afterPrune = scanManifestsLocked();
             int highestAllocated = computeHighestAllocatedGenerationLocked();
             writeIndexLocked(afterPrune.recoverableMetaEntries, highestAllocated);
@@ -1262,6 +1276,27 @@ public final class BackupStore {
         synchronized (ioLock) {
             ensureDirectories();
             checkKeystoreFault();
+            // M0-3：存在已保存快照/写入中/回滚失败的未解决恢复操作且已有合法原库快照时，禁止覆写唯一原库快照
+            if (preRestoreFile.exists() && preRestoreFile.isFile()) {
+                OpLogReadResult opLogRes = readOpLogCheckedLocked();
+                if (hasActivePreRestoreOwnerLocked(opLogRes.opLog)) {
+                    boolean existingValid = false;
+                    try {
+                        byte[] plain = decryptChecked(readAllBytes(preRestoreFile));
+                        JSONObject existing = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                        BackupManifest.validate(existing);
+                        existingValid = true;
+                    } catch (BackupCrypto.KeystoreUnavailableException e) {
+                        throw e;
+                    } catch (Exception ignored) {
+                        existingValid = false;
+                    }
+                    if (existingValid) {
+                        recordDiag("backup.pre_restore.protected_existing", "pending_restore_present");
+                        throw new IOException("存在未解决的恢复操作，拒绝覆盖唯一原库恢复前快照");
+                    }
+                }
+            }
             JSONObject manifest = new JSONObject(manifestInput.toString());
             manifest.put("schemaVersion", BackupManifest.SCHEMA_VERSION);
             if (manifest.optLong("createdAt", 0L) <= 0L) {
@@ -1349,6 +1384,42 @@ public final class BackupStore {
             }
             return new OpLogReadResult(fresh, true);
         }
+    }
+
+    private static boolean hasPendingRestoreOperationLocked(@NonNull JSONObject opLog) {
+        JSONArray ops = opLog.optJSONArray("operations");
+        if (ops == null) return false;
+        for (int i = 0; i < ops.length(); i++) {
+            JSONObject item = ops.optJSONObject(i);
+            if (
+                item != null &&
+                "restore_generation".equals(item.optString("type", "")) &&
+                "pending".equals(item.optString("status", ""))
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 仅当挂起恢复已越过 prepared 阶段（拥有有效 pre-restore.enc）时，才禁止新 savePreRestoreSnapshot 覆写 */
+    private static boolean hasActivePreRestoreOwnerLocked(@NonNull JSONObject opLog) {
+        JSONArray ops = opLog.optJSONArray("operations");
+        if (ops == null) return false;
+        for (int i = 0; i < ops.length(); i++) {
+            JSONObject item = ops.optJSONObject(i);
+            if (
+                item != null &&
+                "restore_generation".equals(item.optString("type", "")) &&
+                "pending".equals(item.optString("status", ""))
+            ) {
+                String phase = item.optString("phase", "");
+                if (!"prepared".equals(phase)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private JSONObject readOpLogLocked() throws IOException {

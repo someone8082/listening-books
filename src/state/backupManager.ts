@@ -1283,10 +1283,35 @@ export async function restoreFromBackupGeneration(
       setDbWritesBlocked(true);
       await waitForInFlightDbWrites();
 
-      // 3) 检查当前库状态并按严格分级处理恢复前快照（P1-2）
+      // 3) 检查当前库状态、未解决的历史恢复记录与唯一原库恢复前快照（P1-2 + M0-3）
+      const existingOpLog = await bridge.getOperationLog().catch(() => ({
+        emptyLibraryIntent: false,
+        operations: [] as BackupOperationRecord[],
+      }));
+      const unresolvedPriorRestores = existingOpLog.operations.filter(
+        (op) => op.type === 'restore_generation' && op.status === 'pending',
+      );
+      let preservedExistingPreRestore: BackupGenerationManifest | null = null;
+      if (unresolvedPriorRestores.length > 0) {
+        try {
+          const existingPre = await bridge.readPreRestoreSnapshot();
+          if (existingPre) {
+            await loadAndVerifyManifestSnapshot(bridge, existingPre, { allowPartial: true });
+            preservedExistingPreRestore = existingPre;
+          }
+        } catch {
+          preservedExistingPreRestore = null;
+        }
+      }
+
       const currentIntegrity = await inspectDatabaseIntegrity();
       let previousDigest: string | undefined;
-      if (currentIntegrity.status === 'healthy' || currentIntegrity.status === 'partial_missing') {
+      if (preservedExistingPreRestore) {
+        // M0-3：旧恢复操作尚未解决且原库恢复前快照完整存在时，沿用最初原库摘要，绝不覆盖唯一原库快照
+        previousDigest =
+          unresolvedPriorRestores.find((o) => o.previousDigest)?.previousDigest ??
+          preservedExistingPreRestore.contentDigest;
+      } else if (currentIntegrity.status === 'healthy' || currentIntegrity.status === 'partial_missing') {
         try {
           const currentSnap = await exportBackupDbSnapshot();
           previousDigest = await computeSnapshotContentDigest(currentSnap);
@@ -1298,7 +1323,7 @@ export async function restoreFromBackupGeneration(
       // 4) 持久化恢复事务：prepared 阶段（P1-3 + D08-34 记录合法目标书目与音色集合）
       opId = makeOpId('restore');
       await bridge.recordOperation(opId, 'restore_generation', String(targetGen), {
-        phase: 'prepared',
+        phase: preservedExistingPreRestore ? 'snapshot_saved' : 'prepared',
         targetGeneration: targetGen,
         targetDigest,
         targetBookIds: targetSnapshot.books.map((b) => b.id),
@@ -1306,7 +1331,13 @@ export async function restoreFromBackupGeneration(
         ...(previousDigest ? { previousDigest } : {}),
       });
 
-      if (currentIntegrity.status === 'healthy') {
+      if (preservedExistingPreRestore) {
+        preRestoreSaved = true;
+        logDiag('info', 'backup.pre_restore.preserved_existing', {
+          priorPendingCount: unresolvedPriorRestores.length,
+          generation: targetGen,
+        });
+      } else if (currentIntegrity.status === 'healthy') {
         // 健康且有有效数据：必须成功保存并校验恢复前快照（含全部分片），否则立即中止恢复！
         try {
           const pre = await buildManifestFromCurrentDb(bridge, 'pre-restore', captureDirtyBatch(true));
@@ -1469,13 +1500,20 @@ export async function restoreFromBackupGeneration(
         throw new Error(combinedMsg);
       }
 
-      // 6) 提交确认并解除冻结、重载前端状态
+      // 6) 提交确认、结清所有被替代的旧挂起恢复记录并解除冻结、重载前端状态（M0-3）
       await bridge.updateOperationStatus(
         opId,
         'committed',
         targetSnapshot.books.length === 0 && targetSnapshot.clonedVoices.length === 0,
         'committed',
       );
+      for (const prior of unresolvedPriorRestores) {
+        if (prior.opId !== opId) {
+          await bridge
+            .updateOperationStatus(prior.opId, 'aborted', undefined, 'superseded')
+            .catch(() => {});
+        }
+      }
       if (preRestoreSaved) {
         await bridge.clearPreRestoreSnapshot().catch(() => {});
       }

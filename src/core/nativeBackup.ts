@@ -78,6 +78,7 @@ export type RestorePhase =
   | 'committed'
   | 'rolled_back'
   | 'rollback_failed'
+  | 'superseded'
   | 'aborted';
 
 export interface BackupOperationExtra {
@@ -705,6 +706,14 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     return total;
   };
 
+  const hasPendingRestoreOp = (): boolean =>
+    opLog.operations.some((o) => o.type === 'restore_generation' && o.status === 'pending');
+
+  const hasActivePreRestoreOwner = (): boolean =>
+    opLog.operations.some(
+      (o) => o.type === 'restore_generation' && o.status === 'pending' && o.phase !== 'prepared',
+    );
+
   const computeHighestAllocatedGen = (): number => {
     let highest = maxGen;
     for (const g of manifests.keys()) {
@@ -935,6 +944,11 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
           `备份计算期间已完成数据恢复（期望 epoch=${opts.expectedRestoreEpoch}，当前 epoch=${restoreEpoch}），已丢弃过期快照`,
         );
       }
+      // M0-3：存在未解决的挂起恢复操作时，拒绝后台/自动提交，防止轮转掉可恢复版本
+      if (hasPendingRestoreOp()) {
+        diagEvents.push({ at: Date.now(), event: 'backup.commit.rejected_pending_restore', detail: `epoch=${restoreEpoch}` });
+        throw new RestoreBarrierError('存在未解决的恢复失败记录，已拦截备份提交并禁止轮转可恢复版本');
+      }
 
       // P2-1：以磁盘最高已分配世代号作为并发提交基线
       const currentAllocated = computeHighestAllocatedGen();
@@ -979,9 +993,9 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
         else if (manifest.emptyLibraryIntent) opLog.emptyLibraryIntent = true;
       }
 
-      // 仅按「完整可恢复版本」计数，确保至少保留 keep (>=2) 个真正可恢复版本；日志损坏时暂停 GC
+      // 仅按「完整可恢复版本」计数，确保至少保留 keep (>=2) 个真正可恢复版本；日志损坏或存在挂起恢复时暂停 GC
       const scanned = await scanManifests();
-      if (!faults.corruptOpLog && scanned.recoverable.length > keep) {
+      if (!faults.corruptOpLog && !hasPendingRestoreOp() && scanned.recoverable.length > keep) {
         for (const old of scanned.recoverable.slice(keep)) {
           if (old.generation) manifests.delete(old.generation);
         }
@@ -1114,6 +1128,21 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       if (faults.failPreRestoreSnapshot) {
         lastError = '模拟恢复前快照保存失败';
         throw new Error(lastError);
+      }
+      // M0-3：存在已越过 prepared 阶段的未解决恢复操作且已有合法原库快照时，禁止覆写唯一原库快照
+      if (preRestoreCipher && hasActivePreRestoreOwner()) {
+        let existingValid = false;
+        try {
+          const existing = JSON.parse(await decrypt(preRestoreCipher)) as BackupGenerationManifest;
+          existingValid = Boolean(existing?.schemaVersion === 1 && existing?.summary);
+        } catch (err) {
+          if (faults.keystoreUnavailable) throw err;
+          existingValid = false;
+        }
+        if (existingValid) {
+          diagEvents.push({ at: Date.now(), event: 'backup.pre_restore.protected_existing', detail: 'pending_restore_present' });
+          throw new Error('存在未解决的恢复操作，拒绝覆盖唯一原库恢复前快照');
+        }
       }
       const ok = await checkManifestChunksRecoverable(manifest);
       if (!ok) {
