@@ -406,6 +406,19 @@ function parseLineIndex(raw: unknown): number {
   return Number.NaN;
 }
 
+/** 归属不明或占位说话人标签，统一规整回「旁白」，禁止生成伪角色 */
+const UNKNOWN_SPEAKER_LABELS = new Set([
+  'unknown',
+  '未知',
+  '未知角色',
+  '未知人物',
+  '未知说话人',
+  '不明',
+  '不详',
+  '无法确认',
+  '无明确说话人',
+]);
+
 /** 校验并规整 LLM 标注：越界行号丢弃、未知名/空说话人回退旁白、去除非字符串 tag/hint */
 export function normalizeAnnotation(
   raw: unknown,
@@ -452,7 +465,7 @@ export function normalizeAnnotation(
               ? l.role
               : '';
       let speaker = rawSpeaker.trim();
-      if (!speaker || speaker === 'unknown' || speaker === '未知') speaker = '旁白';
+      if (!speaker || UNKNOWN_SPEAKER_LABELS.has(speaker.toLowerCase())) speaker = '旁白';
       // 未知角色名也接受（可能是新角色）；但保留「旁白」语义
       const line: AnnotatedLine = { i, speaker };
       if (typeof l.tag === 'string' && l.tag.trim()) line.tag = l.tag.trim();
@@ -553,6 +566,7 @@ export function buildAnnotationMessages(input: {
     content:
       '你是有声书剧本标注助手。只能返回单个合法 JSON 对象，绝不输出思考过程、Markdown 解释或回吐原文。' +
       '未知归属对白一律标为「旁白」，宁可归旁白也不要乱猜。' +
+      '同姓不同人物（如父子、兄妹或同姓配角）不得合并为同一角色；仅在上下文确凿指代同一人时写入 aliases。' +
       '纯标点/纯拟声句（如「……」「？」）标 skip=true。' +
       (input.strictJsonReminder
         ? input.detailedDirecting
