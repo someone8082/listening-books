@@ -1,0 +1,1036 @@
+package cn.qinggu.tts.backup;
+
+import android.content.Context;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Android 原生加密分片自动备份存储引擎（位于 context.getFilesDir()/backup/）。
+ *
+ * 设计保障：
+ * - 独立于 Chromium WebView/IndexedDB 目录，受 allowBackup=false 保护；
+ * - 默认强制 Android Keystore + AES-256-GCM 加密，临时文件与最终文件均不落明文；
+ * - 不可变世代文件（gen-NNNNNN.enc）：写 .tmp → fsync → 回读解密+校验 → 原子 rename → 更新 index.enc → 滞后清理；
+ * - 至少保留最近 2 个有效历史版本；恢复前快照写入独立 recovery/pre-restore.enc，不挤占正式版本；
+ * - index.enc 损坏或缺失时自动扫描 manifests/gen-*.enc 重建有效世代列表；
+ * - 原生加密操作意图日志（operations/op-log.enc）追踪删书/清库/删音色/恢复的 pending → committed 状态；
+ * - 进程级 restoreInProgress + restoreEpoch 屏障，跨主 WebView 与后台 AI 解析 WebView 共享。
+ */
+public final class BackupStore {
+
+    public static final String DIR_NAME = "backup";
+    public static final int MIN_RETAINED_GENERATIONS = 2;
+    public static final long DEFAULT_MIN_FREE_BYTES = 5L * 1024L * 1024L;
+    private static final int MAX_DIAG_EVENTS = 40;
+    private static final int MAX_OP_LOG_ENTRIES = 64;
+    private static final Pattern GEN_FILE_PATTERN = Pattern.compile("^gen-(\\d{6})\\.enc$");
+
+    /** 仅允许由 mockTest 构建变体或单元测试注册的故障钩子（main 默认 null，零开销） */
+    public interface FaultHooks {
+        boolean shouldFailKeystore();
+
+        boolean shouldFailDiskSpace();
+
+        boolean consumeWriteCrash();
+    }
+
+    /** 磁盘空间不足异常 */
+    public static final class InsufficientSpaceException extends IOException {
+        public final long availableBytes;
+        public final long requiredBytes;
+
+        public InsufficientSpaceException(long availableBytes, long requiredBytes) {
+            super(
+                "本地剩余存储空间不足（可用 " +
+                availableBytes +
+                " 字节，至少需要 " +
+                requiredBytes +
+                " 字节），已保留原有有效备份"
+            );
+            this.availableBytes = availableBytes;
+            this.requiredBytes = requiredBytes;
+        }
+    }
+
+    private static volatile BackupStore instance;
+    private static volatile FaultHooks faultHooks;
+
+    public static void setFaultHooks(@Nullable FaultHooks hooks) {
+        faultHooks = hooks;
+    }
+
+    static void resetSingletonForTest() {
+        synchronized (BackupStore.class) {
+            instance = null;
+            faultHooks = null;
+        }
+    }
+
+    public static BackupStore getInstance(@NonNull Context context) {
+        if (instance == null) {
+            synchronized (BackupStore.class) {
+                if (instance == null) {
+                    instance = new BackupStore(
+                        new File(context.getApplicationContext().getFilesDir(), DIR_NAME),
+                        new BackupCrypto(),
+                        DEFAULT_MIN_FREE_BYTES
+                    );
+                }
+            }
+        }
+        return instance;
+    }
+
+    /** 仅用于测试：允许自定义目录、加密提供者与最小空间阈值 */
+    static BackupStore createForTest(
+        @NonNull File rootDir,
+        @NonNull BackupCrypto crypto,
+        long minFreeBytes
+    ) {
+        return new BackupStore(rootDir, crypto, minFreeBytes);
+    }
+
+    private final File rootDir;
+    private final File manifestsDir;
+    private final File indexFile;
+    private final File booksDir;
+    private final File voicesDir;
+    private final File progressDir;
+    private final File operationsDir;
+    private final File opLogFile;
+    private final File recoveryDir;
+    private final File preRestoreFile;
+
+    private final BackupCrypto crypto;
+    private final long minFreeBytes;
+    private final Object ioLock = new Object();
+    private final Object diagLock = new Object();
+    private final List<JSONObject> diagRing = new ArrayList<>();
+
+    private final AtomicBoolean restoreInProgress = new AtomicBoolean(false);
+    private final AtomicLong restoreEpoch = new AtomicLong(0L);
+    private volatile String lastError = null;
+
+    private BackupStore(@NonNull File rootDir, @NonNull BackupCrypto crypto, long minFreeBytes) {
+        this.rootDir = rootDir;
+        this.manifestsDir = new File(rootDir, "manifests");
+        this.indexFile = new File(manifestsDir, "index.enc");
+        this.booksDir = new File(rootDir, "books");
+        this.voicesDir = new File(rootDir, "voices");
+        this.progressDir = new File(rootDir, "progress");
+        this.operationsDir = new File(rootDir, "operations");
+        this.opLogFile = new File(operationsDir, "op-log.enc");
+        this.recoveryDir = new File(rootDir, "recovery");
+        this.preRestoreFile = new File(recoveryDir, "pre-restore.enc");
+        this.crypto = crypto;
+        this.minFreeBytes = Math.max(0L, minFreeBytes);
+        ensureDirectories();
+    }
+
+    public File getRootDir() {
+        return rootDir;
+    }
+
+    private void ensureDirectories() {
+        for (File dir : new File[] {
+            rootDir,
+            manifestsDir,
+            booksDir,
+            voicesDir,
+            progressDir,
+            operationsDir,
+            recoveryDir,
+        }) {
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+        }
+    }
+
+    private void recordDiag(@NonNull String event, @Nullable String detail) {
+        synchronized (diagLock) {
+            try {
+                JSONObject item = new JSONObject();
+                item.put("at", System.currentTimeMillis());
+                item.put("event", event);
+                if (detail != null && !detail.isEmpty()) {
+                    item.put("detail", detail.length() > 240 ? detail.substring(0, 240) : detail);
+                }
+                diagRing.add(item);
+                while (diagRing.size() > MAX_DIAG_EVENTS) {
+                    diagRing.remove(0);
+                }
+            } catch (JSONException ignored) {
+                // 构造常量键 JSON 不会失败
+            }
+        }
+    }
+
+    @NonNull
+    public JSONArray getDiagnosticsEvents() {
+        synchronized (diagLock) {
+            JSONArray arr = new JSONArray();
+            for (JSONObject item : diagRing) {
+                arr.put(item);
+            }
+            return arr;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 进程级恢复写保护屏障（主 WebView 与后台 AI WebView 共享）
+    // -----------------------------------------------------------------------
+
+    public long beginRestore() {
+        restoreInProgress.set(true);
+        long epoch = restoreEpoch.incrementAndGet();
+        recordDiag("backup.restore.guard_acquired", "epoch=" + epoch);
+        return epoch;
+    }
+
+    public void endRestore() {
+        restoreInProgress.set(false);
+        recordDiag("backup.restore.guard_released", "epoch=" + restoreEpoch.get());
+    }
+
+    public boolean isRestoreInProgress() {
+        return restoreInProgress.get();
+    }
+
+    public long getRestoreEpoch() {
+        return restoreEpoch.get();
+    }
+
+    // -----------------------------------------------------------------------
+    // 安全加解密与故障钩子检查
+    // -----------------------------------------------------------------------
+
+    private void checkKeystoreFault() throws BackupCrypto.KeystoreUnavailableException {
+        FaultHooks hooks = faultHooks;
+        if (hooks != null && hooks.shouldFailKeystore()) {
+            String msg = "Keystore 不可用（故障注入或硬件密钥异常），已保留现有历史备份";
+            lastError = msg;
+            recordDiag("backup.keystore_unavailable", "fault_injected");
+            throw new BackupCrypto.KeystoreUnavailableException(msg);
+        }
+    }
+
+    private void checkDiskSpace(long extraBytes) throws InsufficientSpaceException {
+        ensureDirectories();
+        long required = minFreeBytes + Math.max(0L, extraBytes);
+        FaultHooks hooks = faultHooks;
+        if (hooks != null && hooks.shouldFailDiskSpace()) {
+            InsufficientSpaceException ex = new InsufficientSpaceException(0L, required);
+            lastError = ex.getMessage();
+            recordDiag("backup.disk_space_low", "fault_injected");
+            throw ex;
+        }
+        long usable = rootDir.getUsableSpace();
+        if (usable < required) {
+            InsufficientSpaceException ex = new InsufficientSpaceException(usable, required);
+            lastError = ex.getMessage();
+            recordDiag("backup.disk_space_low", "usable=" + usable + " required=" + required);
+            throw ex;
+        }
+    }
+
+    private byte[] encryptChecked(byte[] plaintext) throws IOException {
+        checkKeystoreFault();
+        try {
+            return crypto.encrypt(plaintext);
+        } catch (BackupCrypto.KeystoreUnavailableException e) {
+            lastError = e.getMessage();
+            recordDiag("backup.keystore_unavailable", e.getMessage());
+            throw e;
+        }
+    }
+
+    private byte[] decryptChecked(byte[] encoded) throws IOException {
+        checkKeystoreFault();
+        try {
+            return crypto.decrypt(encoded);
+        } catch (BackupCrypto.KeystoreUnavailableException e) {
+            lastError = e.getMessage();
+            recordDiag("backup.keystore_unavailable", e.getMessage());
+            throw e;
+        }
+    }
+
+    private File resolveCategoryDir(@NonNull String category) throws IOException {
+        switch (category) {
+            case "books":
+                return booksDir;
+            case "voices":
+                return voicesDir;
+            case "progress":
+                return progressDir;
+            default:
+                throw new IOException("非法备份分片目录: " + category);
+        }
+    }
+
+    private File resolveChunkFile(@NonNull String category, @NonNull String key) throws IOException {
+        if (!BackupManifest.isSafeChunkKey(key)) {
+            throw new IOException("非法分片键: " + key);
+        }
+        File base = resolveCategoryDir(category);
+        File target = new File(base, key + ".enc");
+        String baseCanonical = base.getCanonicalPath();
+        String targetCanonical = target.getCanonicalPath();
+        if (!targetCanonical.startsWith(baseCanonical + File.separator)) {
+            throw new IOException("分片路径越界: " + key);
+        }
+        return target;
+    }
+
+    /**
+     * 加密写入、fsync、回读解密验证并原子发布文件。
+     * 任何步骤失败均清理 .tmp，绝不覆盖或破坏既有正式文件，且磁盘上绝不落明文。
+     */
+    private void writeEncryptedVerifiedAtomic(
+        @NonNull File target,
+        @NonNull byte[] plaintext,
+        @NonNull String expectedSha256
+    ) throws IOException {
+        checkDiskSpace(plaintext.length + 1024L);
+        byte[] ciphertext = encryptChecked(plaintext);
+
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(target.getPath() + ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(ciphertext);
+                fos.flush();
+                fos.getFD().sync();
+            }
+            FaultHooks hooks = faultHooks;
+            if (hooks != null && hooks.consumeWriteCrash()) {
+                throw new IOException("模拟写入期间进程中断");
+            }
+            // 回读并解密验证明文 SHA-256，确保落盘密文完整可读
+            byte[] readBackCipher = readAllBytes(tmp);
+            byte[] readBackPlain = decryptChecked(readBackCipher);
+            String actualSha = BackupCrypto.sha256Hex(readBackPlain);
+            if (!expectedSha256.equals(actualSha)) {
+                throw new IOException("写后回读校验失败：SHA-256 不一致");
+            }
+            if (!tmp.renameTo(target)) {
+                throw new IOException("原子发布失败（已保留旧文件）: " + target.getName());
+            }
+        } catch (IOException | RuntimeException e) {
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            if (e instanceof IOException) {
+                throw (IOException) e;
+            }
+            throw new IOException("加密文件写入失败", e);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 分片读写（内容寻址加密去重）
+    // -----------------------------------------------------------------------
+
+    @NonNull
+    public String putChunk(
+        @NonNull String category,
+        @NonNull String key,
+        @NonNull byte[] plaintext,
+        @Nullable String expectedSha256
+    ) throws IOException {
+        String actualSha = BackupCrypto.sha256Hex(plaintext);
+        if (expectedSha256 != null && !expectedSha256.isEmpty() && !expectedSha256.equals(actualSha)) {
+            throw new IOException("分片写入前 SHA-256 校验失败: " + category + "/" + key);
+        }
+        synchronized (ioLock) {
+            ensureDirectories();
+            File target = resolveChunkFile(category, key);
+            // 内容寻址分片若已存在且完整可解密匹配摘要，直接复用避免重复加密写盘
+            if (target.exists() && target.isFile()) {
+                try {
+                    byte[] existingPlain = decryptChecked(readAllBytes(target));
+                    if (actualSha.equals(BackupCrypto.sha256Hex(existingPlain))) {
+                        return actualSha;
+                    }
+                } catch (BackupCrypto.KeystoreUnavailableException e) {
+                    throw e;
+                } catch (IOException ignored) {
+                    // 既有坏分片允许由新验证密文原子替换
+                }
+            }
+            writeEncryptedVerifiedAtomic(target, plaintext, actualSha);
+            return actualSha;
+        }
+    }
+
+    @NonNull
+    public List<String> hasChunks(@NonNull String category, @NonNull List<String> keys) throws IOException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            List<String> existing = new ArrayList<>();
+            for (String key : keys) {
+                if (!BackupManifest.isSafeChunkKey(key)) {
+                    continue;
+                }
+                File f = resolveChunkFile(category, key);
+                if (f.exists() && f.isFile() && f.length() > BackupCrypto.HEADER_BYTES + 16) {
+                    existing.add(key);
+                }
+            }
+            return existing;
+        }
+    }
+
+    @NonNull
+    public byte[] readChunk(@NonNull String category, @NonNull String key) throws IOException {
+        synchronized (ioLock) {
+            File target = resolveChunkFile(category, key);
+            if (!target.exists() || !target.isFile()) {
+                throw new IOException("备份分片不存在: " + category + "/" + key);
+            }
+            return decryptChecked(readAllBytes(target));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 不可变世代提交、索引重建、校验与清理
+    // -----------------------------------------------------------------------
+
+    private File generationFile(int generation) {
+        return new File(manifestsDir, String.format(Locale.US, "gen-%06d.enc", generation));
+    }
+
+    @NonNull
+    public JSONObject commitGeneration(@NonNull JSONObject manifestInput, int retainCount)
+        throws IOException, JSONException {
+        int keep = Math.max(MIN_RETAINED_GENERATIONS, retainCount);
+        synchronized (ioLock) {
+            ensureDirectories();
+            checkKeystoreFault();
+            // 先校验所有引用分片存在且可解密匹配 SHA-256，不通过绝不创建新世代
+            JSONObject manifest = new JSONObject(manifestInput.toString());
+            int nextGen = computeNextGenerationLocked();
+            manifest.put("schemaVersion", BackupManifest.SCHEMA_VERSION);
+            manifest.put("generation", nextGen);
+            if (manifest.optLong("createdAt", 0L) <= 0L) {
+                manifest.put("createdAt", System.currentTimeMillis());
+            }
+            BackupManifest.validate(manifest);
+
+            List<BackupManifest.ChunkRef> refs = BackupManifest.collectChunkRefs(manifest);
+            for (BackupManifest.ChunkRef ref : refs) {
+                File chunkFile = resolveChunkFile(ref.category, ref.key);
+                if (!chunkFile.exists() || !chunkFile.isFile()) {
+                    throw new IOException("缺少清单引用的分片: " + ref.canonicalId());
+                }
+                byte[] plain = decryptChecked(readAllBytes(chunkFile));
+                String sha = BackupCrypto.sha256Hex(plain);
+                if (!ref.sha256.equals(sha)) {
+                    throw new IOException("分片摘要不匹配: " + ref.canonicalId());
+                }
+            }
+
+            byte[] manifestBytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
+            String manifestSha = BackupCrypto.sha256Hex(manifestBytes);
+            File targetFile = generationFile(nextGen);
+            writeEncryptedVerifiedAtomic(targetFile, manifestBytes, manifestSha);
+
+            // 新世代原子落盘后，扫描并更新加密索引，再清理超出保留数的旧世代与孤儿分片
+            ScanResult scan = scanManifestsLocked();
+            pruneOldGenerationsAndGarbageCollectLocked(scan, keep);
+            ScanResult afterPrune = scanManifestsLocked();
+            writeIndexLocked(afterPrune.validMetaEntries);
+
+            lastError = null;
+            recordDiag(
+                "backup.generation_committed",
+                "gen=" + nextGen + " books=" + manifest.getJSONObject("summary").optInt("bookCount")
+            );
+            return BackupManifest.toMetaEntry(manifest);
+        }
+    }
+
+    private int computeNextGenerationLocked() {
+        int maxGen = 0;
+        File[] files = manifestsDir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                Matcher m = GEN_FILE_PATTERN.matcher(f.getName());
+                if (m.matches()) {
+                    try {
+                        int g = Integer.parseInt(m.group(1));
+                        if (g > maxGen) maxGen = g;
+                    } catch (NumberFormatException ignored) {
+                        // ignore
+                    }
+                }
+            }
+        }
+        return maxGen + 1;
+    }
+
+    private static final class ScanResult {
+        final List<JSONObject> validMetaEntries = new ArrayList<>();
+        final List<JSONObject> validManifests = new ArrayList<>();
+        final List<Integer> validGenerations = new ArrayList<>();
+        int corruptCount = 0;
+    }
+
+    private ScanResult scanManifestsLocked() throws BackupCrypto.KeystoreUnavailableException {
+        ScanResult result = new ScanResult();
+        File[] files = manifestsDir.listFiles();
+        if (files == null) {
+            return result;
+        }
+        List<File> genFiles = new ArrayList<>();
+        for (File f : files) {
+            if (f.isFile() && GEN_FILE_PATTERN.matcher(f.getName()).matches()) {
+                genFiles.add(f);
+            }
+        }
+        Collections.sort(genFiles, (a, b) -> b.getName().compareTo(a.getName()));
+
+        for (File f : genFiles) {
+            try {
+                byte[] plain = decryptChecked(readAllBytes(f));
+                JSONObject manifest = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                BackupManifest.validate(manifest);
+                int gen = manifest.optInt("generation", -1);
+                if (gen <= 0) {
+                    result.corruptCount += 1;
+                    continue;
+                }
+                result.validGenerations.add(gen);
+                result.validManifests.add(manifest);
+                result.validMetaEntries.add(BackupManifest.toMetaEntry(manifest));
+            } catch (BackupCrypto.KeystoreUnavailableException e) {
+                throw e;
+            } catch (Exception e) {
+                result.corruptCount += 1;
+                recordDiag("backup.manifest_corrupt", f.getName());
+            }
+        }
+        return result;
+    }
+
+    private void writeIndexLocked(@NonNull List<JSONObject> metaEntries) throws IOException {
+        try {
+            JSONObject indexObj = new JSONObject();
+            indexObj.put("schemaVersion", BackupManifest.SCHEMA_VERSION);
+            indexObj.put("updatedAt", System.currentTimeMillis());
+            JSONArray arr = new JSONArray();
+            for (JSONObject entry : metaEntries) {
+                arr.put(entry);
+            }
+            indexObj.put("generations", arr);
+            byte[] bytes = indexObj.toString().getBytes(StandardCharsets.UTF_8);
+            writeEncryptedVerifiedAtomic(indexFile, bytes, BackupCrypto.sha256Hex(bytes));
+        } catch (JSONException e) {
+            throw new IOException("序列化备份索引失败", e);
+        }
+    }
+
+    private void pruneOldGenerationsAndGarbageCollectLocked(@NonNull ScanResult scan, int retainCount) {
+        if (scan.validGenerations.size() > retainCount) {
+            for (int i = retainCount; i < scan.validGenerations.size(); i++) {
+                int oldGen = scan.validGenerations.get(i);
+                File oldFile = generationFile(oldGen);
+                if (oldFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    oldFile.delete();
+                }
+            }
+        }
+
+        // 收集所有保留世代 + 独立恢复前快照引用的可达分片集合，只有完全不可达的分片才允许清理
+        Set<String> reachable = new HashSet<>();
+        int limit = Math.min(retainCount, scan.validManifests.size());
+        for (int i = 0; i < limit; i++) {
+            for (BackupManifest.ChunkRef ref : BackupManifest.collectChunkRefs(scan.validManifests.get(i))) {
+                reachable.add(ref.canonicalId());
+            }
+        }
+        if (preRestoreFile.exists() && preRestoreFile.isFile()) {
+            try {
+                byte[] plain = decryptChecked(readAllBytes(preRestoreFile));
+                JSONObject preManifest = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                for (BackupManifest.ChunkRef ref : BackupManifest.collectChunkRefs(preManifest)) {
+                    reachable.add(ref.canonicalId());
+                }
+            } catch (Exception ignored) {
+                // 恢复前快照无法解析时跳过 GC，绝不误删可能被其引用的分片
+                return;
+            }
+        }
+
+        gcCategoryDirLocked("books", booksDir, reachable);
+        gcCategoryDirLocked("voices", voicesDir, reachable);
+        gcCategoryDirLocked("progress", progressDir, reachable);
+    }
+
+    private void gcCategoryDirLocked(@NonNull String category, @NonNull File dir, @NonNull Set<String> reachable) {
+        gcWalkLocked(category, dir, "", reachable);
+    }
+
+    private void gcWalkLocked(
+        @NonNull String category,
+        @NonNull File current,
+        @NonNull String relPrefix,
+        @NonNull Set<String> reachable
+    ) {
+        File[] children = current.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            String name = child.getName();
+            if (child.isDirectory()) {
+                String nextPrefix = relPrefix.isEmpty() ? name : relPrefix + "/" + name;
+                gcWalkLocked(category, child, nextPrefix, reachable);
+                File[] remaining = child.listFiles();
+                if (remaining != null && remaining.length == 0) {
+                    //noinspection ResultOfMethodCallIgnored
+                    child.delete();
+                }
+            } else if (name.endsWith(".enc")) {
+                String keyWithoutExt = name.substring(0, name.length() - 4);
+                String relKey = relPrefix.isEmpty() ? keyWithoutExt : relPrefix + "/" + keyWithoutExt;
+                String canonical = category + "/" + relKey;
+                if (!reachable.contains(canonical)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    child.delete();
+                }
+            } else if (name.endsWith(".tmp")) {
+                // 清理遗留临时文件
+                //noinspection ResultOfMethodCallIgnored
+                child.delete();
+            }
+        }
+    }
+
+    /** 列出有效历史世代（若 index.enc 损坏或缺失，自动扫描 gen-*.enc 重建） */
+    @NonNull
+    public JSONObject listGenerations() throws IOException, JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            checkKeystoreFault();
+            boolean rescanned = false;
+            List<JSONObject> entries = null;
+            int corruptCount = 0;
+
+            if (indexFile.exists() && indexFile.isFile()) {
+                try {
+                    byte[] plain = decryptChecked(readAllBytes(indexFile));
+                    JSONObject idx = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                    JSONArray gens = idx.optJSONArray("generations");
+                    if (gens != null) {
+                        List<JSONObject> candidate = new ArrayList<>();
+                        boolean consistent = true;
+                        for (int i = 0; i < gens.length(); i++) {
+                            JSONObject item = gens.optJSONObject(i);
+                            if (item == null || item.optInt("generation", 0) <= 0) {
+                                consistent = false;
+                                break;
+                            }
+                            File gf = generationFile(item.optInt("generation", 0));
+                            if (!gf.exists() || !gf.isFile()) {
+                                consistent = false;
+                                break;
+                            }
+                            candidate.add(item);
+                        }
+                        // 如果磁盘上存在 index 未记录的 gen-*.enc（例如写 index 前崩溃），触发扫描
+                        int diskGenCount = countDiskGenerationFilesLocked();
+                        if (consistent && diskGenCount == candidate.size()) {
+                            entries = candidate;
+                        }
+                    }
+                } catch (BackupCrypto.KeystoreUnavailableException e) {
+                    throw e;
+                } catch (Exception e) {
+                    recordDiag("backup.index_corrupt", e.getMessage());
+                }
+            }
+
+            if (entries == null) {
+                rescanned = true;
+                ScanResult scan = scanManifestsLocked();
+                entries = scan.validMetaEntries;
+                corruptCount = scan.corruptCount;
+                recordDiag("backup.index_rescanned", "valid=" + entries.size() + " corrupt=" + corruptCount);
+                if (!entries.isEmpty()) {
+                    try {
+                        writeIndexLocked(entries);
+                    } catch (IOException ignored) {
+                        // 重建索引写盘失败不影响返回已扫描到的有效世代
+                    }
+                }
+            }
+
+            JSONObject ret = new JSONObject();
+            JSONArray arr = new JSONArray();
+            for (JSONObject entry : entries) {
+                arr.put(entry);
+            }
+            ret.put("generations", arr);
+            ret.put("corruptManifestCount", corruptCount);
+            ret.put("rescanned", rescanned);
+            return ret;
+        }
+    }
+
+    private int countDiskGenerationFilesLocked() {
+        File[] files = manifestsDir.listFiles();
+        if (files == null) return 0;
+        int count = 0;
+        for (File f : files) {
+            if (f.isFile() && GEN_FILE_PATTERN.matcher(f.getName()).matches()) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    @NonNull
+    public JSONObject readGenerationManifest(int generation) throws IOException, JSONException {
+        synchronized (ioLock) {
+            File target = generationFile(generation);
+            if (!target.exists() || !target.isFile()) {
+                throw new IOException("备份世代不存在: " + generation);
+            }
+            byte[] plain = decryptChecked(readAllBytes(target));
+            JSONObject manifest = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+            BackupManifest.validate(manifest);
+            return manifest;
+        }
+    }
+
+    /** 完整解密并校验指定世代清单及其引用的每一个加密分片 */
+    @NonNull
+    public JSONObject verifyGeneration(int generation) throws JSONException {
+        synchronized (ioLock) {
+            JSONObject ret = new JSONObject();
+            ret.put("generation", generation);
+            try {
+                JSONObject manifest = readGenerationManifest(generation);
+                List<BackupManifest.ChunkRef> refs = BackupManifest.collectChunkRefs(manifest);
+                int verified = 0;
+                JSONArray failed = new JSONArray();
+                for (BackupManifest.ChunkRef ref : refs) {
+                    try {
+                        byte[] plain = readChunk(ref.category, ref.key);
+                        String sha = BackupCrypto.sha256Hex(plain);
+                        if (ref.sha256.equals(sha)) {
+                            verified += 1;
+                        } else {
+                            failed.put(ref.canonicalId() + ":sha_mismatch");
+                        }
+                    } catch (BackupCrypto.KeystoreUnavailableException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        failed.put(ref.canonicalId() + ":" + (e.getMessage() != null ? e.getMessage() : "read_failed"));
+                    }
+                }
+                boolean valid = failed.length() == 0;
+                ret.put("valid", valid);
+                ret.put("verifiedChunks", verified);
+                ret.put("totalChunks", refs.size());
+                ret.put("failedChunks", failed);
+                ret.put("contentDigest", manifest.optString("contentDigest", ""));
+                return ret;
+            } catch (BackupCrypto.KeystoreUnavailableException e) {
+                ret.put("valid", false);
+                ret.put("keystoreUnavailable", true);
+                ret.put("error", e.getMessage());
+                return ret;
+            } catch (Exception e) {
+                ret.put("valid", false);
+                ret.put("error", e.getMessage() != null ? e.getMessage() : "校验失败");
+                return ret;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 独立恢复前快照槽位（recovery/pre-restore.enc）
+    // -----------------------------------------------------------------------
+
+    public void savePreRestoreSnapshot(@NonNull JSONObject manifestInput) throws IOException, JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            JSONObject manifest = new JSONObject(manifestInput.toString());
+            manifest.put("schemaVersion", BackupManifest.SCHEMA_VERSION);
+            if (manifest.optLong("createdAt", 0L) <= 0L) {
+                manifest.put("createdAt", System.currentTimeMillis());
+            }
+            BackupManifest.validate(manifest);
+            byte[] bytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
+            writeEncryptedVerifiedAtomic(preRestoreFile, bytes, BackupCrypto.sha256Hex(bytes));
+            recordDiag("backup.pre_restore.saved", "books=" + manifest.getJSONObject("summary").optInt("bookCount"));
+        }
+    }
+
+    @Nullable
+    public JSONObject readPreRestoreSnapshot() throws IOException, JSONException {
+        synchronized (ioLock) {
+            if (!preRestoreFile.exists() || !preRestoreFile.isFile()) {
+                return null;
+            }
+            byte[] plain = decryptChecked(readAllBytes(preRestoreFile));
+            JSONObject manifest = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+            BackupManifest.validate(manifest);
+            return manifest;
+        }
+    }
+
+    public void clearPreRestoreSnapshot() {
+        synchronized (ioLock) {
+            if (preRestoreFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                preRestoreFile.delete();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 可恢复操作意图日志（operations/op-log.enc）
+    // -----------------------------------------------------------------------
+
+    private JSONObject readOpLogLocked() throws IOException {
+        if (!opLogFile.exists() || !opLogFile.isFile()) {
+            JSONObject fresh = new JSONObject();
+            try {
+                fresh.put("emptyLibraryIntent", false);
+                fresh.put("operations", new JSONArray());
+            } catch (JSONException ignored) {
+                // ignore
+            }
+            return fresh;
+        }
+        try {
+            byte[] plain = decryptChecked(readAllBytes(opLogFile));
+            JSONObject obj = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+            if (!obj.has("operations")) {
+                obj.put("operations", new JSONArray());
+            }
+            return obj;
+        } catch (BackupCrypto.KeystoreUnavailableException e) {
+            throw e;
+        } catch (Exception e) {
+            recordDiag("backup.oplog_corrupt", e.getMessage());
+            JSONObject fresh = new JSONObject();
+            try {
+                fresh.put("emptyLibraryIntent", false);
+                fresh.put("operations", new JSONArray());
+            } catch (JSONException ignored) {
+                // ignore
+            }
+            return fresh;
+        }
+    }
+
+    private void writeOpLogLocked(@NonNull JSONObject opLog) throws IOException {
+        JSONArray ops = opLog.optJSONArray("operations");
+        if (ops != null && ops.length() > MAX_OP_LOG_ENTRIES) {
+            JSONArray trimmed = new JSONArray();
+            for (int i = ops.length() - MAX_OP_LOG_ENTRIES; i < ops.length(); i++) {
+                trimmed.put(ops.opt(i));
+            }
+            try {
+                opLog.put("operations", trimmed);
+            } catch (JSONException ignored) {
+                // ignore
+            }
+        }
+        byte[] bytes = opLog.toString().getBytes(StandardCharsets.UTF_8);
+        writeEncryptedVerifiedAtomic(opLogFile, bytes, BackupCrypto.sha256Hex(bytes));
+    }
+
+    public void recordOperation(
+        @NonNull String opId,
+        @NonNull String type,
+        @Nullable String targetId
+    ) throws IOException, JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            JSONObject opLog = readOpLogLocked();
+            JSONArray ops = opLog.optJSONArray("operations");
+            if (ops == null) {
+                ops = new JSONArray();
+                opLog.put("operations", ops);
+            }
+            JSONObject entry = new JSONObject();
+            entry.put("opId", opId);
+            entry.put("type", type);
+            entry.put("targetId", targetId != null ? targetId : "");
+            entry.put("status", "pending");
+            entry.put("createdAt", System.currentTimeMillis());
+            ops.put(entry);
+            writeOpLogLocked(opLog);
+            recordDiag("backup.op.pending", type + ":" + opId);
+        }
+    }
+
+    public void updateOperationStatus(
+        @NonNull String opId,
+        @NonNull String status,
+        @Nullable Boolean emptyLibraryIntent
+    ) throws IOException, JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            JSONObject opLog = readOpLogLocked();
+            JSONArray ops = opLog.optJSONArray("operations");
+            if (ops != null) {
+                for (int i = ops.length() - 1; i >= 0; i--) {
+                    JSONObject item = ops.optJSONObject(i);
+                    if (item != null && opId.equals(item.optString("opId", ""))) {
+                        item.put("status", status);
+                        item.put("updatedAt", System.currentTimeMillis());
+                        break;
+                    }
+                }
+            }
+            if (emptyLibraryIntent != null) {
+                opLog.put("emptyLibraryIntent", emptyLibraryIntent.booleanValue());
+            }
+            writeOpLogLocked(opLog);
+            recordDiag("backup.op." + status, opId);
+        }
+    }
+
+    public void setEmptyLibraryIntent(boolean emptyIntent) throws IOException, JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            JSONObject opLog = readOpLogLocked();
+            opLog.put("emptyLibraryIntent", emptyIntent);
+            writeOpLogLocked(opLog);
+        }
+    }
+
+    @NonNull
+    public JSONObject getOperationLog() throws IOException, JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            return readOpLogLocked();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 综合状态查询
+    // -----------------------------------------------------------------------
+
+    @NonNull
+    public JSONObject getStatus() throws JSONException {
+        synchronized (ioLock) {
+            ensureDirectories();
+            JSONObject ret = new JSONObject();
+            ret.put("available", true);
+            ret.put("encrypted", true);
+            ret.put("storageBytes", computeDirectorySize(rootDir));
+            ret.put("freeSpaceBytes", rootDir.getUsableSpace());
+            ret.put("hasPreRestoreSnapshot", preRestoreFile.exists() && preRestoreFile.isFile());
+            ret.put("restoreInProgress", restoreInProgress.get());
+            ret.put("restoreEpoch", restoreEpoch.get());
+
+            try {
+                checkKeystoreFault();
+                boolean keyHealthy = crypto.isKeyAvailable();
+                ret.put("keystoreHealthy", keyHealthy);
+                if (!keyHealthy) {
+                    ret.put("lastError", "Android Keystore 密钥不可用，已保留历史备份文件");
+                    ret.put("generations", new JSONArray());
+                    ret.put("corruptManifestCount", 0);
+                    ret.put("emptyLibraryIntent", false);
+                    ret.put("pendingOperations", new JSONArray());
+                    return ret;
+                }
+                JSONObject listed = listGenerations();
+                ret.put("generations", listed.getJSONArray("generations"));
+                ret.put("corruptManifestCount", listed.optInt("corruptManifestCount", 0));
+                ret.put("rescanned", listed.optBoolean("rescanned", false));
+                JSONObject opLog = readOpLogLocked();
+                ret.put("emptyLibraryIntent", opLog.optBoolean("emptyLibraryIntent", false));
+                JSONArray pending = new JSONArray();
+                JSONArray allOps = opLog.optJSONArray("operations");
+                if (allOps != null) {
+                    for (int i = 0; i < allOps.length(); i++) {
+                        JSONObject item = allOps.optJSONObject(i);
+                        if (item != null && "pending".equals(item.optString("status", ""))) {
+                            pending.put(item);
+                        }
+                    }
+                }
+                ret.put("pendingOperations", pending);
+                ret.put("lastError", lastError != null ? lastError : JSONObject.NULL);
+            } catch (BackupCrypto.KeystoreUnavailableException e) {
+                ret.put("keystoreHealthy", false);
+                ret.put("lastError", e.getMessage());
+                ret.put("generations", new JSONArray());
+                ret.put("corruptManifestCount", 0);
+                ret.put("emptyLibraryIntent", false);
+                ret.put("pendingOperations", new JSONArray());
+            } catch (Exception e) {
+                ret.put("keystoreHealthy", true);
+                ret.put("lastError", e.getMessage() != null ? e.getMessage() : "读取备份状态失败");
+                ret.put("generations", new JSONArray());
+                ret.put("corruptManifestCount", 0);
+                ret.put("emptyLibraryIntent", false);
+                ret.put("pendingOperations", new JSONArray());
+            }
+            return ret;
+        }
+    }
+
+    private static long computeDirectorySize(@NonNull File dir) {
+        if (!dir.exists()) return 0L;
+        if (dir.isFile()) return dir.length();
+        long sum = 0L;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File c : children) {
+                sum += computeDirectorySize(c);
+            }
+        }
+        return sum;
+    }
+
+    private static byte[] readAllBytes(@NonNull File file) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(Math.max(file.length(), 1024L), 4 * 1024 * 1024));
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
+    }
+}

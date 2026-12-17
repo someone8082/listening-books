@@ -19,10 +19,15 @@ import androidx.work.ForegroundInfo;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
+import cn.qinggu.tts.backup.BackupStore;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** 独立于 Activity 的解析执行环境。仅加载 APK 内脚本，与主页面共享 localhost 下的 IndexedDB。 */
@@ -155,6 +160,64 @@ public final class AnnotationWorker extends Worker {
             outcome = retry ? Result.retry() : Result.success(new Data.Builder()
                 .putString("message", message).putBoolean("completed", completed).build());
             finished.countDown();
+        }
+
+        @JavascriptInterface
+        public boolean isRestoreInProgress() {
+            return BackupStore.getInstance(getApplicationContext()).isRestoreInProgress();
+        }
+
+        @JavascriptInterface
+        public long getRestoreEpoch() {
+            return BackupStore.getInstance(getApplicationContext()).getRestoreEpoch();
+        }
+
+        @JavascriptInterface
+        public String backupGetStatus() {
+            try {
+                return BackupStore.getInstance(getApplicationContext()).getStatus().toString();
+            } catch (Exception e) {
+                return "{\"available\":false,\"error\":\"status_failed\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String backupHasChunks(String category, String keysJson) {
+            try {
+                JSONArray arr = new JSONArray(keysJson);
+                List<String> keys = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String k = arr.optString(i, "");
+                    if (!k.isEmpty()) keys.add(k);
+                }
+                List<String> existing = BackupStore.getInstance(getApplicationContext()).hasChunks(category, keys);
+                return new JSONObject().put("ok", true).put("existingKeys", new JSONArray(existing)).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"has_chunks_failed\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String backupPutChunk(String category, String key, String text, String expectedSha256) {
+            try {
+                byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                String sha = BackupStore.getInstance(getApplicationContext())
+                    .putChunk(category, key, bytes, expectedSha256 != null && !expectedSha256.isEmpty() ? expectedSha256 : null);
+                return new JSONObject().put("ok", true).put("sha256", sha).put("sizeBytes", bytes.length).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"put_chunk_failed\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String backupCommitGeneration(String manifestJson, int retainCount) {
+            try {
+                JSONObject committed = BackupStore.getInstance(getApplicationContext())
+                    .commitGeneration(new JSONObject(manifestJson), retainCount);
+                return new JSONObject().put("ok", true).put("generation", committed).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"commit_failed\"}";
+            }
         }
     }
 }

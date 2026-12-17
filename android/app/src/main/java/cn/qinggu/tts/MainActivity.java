@@ -2,6 +2,7 @@ package cn.qinggu.tts;
 
 import android.content.Intent;
 import android.os.Bundle;
+import cn.qinggu.tts.backup.NativeBackupPlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNativePlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNotifier;
 import com.getcapacitor.BridgeActivity;
@@ -16,6 +17,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(IdleCacheNativePlugin.class);
         registerPlugin(AnnotationPlugin.class);
+        registerPlugin(NativeBackupPlugin.class);
         super.onCreate(savedInstanceState);
         captureOpenAction(getIntent());
     }
