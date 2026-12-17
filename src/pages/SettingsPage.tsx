@@ -53,6 +53,7 @@ import {
   retryRestoreSettings,
 } from '../core/backup';
 import {
+  acknowledgeCurrentStateAndUnfreeze,
   backupStatusStore,
   refreshBackupStatus,
   restoreFromBackupGeneration,
@@ -180,6 +181,7 @@ export function SettingsPage() {
   );
   const [backupStatus, setBackupStatus] = useState<BackupStatusView>(backupStatusStore.get);
   const [pendingNativeRestoreGen, setPendingNativeRestoreGen] = useState<BackupGenerationMeta | null>(null);
+  const [pendingUnfreezeConfirm, setPendingUnfreezeConfirm] = useState(false);
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     mimoTtsClient.getCooldownRemainingSec(),
   );
@@ -350,18 +352,42 @@ export function SettingsPage() {
 
   const handleManualNativeBackup = async (): Promise<void> => {
     try {
-      const res = await runEncryptedBackupNow('manual', { fullRefresh: true, bypassFreeze: true });
+      // P1-1：普通手动备份绝不绕过异常保护冻结，防止误将受损/缺失书库覆写历史备份
+      const res = await runEncryptedBackupNow('manual', { fullRefresh: true });
       if (res.committed && res.generation) {
         showToast(
           `已加密备份 v${res.generation.generation}（${res.generation.summary.bookCount} 书 · ${res.generation.summary.clonedVoiceCount} 音色）`,
           'success',
         );
+      } else if (
+        res.skippedReason === 'auto_backup_frozen' ||
+        res.skippedReason === 'unexpected_missing_protected' ||
+        res.skippedReason === 'db_integrity_abnormal' ||
+        res.skippedReason === 'abnormal_empty_protected'
+      ) {
+        showToast('本地数据保护已冻结，未覆盖历史备份；请先恢复历史版本或单独确认解除冻结', 'error');
       } else {
         showToast('当前无可写入或备份暂不可用', 'info');
       }
       await loadStats();
     } catch (error) {
       showToast(error instanceof Error ? error.message : '立即备份失败', 'error');
+    }
+  };
+
+  const confirmAcknowledgeUnfreeze = async (): Promise<void> => {
+    setPendingUnfreezeConfirm(false);
+    try {
+      const res = await acknowledgeCurrentStateAndUnfreeze();
+      if (res.committed && res.generation) {
+        showToast(
+          `已确认当前书库为新基线并生成加密备份 v${res.generation.generation}`,
+          'success',
+        );
+      }
+      await loadStats();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '解除冻结失败', 'error');
     }
   };
 
@@ -1510,7 +1536,7 @@ export function SettingsPage() {
                   <button
                     type="button"
                     class="btn btn--primary"
-                    disabled={backupStatus.busy || !backupStatus.keystoreHealthy}
+                    disabled={backupStatus.busy || !backupStatus.keystoreHealthy || backupStatus.autoBackupFrozen}
                     onClick={() => void handleManualNativeBackup()}
                   >
                     {backupStatus.busy ? '处理中…' : '立即备份'}
@@ -1523,6 +1549,16 @@ export function SettingsPage() {
                   >
                     验证备份
                   </button>
+                  {backupStatus.autoBackupFrozen ? (
+                    <button
+                      type="button"
+                      class="btn btn--ghost"
+                      disabled={backupStatus.busy || !backupStatus.keystoreHealthy}
+                      onClick={() => setPendingUnfreezeConfirm(true)}
+                    >
+                      确认当前书库为新基线
+                    </button>
+                  ) : null}
                 </div>
 
                 {backupStatus.generations.length > 0 ? (
@@ -1744,6 +1780,19 @@ export function SettingsPage() {
           {pendingNativeRestoreGen.summary.chapterCount} 章 ·{' '}
           {pendingNativeRestoreGen.summary.clonedVoiceCount} 个音色）。恢复前会自动保存当前状态快照；
           本机设置与 API Key 保持不变。
+        </ConfirmDialog>
+      ) : null}
+
+      {pendingUnfreezeConfirm ? (
+        <ConfirmDialog
+          title="确认以当前书库为新基线并解除冻结？"
+          confirmText="确认解除冻结并备份"
+          danger
+          onConfirm={() => void confirmAcknowledgeUnfreeze()}
+          onCancel={() => setPendingUnfreezeConfirm(false)}
+        >
+          当前本地数据保护处于冻结状态（原因：{backupStatus.freezeReason || '检测到异常数据变化'}）。
+          若你确认不需要恢复之前消失的书籍或音色，可以继续以当前健康书库创建新备份并解除冻结；否则请取消并优先从上方历史版本恢复。
         </ConfirmDialog>
       ) : null}
     </>
