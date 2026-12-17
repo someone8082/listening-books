@@ -285,6 +285,87 @@ public class BackupStoreRobolectricTest {
         assertTrue(existing.isEmpty());
     }
 
+    @Test
+    public void rotationKeepsOlderRecoverableWhenMiddleVersionChunkCorrupt() throws Exception {
+        JSONObject m1 = writeSimpleGeneration(store, "book-1", "书一", "内容1", "audio-1");
+        store.commitGeneration(m1, 2);
+
+        JSONObject m2 = writeSimpleGeneration(store, "book-1", "书二", "内容2", "audio-2");
+        store.commitGeneration(m2, 2);
+        // 破坏 v2 独有的章节分片（保持字节长度不变），但 v2 清单文件本身仍可读
+        String v2ChKey = m2.getJSONArray("books").getJSONObject(0).getJSONArray("chapters").getJSONObject(0).getString("key");
+        File v2ChFile = new File(rootDir, "books/" + v2ChKey + ".enc");
+        byte[] origBytes = Files.readAllBytes(v2ChFile.toPath());
+        origBytes[origBytes.length - 1] ^= (byte) 0xFF;
+        try (FileOutputStream fos = new FileOutputStream(v2ChFile)) {
+            fos.write(origBytes);
+        }
+
+        // 提交 v3：v2 分片已坏不算真正可恢复版本，因此必须保留 v1（确保仍有 v3 + v1 两个可完整恢复版本）
+        JSONObject m3 = writeSimpleGeneration(store, "book-1", "书三", "内容3", "audio-3");
+        store.commitGeneration(m3, 2);
+
+        assertTrue("v3 必须可完整恢复", store.verifyGeneration(3).getBoolean("valid"));
+        assertFalse("v2 分片已坏应判为不可恢复", store.verifyGeneration(2).getBoolean("valid"));
+        assertTrue("v1 必须被保留且可完整恢复（不可被坏的 v2 挤掉）", store.verifyGeneration(1).getBoolean("valid"));
+        JSONObject listed = store.listGenerations();
+        JSONArray gens = listed.getJSONArray("generations");
+        assertEquals(2, gens.length());
+        assertEquals(3, gens.getJSONObject(0).getInt("generation"));
+        assertEquals(1, gens.getJSONObject(1).getInt("generation"));
+    }
+
+    @Test
+    public void corruptChunkIsRejectedByHasChunksAndHealedByPutChunk() throws Exception {
+        byte[] content = "{\"id\":\"book-1:0\",\"text\":\"正文\"}".getBytes(StandardCharsets.UTF_8);
+        String sha = store.putChunk("books", "book-1/ch-heal", content, null);
+
+        // 不可变分片：拒绝用不同摘要覆盖合法分片
+        assertThrows(
+            BackupStore.ImmutableChunkConflictException.class,
+            () -> store.putChunk("books", "book-1/ch-heal", "{\"other\":true}".getBytes(StandardCharsets.UTF_8), null)
+        );
+
+        // 破坏分片但保持文件长度不变
+        File chunkFile = new File(rootDir, "books/book-1/ch-heal.enc");
+        byte[] raw = Files.readAllBytes(chunkFile.toPath());
+        raw[raw.length - 1] ^= (byte) 0x5A;
+        try (FileOutputStream fos = new FileOutputStream(chunkFile)) {
+            fos.write(raw);
+        }
+
+        // hasChunks 必须识别出密文已坏，返回空列表迫使前端重新上传自愈
+        java.util.Map<String, String> hashes = Collections.singletonMap("book-1/ch-heal", sha);
+        List<String> existing = store.hasChunks("books", Collections.singletonList("book-1/ch-heal"), hashes);
+        assertTrue("损坏分片绝不能命中 hasChunks", existing.isEmpty());
+
+        // 重新 putChunk 自愈并恢复可读
+        assertEquals(sha, store.putChunk("books", "book-1/ch-heal", content, sha));
+        assertEquals(1, store.hasChunks("books", Collections.singletonList("book-1/ch-heal"), hashes).size());
+        assertTrue(Arrays.equals(content, store.readChunk("books", "book-1/ch-heal")));
+    }
+
+    @Test
+    public void staleGenerationRejectedAndPreRestoreValidatesChunks() throws Exception {
+        JSONObject m1 = writeSimpleGeneration(store, "book-1", "书一", "内容1", "audio-1");
+        store.commitGeneration(m1, 2, 0);
+        JSONObject m2 = writeSimpleGeneration(store, "book-1", "书二", "内容2", "audio-2");
+        store.commitGeneration(m2, 2, 1);
+
+        // 模拟另一 WebView 仍基于 v1 提交：必须拒绝并抛 StaleGenerationException
+        JSONObject stale = writeSimpleGeneration(store, "book-1", "旧缓存书", "旧内容", "audio-1");
+        assertThrows(BackupStore.StaleGenerationException.class, () -> store.commitGeneration(stale, 2, 1));
+
+        // 恢复前快照若引用了损坏分片，savePreRestoreSnapshot 必须直接拒绝
+        JSONObject pre = writeSimpleGeneration(store, "book-pre", "恢复前", "正文", "audio-pre");
+        String chKey = pre.getJSONArray("books").getJSONObject(0).getJSONArray("chapters").getJSONObject(0).getString("key");
+        File chFile = new File(rootDir, "books/" + chKey + ".enc");
+        try (FileOutputStream fos = new FileOutputStream(chFile)) {
+            fos.write("corrupted".getBytes(StandardCharsets.UTF_8));
+        }
+        assertThrows(IOException.class, () -> store.savePreRestoreSnapshot(pre));
+    }
+
     // ---- helpers ----
 
     private JSONObject writeSimpleGeneration(
