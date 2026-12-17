@@ -1,4 +1,5 @@
 import { annotationDigest, type AnnotationJob } from './core/annotationJob';
+import { logDiag } from './core/diagnostics';
 import type { HttpResponse, HttpTransport } from './core/httpClient';
 import { getBook, listChapters } from './storage/db';
 import { loadSettings } from './storage/settings';
@@ -16,9 +17,15 @@ declare global {
       isRestoreInProgress?: () => boolean;
       getRestoreEpoch?: () => number;
       backupGetStatus?: () => string;
-      backupHasChunks?: (category: string, keysJson: string) => string;
+      backupHasChunks?: (category: string, keysJson: string, expectedHashesJson: string) => string;
       backupPutChunk?: (category: string, key: string, text: string, expectedSha256: string) => string;
-      backupCommitGeneration?: (manifestJson: string, retainCount: number) => string;
+      backupCommitGeneration?: (
+        manifestJson: string,
+        retainCount: number,
+        expectedLatestGeneration: number,
+      ) => string;
+      backupSetEmptyLibraryIntent?: (emptyIntent: boolean) => string;
+      backupReportFailure?: (detail: string) => void;
     };
     receiveAnnotation?: (response: HttpResponse | null) => void;
   }
@@ -66,6 +73,12 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
       host.request(request.url, request.headers?.Authorization ?? '', request.body ?? '');
     });
   };
+  const reportBgBackupError = (stage: string, error: unknown): void => {
+    const detail = `${stage}: ${error instanceof Error ? error.message : String(error)}`;
+    logDiag('warn', 'backup.background.failed', { stage, detail });
+    host.backupReportFailure?.(detail);
+  };
+
   let lastBackedUpCompleted = 0;
   aiAnnotationProgress.subscribe(() => {
     const state = aiAnnotationProgress.get();
@@ -73,10 +86,12 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
     const { mode, currentChapterNumber, bookChapterCount, completedChapters, detailedDirecting, isReparse } = state;
     const label = `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
     host.progress(JSON.stringify({ mode, currentChapterNumber, bookChapterCount, completedChapters, detailedDirecting, isReparse }), label);
-    // 后台 AI 解析独立运行时，每累积完成 5 章即异步刷新一次原生加密增量备份
+    // 后台 AI 解析独立运行时，每累积完成 5 章即异步刷新一次原生加密增量备份；失败记入诊断且反映到设置页，绝不中断解析
     if (completedChapters > lastBackedUpCompleted && completedChapters - lastBackedUpCompleted >= 5) {
       lastBackedUpCompleted = completedChapters;
-      void flushPendingAutoBackup('ai_background_batch').catch(() => {});
+      void flushPendingAutoBackup('ai_background_batch').catch((err) =>
+        reportBgBackupError('ai_background_batch', err),
+      );
     }
   });
   const options = { bookId: book.id, bookTitle: book.title, deps: { transport } };
@@ -88,7 +103,9 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
     await resumeBookReparse(options);
   }
   if (!host.isRestoreInProgress?.() && Number(host.getRestoreEpoch?.() ?? 0) === initialEpoch) {
-    await flushPendingAutoBackup('ai_background_finish').catch(() => {});
+    await flushPendingAutoBackup('ai_background_finish').catch((err) =>
+      reportBgBackupError('ai_background_finish', err),
+    );
   }
   const result = aiAnnotationProgress.get();
   if (result?.status === 'done') host.finish(result.message.slice(0, 240), false, true);

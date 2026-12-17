@@ -182,7 +182,7 @@ public final class AnnotationWorker extends Worker {
         }
 
         @JavascriptInterface
-        public String backupHasChunks(String category, String keysJson) {
+        public String backupHasChunks(String category, String keysJson, String expectedHashesJson) {
             try {
                 JSONArray arr = new JSONArray(keysJson);
                 List<String> keys = new ArrayList<>();
@@ -190,10 +190,21 @@ public final class AnnotationWorker extends Worker {
                     String k = arr.optString(i, "");
                     if (!k.isEmpty()) keys.add(k);
                 }
-                List<String> existing = BackupStore.getInstance(getApplicationContext()).hasChunks(category, keys);
+                java.util.Map<String, String> hashes = null;
+                if (expectedHashesJson != null && !expectedHashesJson.isEmpty()) {
+                    JSONObject obj = new JSONObject(expectedHashesJson);
+                    hashes = new java.util.HashMap<>();
+                    java.util.Iterator<String> it = obj.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        String v = obj.optString(k, "");
+                        if (!v.isEmpty()) hashes.put(k, v);
+                    }
+                }
+                List<String> existing = BackupStore.getInstance(getApplicationContext()).hasChunks(category, keys, hashes);
                 return new JSONObject().put("ok", true).put("existingKeys", new JSONArray(existing)).toString();
             } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"has_chunks_failed\"}";
+                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
             }
         }
 
@@ -205,19 +216,42 @@ public final class AnnotationWorker extends Worker {
                     .putChunk(category, key, bytes, expectedSha256 != null && !expectedSha256.isEmpty() ? expectedSha256 : null);
                 return new JSONObject().put("ok", true).put("sha256", sha).put("sizeBytes", bytes.length).toString();
             } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"put_chunk_failed\"}";
+                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
             }
         }
 
         @JavascriptInterface
-        public String backupCommitGeneration(String manifestJson, int retainCount) {
+        public String backupCommitGeneration(String manifestJson, int retainCount, int expectedLatestGeneration) {
             try {
+                Integer expected = expectedLatestGeneration >= 0 ? Integer.valueOf(expectedLatestGeneration) : null;
                 JSONObject committed = BackupStore.getInstance(getApplicationContext())
-                    .commitGeneration(new JSONObject(manifestJson), retainCount);
+                    .commitGeneration(new JSONObject(manifestJson), retainCount, expected);
                 return new JSONObject().put("ok", true).put("generation", committed).toString();
+            } catch (BackupStore.StaleGenerationException e) {
+                return "{\"ok\":false,\"code\":\"STALE_GENERATION\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
             } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"commit_failed\"}";
+                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
             }
+        }
+
+        @JavascriptInterface
+        public String backupSetEmptyLibraryIntent(boolean emptyIntent) {
+            try {
+                BackupStore.getInstance(getApplicationContext()).setEmptyLibraryIntent(emptyIntent);
+                return "{\"ok\":true}";
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public void backupReportFailure(String detail) {
+            BackupStore.getInstance(getApplicationContext()).reportBackgroundFailure(detail);
+        }
+
+        private String sanitizeBridgeErr(Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            return msg.replace("\\", "\\\\").replace("\"", "'").replace("\n", " ");
         }
     }
 }

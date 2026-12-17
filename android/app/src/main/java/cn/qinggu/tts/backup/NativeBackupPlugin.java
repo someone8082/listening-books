@@ -80,6 +80,7 @@ public final class NativeBackupPlugin extends Plugin {
     public void hasChunks(PluginCall call) {
         final String category = call.getString("category", "");
         final JSArray keysArr = call.getArray("keys");
+        final JSObject hashesObj = call.getObject("expectedHashes");
         if (category == null || category.isEmpty()) {
             call.reject("缺少 category 参数");
             return;
@@ -92,7 +93,17 @@ public final class NativeBackupPlugin extends Plugin {
                     if (!k.isEmpty()) keys.add(k);
                 }
             }
-            List<String> existing = BackupStore.getInstance(getContext()).hasChunks(category, keys);
+            java.util.Map<String, String> expectedHashes = null;
+            if (hashesObj != null) {
+                expectedHashes = new java.util.HashMap<>();
+                java.util.Iterator<String> it = hashesObj.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String v = hashesObj.optString(k, "");
+                    if (!v.isEmpty()) expectedHashes.put(k, v);
+                }
+            }
+            List<String> existing = BackupStore.getInstance(getContext()).hasChunks(category, keys, expectedHashes);
             JSObject ret = new JSObject();
             ret.put("existingKeys", new JSONArray(existing));
             call.resolve(ret);
@@ -126,12 +137,14 @@ public final class NativeBackupPlugin extends Plugin {
     public void commitGeneration(PluginCall call) {
         final JSObject manifest = call.getObject("manifest");
         final int retainCount = call.getInt("retainCount", BackupStore.MIN_RETAINED_GENERATIONS);
+        final Integer expectedLatestGeneration = call.getInt("expectedLatestGeneration");
         if (manifest == null) {
             call.reject("缺少 manifest 参数");
             return;
         }
         runIo(call, () -> {
-            JSONObject committed = BackupStore.getInstance(getContext()).commitGeneration(manifest, retainCount);
+            JSONObject committed = BackupStore.getInstance(getContext())
+                .commitGeneration(manifest, retainCount, expectedLatestGeneration);
             call.resolve(JSObject.fromJSONObject(committed));
         });
     }
@@ -208,12 +221,13 @@ public final class NativeBackupPlugin extends Plugin {
         final String opId = call.getString("opId", "");
         final String type = call.getString("type", "");
         final String targetId = call.getString("targetId", "");
+        final JSObject extra = call.getObject("extra");
         if (opId == null || opId.isEmpty() || type == null || type.isEmpty()) {
             call.reject("缺少 opId 或 type 参数");
             return;
         }
         runIo(call, () -> {
-            BackupStore.getInstance(getContext()).recordOperation(opId, type, targetId);
+            BackupStore.getInstance(getContext()).recordOperation(opId, type, targetId, extra);
             call.resolve();
         });
     }
@@ -223,14 +237,22 @@ public final class NativeBackupPlugin extends Plugin {
         final String opId = call.getString("opId", "");
         final String status = call.getString("status", "");
         final Boolean emptyIntent = call.getBoolean("emptyLibraryIntent");
+        final String phase = call.getString("phase");
         if (opId == null || opId.isEmpty() || status == null || status.isEmpty()) {
             call.reject("缺少 opId 或 status 参数");
             return;
         }
         runIo(call, () -> {
-            BackupStore.getInstance(getContext()).updateOperationStatus(opId, status, emptyIntent);
+            BackupStore.getInstance(getContext()).updateOperationStatus(opId, status, emptyIntent, phase);
             call.resolve();
         });
+    }
+
+    @PluginMethod
+    public void reportBackgroundFailure(PluginCall call) {
+        final String detail = call.getString("detail", "");
+        BackupStore.getInstance(getContext()).reportBackgroundFailure(detail);
+        call.resolve();
     }
 
     @PluginMethod
@@ -299,6 +321,10 @@ public final class NativeBackupPlugin extends Plugin {
                 task.run();
             } catch (BackupCrypto.KeystoreUnavailableException e) {
                 call.reject(e.getMessage() != null ? e.getMessage() : "Keystore 不可用", "KEYSTORE_UNAVAILABLE", e);
+            } catch (BackupStore.StaleGenerationException e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "并发备份世代冲突", "STALE_GENERATION", e);
+            } catch (BackupStore.ImmutableChunkConflictException e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "不可变分片键冲突", "IMMUTABLE_CONFLICT", e);
             } catch (BackupStore.InsufficientSpaceException e) {
                 call.reject(e.getMessage() != null ? e.getMessage() : "存储空间不足", "INSUFFICIENT_SPACE", e);
             } catch (Exception e) {

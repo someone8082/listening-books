@@ -3,9 +3,10 @@
  *
  * 设计要点：
  * - Web 浏览器与非 Android 环境默认返回不可用；
- * - 主页面走 Capacitor NativeBackup 插件，后台独立 AI WebView（annotation.html）自动回退到 AnnotationHost 同步接口；
+ * - 主页面走 Capacitor NativeBackup 插件，后台独立 AI WebView（annotation.html）自动走 createAnnotationHostBridge；
+ * - 导出 createAnnotationHostBridge 供单测覆盖真实后台适配路径（D08-15）；
  * - 提供 registerNativeBackupBridgeForTest 与 createInMemoryEncryptedBackupBridge（真实 WebCrypto AES-256-GCM）
- *   供 Vitest 覆盖完整加密/双版本/损坏/空间不足/密钥故障/索引重建测试。
+ *   供 Vitest 覆盖完整加密/双版本/损坏分片/并发冲突/空间不足/密钥故障/索引重建测试。
  */
 
 import { registerPlugin } from '@capacitor/core';
@@ -63,16 +64,37 @@ export interface BackupGenerationMeta {
   contentDigest: string;
   emptyLibraryIntent: boolean;
   summary: BackupSummary;
+  recoverable?: boolean;
 }
 
 export type BackupOperationType = 'delete_book' | 'clear_library' | 'delete_voice' | 'restore_generation';
 export type BackupOperationStatus = 'pending' | 'committed' | 'aborted';
+export type RestorePhase =
+  | 'prepared'
+  | 'snapshot_saved'
+  | 'applying'
+  | 'applied'
+  | 'verified'
+  | 'committed'
+  | 'rolled_back'
+  | 'aborted';
+
+export interface BackupOperationExtra {
+  phase?: RestorePhase;
+  targetGeneration?: number;
+  targetDigest?: string;
+  previousDigest?: string;
+}
 
 export interface BackupOperationRecord {
   opId: string;
   type: BackupOperationType;
   targetId: string;
   status: BackupOperationStatus;
+  phase?: RestorePhase;
+  targetGeneration?: number;
+  targetDigest?: string;
+  previousDigest?: string;
   createdAt: number;
   updatedAt?: number;
 }
@@ -110,6 +132,15 @@ export interface NativeBackupStatus {
   restoreEpoch: number;
 }
 
+/** 并发世代冲突（另一 WebView 已提交更新世代，需重新读取最新 IndexedDB 后重试） */
+export class StaleGenerationError extends Error {
+  readonly code = 'STALE_GENERATION';
+  constructor(message = '检测到并发新备份世代，需刷新后重试') {
+    super(message);
+    this.name = 'StaleGenerationError';
+  }
+}
+
 export interface NativeBackupBridge {
   getStatus(): Promise<NativeBackupStatus>;
   putChunk(options: {
@@ -118,9 +149,17 @@ export interface NativeBackupBridge {
     text: string;
     sha256?: string;
   }): Promise<{ sha256: string; sizeBytes: number }>;
-  hasChunks(category: BackupChunkCategory, keys: string[]): Promise<Set<string>>;
+  hasChunks(
+    category: BackupChunkCategory,
+    keys: string[],
+    expectedHashes?: Record<string, string>,
+  ): Promise<Set<string>>;
   readChunk(category: BackupChunkCategory, key: string): Promise<{ text: string; sha256: string; sizeBytes: number }>;
-  commitGeneration(manifest: BackupGenerationManifest, retainCount?: number): Promise<BackupGenerationMeta>;
+  commitGeneration(
+    manifest: BackupGenerationManifest,
+    retainCount?: number,
+    expectedLatestGeneration?: number,
+  ): Promise<BackupGenerationMeta>;
   listGenerations(): Promise<{
     generations: BackupGenerationMeta[];
     corruptManifestCount: number;
@@ -131,14 +170,21 @@ export interface NativeBackupBridge {
   savePreRestoreSnapshot(manifest: BackupGenerationManifest): Promise<void>;
   readPreRestoreSnapshot(): Promise<BackupGenerationManifest | null>;
   clearPreRestoreSnapshot(): Promise<void>;
-  recordOperation(opId: string, type: BackupOperationType, targetId: string): Promise<void>;
+  recordOperation(
+    opId: string,
+    type: BackupOperationType,
+    targetId: string,
+    extra?: BackupOperationExtra,
+  ): Promise<void>;
   updateOperationStatus(
     opId: string,
     status: BackupOperationStatus,
     emptyLibraryIntent?: boolean,
+    phase?: RestorePhase,
   ): Promise<void>;
   setEmptyLibraryIntent(emptyLibraryIntent: boolean): Promise<void>;
   getOperationLog(): Promise<BackupOperationLog>;
+  reportBackgroundFailure?(detail: string): Promise<void>;
   beginRestore(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   endRestore(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getRestoreState(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
@@ -153,7 +199,11 @@ interface CapacitorNativeBackupPlugin {
     text: string;
     sha256?: string;
   }): Promise<{ sha256: string; sizeBytes: number }>;
-  hasChunks(options: { category: BackupChunkCategory; keys: string[] }): Promise<{ existingKeys: string[] }>;
+  hasChunks(options: {
+    category: BackupChunkCategory;
+    keys: string[];
+    expectedHashes?: Record<string, string>;
+  }): Promise<{ existingKeys: string[] }>;
   readChunk(options: {
     category: BackupChunkCategory;
     key: string;
@@ -162,6 +212,7 @@ interface CapacitorNativeBackupPlugin {
   commitGeneration(options: {
     manifest: BackupGenerationManifest;
     retainCount?: number;
+    expectedLatestGeneration?: number;
   }): Promise<BackupGenerationMeta>;
   listGenerations(): Promise<{
     generations: BackupGenerationMeta[];
@@ -173,27 +224,40 @@ interface CapacitorNativeBackupPlugin {
   savePreRestoreSnapshot(options: { manifest: BackupGenerationManifest }): Promise<{ saved: boolean }>;
   readPreRestoreSnapshot(): Promise<{ manifest: BackupGenerationManifest | null }>;
   clearPreRestoreSnapshot(): Promise<void>;
-  recordOperation(options: { opId: string; type: BackupOperationType; targetId: string }): Promise<void>;
+  recordOperation(options: {
+    opId: string;
+    type: BackupOperationType;
+    targetId: string;
+    extra?: BackupOperationExtra;
+  }): Promise<void>;
   updateOperationStatus(options: {
     opId: string;
     status: BackupOperationStatus;
     emptyLibraryIntent?: boolean;
+    phase?: RestorePhase;
   }): Promise<void>;
   setEmptyLibraryIntent(options: { emptyLibraryIntent: boolean }): Promise<void>;
   getOperationLog(): Promise<BackupOperationLog>;
+  reportBackgroundFailure(options: { detail: string }): Promise<void>;
   beginRestore(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   endRestore(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getRestoreState(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getDiagnostics(): Promise<{ events: Array<{ at: number; event: string; detail?: string }> }>;
 }
 
-interface AnnotationHostBackupSurface {
+export interface AnnotationHostBackupSurface {
   isRestoreInProgress?: () => boolean;
   getRestoreEpoch?: () => number;
   backupGetStatus?: () => string;
-  backupHasChunks?: (category: string, keysJson: string) => string;
+  backupHasChunks?: (category: string, keysJson: string, expectedHashesJson: string) => string;
   backupPutChunk?: (category: string, key: string, text: string, expectedSha256: string) => string;
-  backupCommitGeneration?: (manifestJson: string, retainCount: number) => string;
+  backupCommitGeneration?: (
+    manifestJson: string,
+    retainCount: number,
+    expectedLatestGeneration: number,
+  ) => string;
+  backupSetEmptyLibraryIntent?: (emptyIntent: boolean) => string;
+  backupReportFailure?: (detail: string) => void;
 }
 
 interface CapacitorGlobalShape {
@@ -235,17 +299,30 @@ function createAndroidCapacitorBridge(): NativeBackupBridge {
   return {
     getStatus: () => holder.plugin.getStatus(),
     putChunk: (options) => holder.plugin.putChunk(options),
-    hasChunks: async (category, keys) => {
+    hasChunks: async (category, keys, expectedHashes) => {
       if (keys.length === 0) return new Set();
-      const res = await holder.plugin.hasChunks({ category, keys });
+      const res = await holder.plugin.hasChunks({ category, keys, expectedHashes });
       return new Set(Array.isArray(res?.existingKeys) ? res.existingKeys : []);
     },
     readChunk: async (category, key) => {
       const res = await holder.plugin.readChunk({ category, key, encoding: 'utf8' });
       return { text: res.text ?? '', sha256: res.sha256, sizeBytes: res.sizeBytes };
     },
-    commitGeneration: (manifest, retainCount = 2) =>
-      holder.plugin.commitGeneration({ manifest, retainCount }),
+    commitGeneration: async (manifest, retainCount = 2, expectedLatestGeneration) => {
+      try {
+        return await holder.plugin.commitGeneration({
+          manifest,
+          retainCount,
+          ...(expectedLatestGeneration !== undefined ? { expectedLatestGeneration } : {}),
+        });
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'STALE_GENERATION') {
+          throw new StaleGenerationError(err instanceof Error ? err.message : undefined);
+        }
+        throw err;
+      }
+    },
     listGenerations: () => holder.plugin.listGenerations(),
     readGenerationManifest: (generation) => holder.plugin.readGenerationManifest({ generation }),
     verifyGeneration: (generation) => holder.plugin.verifyGeneration({ generation }),
@@ -257,13 +334,19 @@ function createAndroidCapacitorBridge(): NativeBackupBridge {
       return res?.manifest ?? null;
     },
     clearPreRestoreSnapshot: () => holder.plugin.clearPreRestoreSnapshot(),
-    recordOperation: (opId, type, targetId) =>
-      holder.plugin.recordOperation({ opId, type, targetId }),
-    updateOperationStatus: (opId, status, emptyLibraryIntent) =>
-      holder.plugin.updateOperationStatus({ opId, status, emptyLibraryIntent }),
+    recordOperation: (opId, type, targetId, extra) =>
+      holder.plugin.recordOperation({ opId, type, targetId, ...(extra ? { extra } : {}) }),
+    updateOperationStatus: (opId, status, emptyLibraryIntent, phase) =>
+      holder.plugin.updateOperationStatus({
+        opId,
+        status,
+        ...(emptyLibraryIntent !== undefined ? { emptyLibraryIntent } : {}),
+        ...(phase !== undefined ? { phase } : {}),
+      }),
     setEmptyLibraryIntent: (emptyLibraryIntent) =>
       holder.plugin.setEmptyLibraryIntent({ emptyLibraryIntent }),
     getOperationLog: () => holder.plugin.getOperationLog(),
+    reportBackgroundFailure: (detail) => holder.plugin.reportBackgroundFailure({ detail }),
     beginRestore: () => holder.plugin.beginRestore(),
     endRestore: () => holder.plugin.endRestore(),
     getRestoreState: () => holder.plugin.getRestoreState(),
@@ -271,11 +354,13 @@ function createAndroidCapacitorBridge(): NativeBackupBridge {
   };
 }
 
-function createAnnotationHostBridge(host: AnnotationHostBackupSurface): NativeBackupBridge {
+/** 后台 AI 解析 WebView 专用适配器（显式导出供 D08-15 真实桥接契约测试） */
+export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): NativeBackupBridge {
   const unsupported = (): Promise<never> =>
-    Promise.reject(new Error('后台解析 WebView 仅支持增量写入与恢复状态查询'));
+    Promise.reject(new Error('后台解析 WebView 仅支持增量备份写入、空库意图同步与恢复状态查询'));
   return {
-    getStatus: async () => JSON.parse(host.backupGetStatus?.() ?? '{"available":false}') as NativeBackupStatus,
+    getStatus: async () =>
+      JSON.parse(host.backupGetStatus?.() ?? '{"available":false}') as NativeBackupStatus,
     putChunk: async ({ category, key, text, sha256 }) => {
       const res = JSON.parse(host.backupPutChunk?.(category, key, text, sha256 ?? '') ?? '{}') as {
         ok?: boolean;
@@ -286,20 +371,37 @@ function createAnnotationHostBridge(host: AnnotationHostBackupSurface): NativeBa
       if (!res.ok || !res.sha256) throw new Error(res.error || '后台备份分片写入失败');
       return { sha256: res.sha256, sizeBytes: res.sizeBytes ?? text.length };
     },
-    hasChunks: async (category, keys) => {
+    hasChunks: async (category, keys, expectedHashes) => {
       if (keys.length === 0) return new Set();
-      const res = JSON.parse(host.backupHasChunks?.(category, JSON.stringify(keys)) ?? '{}') as {
+      const res = JSON.parse(
+        host.backupHasChunks?.(
+          category,
+          JSON.stringify(keys),
+          expectedHashes ? JSON.stringify(expectedHashes) : '',
+        ) ?? '{}',
+      ) as {
         ok?: boolean;
         existingKeys?: string[];
+        error?: string;
       };
+      if (!res.ok) throw new Error(res.error || '后台备份分片查询失败');
       return new Set(Array.isArray(res.existingKeys) ? res.existingKeys : []);
     },
     readChunk: unsupported,
-    commitGeneration: async (manifest, retainCount = 2) => {
+    commitGeneration: async (manifest, retainCount = 2, expectedLatestGeneration) => {
       const res = JSON.parse(
-        host.backupCommitGeneration?.(JSON.stringify(manifest), retainCount) ?? '{}',
-      ) as { ok?: boolean; generation?: BackupGenerationMeta; error?: string };
-      if (!res.ok || !res.generation) throw new Error(res.error || '后台备份提交世代失败');
+        host.backupCommitGeneration?.(
+          JSON.stringify(manifest),
+          retainCount,
+          expectedLatestGeneration !== undefined ? expectedLatestGeneration : -1,
+        ) ?? '{}',
+      ) as { ok?: boolean; code?: string; generation?: BackupGenerationMeta; error?: string };
+      if (!res.ok || !res.generation) {
+        if (res.code === 'STALE_GENERATION') {
+          throw new StaleGenerationError(res.error || '后台备份检测到并发新世代');
+        }
+        throw new Error(res.error || '后台备份提交世代失败');
+      }
       return res.generation;
     },
     listGenerations: unsupported,
@@ -310,8 +412,17 @@ function createAnnotationHostBridge(host: AnnotationHostBackupSurface): NativeBa
     clearPreRestoreSnapshot: unsupported,
     recordOperation: unsupported,
     updateOperationStatus: unsupported,
-    setEmptyLibraryIntent: unsupported,
+    setEmptyLibraryIntent: async (emptyLibraryIntent) => {
+      const res = JSON.parse(host.backupSetEmptyLibraryIntent?.(emptyLibraryIntent) ?? '{"ok":true}') as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(res.error || '后台更新空库意图失败');
+    },
     getOperationLog: unsupported,
+    reportBackgroundFailure: async (detail) => {
+      host.backupReportFailure?.(detail);
+    },
     beginRestore: unsupported,
     endRestore: unsupported,
     getRestoreState: async () => ({
@@ -350,6 +461,9 @@ export interface InMemoryBackupFaults {
   diskFull: boolean;
   crashNextCommit: boolean;
   corruptIndexOnNextRead: boolean;
+  failPreRestoreSnapshot: boolean;
+  failNextRecordOperation: boolean;
+  failNextPutChunk: boolean;
 }
 
 export interface InMemoryEncryptedBackupTestHandle {
@@ -359,6 +473,7 @@ export interface InMemoryEncryptedBackupTestHandle {
   rawEncryptedChunks: Map<string, Uint8Array>;
   rawEncryptedManifests: Map<number, Uint8Array>;
   corruptGeneration(generation: number): void;
+  corruptChunk(category: BackupChunkCategory, key: string, preserveLength?: boolean): void;
   corruptIndex(): void;
   getPreRestoreRaw(): Uint8Array | null;
 }
@@ -380,6 +495,9 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     diskFull: false,
     crashNextCommit: false,
     corruptIndexOnNextRead: false,
+    failPreRestoreSnapshot: false,
+    failNextRecordOperation: false,
+    failNextPutChunk: false,
   };
 
   let aesKeyPromise: Promise<CryptoKey> | null = null;
@@ -425,7 +543,9 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     return new TextDecoder().decode(plain);
   };
 
-  const collectRefs = (manifest: BackupGenerationManifest): Array<{ category: BackupChunkCategory; ref: BackupChunkRef }> => {
+  const collectRefs = (
+    manifest: BackupGenerationManifest,
+  ): Array<{ category: BackupChunkCategory; ref: BackupChunkRef }> => {
     const refs: Array<{ category: BackupChunkCategory; ref: BackupChunkRef }> = [];
     for (const b of manifest.books) {
       refs.push({ category: 'books', ref: b.meta });
@@ -439,6 +559,23 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     return refs;
   };
 
+  const checkManifestChunksRecoverable = async (
+    manifest: BackupGenerationManifest,
+  ): Promise<boolean> => {
+    for (const item of collectRefs(manifest)) {
+      const cipher = chunks.get(`${item.category}/${item.ref.key}`);
+      if (!cipher) return false;
+      try {
+        const plain = await decrypt(cipher);
+        if ((await sha256Hex(plain)) !== item.ref.sha256) return false;
+      } catch (err) {
+        if (faults.keystoreUnavailable) throw err;
+        return false;
+      }
+    }
+    return true;
+  };
+
   const toMeta = (m: BackupGenerationManifest): BackupGenerationMeta => ({
     schemaVersion: m.schemaVersion,
     generation: m.generation ?? 0,
@@ -447,14 +584,15 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     contentDigest: m.contentDigest,
     emptyLibraryIntent: m.emptyLibraryIntent,
     summary: m.summary,
+    recoverable: true,
   });
 
   const scanManifests = async (): Promise<{
-    valid: BackupGenerationManifest[];
+    recoverable: BackupGenerationManifest[];
     corruptCount: number;
   }> => {
     const gens = [...manifests.keys()].sort((a, b) => b - a);
-    const valid: BackupGenerationManifest[] = [];
+    const recoverable: BackupGenerationManifest[] = [];
     let corruptCount = 0;
     for (const g of gens) {
       const cipher = manifests.get(g)!;
@@ -465,13 +603,18 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
           corruptCount += 1;
           continue;
         }
-        valid.push(parsed);
+        const ok = await checkManifestChunksRecoverable(parsed);
+        if (!ok) {
+          corruptCount += 1;
+          continue;
+        }
+        recoverable.push(parsed);
       } catch (error) {
         if (faults.keystoreUnavailable) throw error;
         corruptCount += 1;
       }
     }
-    return { valid, corruptCount };
+    return { recoverable, corruptCount };
   };
 
   const computeStorageBytes = (): number => {
@@ -488,6 +631,11 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
         lastError = '本地剩余存储空间不足，已保留原有有效备份';
         throw new Error(lastError);
       }
+      if (faults.failNextPutChunk) {
+        faults.failNextPutChunk = false;
+        lastError = '模拟分片写入失败';
+        throw new Error(lastError);
+      }
       const actualSha = await sha256Hex(text);
       if (sha256 && sha256 !== actualSha) throw new Error('分片 SHA-256 校验失败');
       const fullKey = `${category}/${key}`;
@@ -495,25 +643,42 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       if (existing) {
         try {
           const prevPlain = await decrypt(existing);
-          if ((await sha256Hex(prevPlain)) === actualSha) {
+          const prevSha = await sha256Hex(prevPlain);
+          if (prevSha === actualSha) {
             return { sha256: actualSha, sizeBytes: new TextEncoder().encode(text).byteLength };
           }
+          throw new Error(`不可变分片已存在不同摘要内容，拒绝覆盖: ${fullKey}`);
         } catch (err) {
           if (faults.keystoreUnavailable) throw err;
+          if (err instanceof Error && err.message.includes('拒绝覆盖')) throw err;
+          // 既有分片密文已损坏，允许自愈重写
+          diagEvents.push({ at: Date.now(), event: 'backup.chunk.healing', detail: fullKey });
         }
       }
       const cipher = await encrypt(text);
-      // 写后回读验证
       const verified = await decrypt(cipher);
       if ((await sha256Hex(verified)) !== actualSha) throw new Error('写后回读校验失败');
       chunks.set(fullKey, cipher);
       return { sha256: actualSha, sizeBytes: new TextEncoder().encode(text).byteLength };
     },
 
-    async hasChunks(category, keys) {
+    async hasChunks(category, keys, expectedHashes) {
+      await getAesKey();
       const set = new Set<string>();
       for (const key of keys) {
-        if (chunks.has(`${category}/${key}`)) set.add(key);
+        const cipher = chunks.get(`${category}/${key}`);
+        if (!cipher) continue;
+        try {
+          const plain = await decrypt(cipher);
+          const expected = expectedHashes?.[key];
+          if (expected && (await sha256Hex(plain)) !== expected) {
+            continue;
+          }
+          set.add(key);
+        } catch (err) {
+          if (faults.keystoreUnavailable) throw err;
+          // 损坏分片不计入 existing，迫使重新写入自愈
+        }
       }
       return set;
     },
@@ -529,20 +694,24 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       };
     },
 
-    async commitGeneration(manifestInput, retainCount = 2) {
+    async commitGeneration(manifestInput, retainCount = 2, expectedLatestGeneration) {
       if (faults.diskFull) {
         lastError = '本地剩余存储空间不足，已保留原有有效备份';
         throw new Error(lastError);
       }
       const keep = Math.max(2, retainCount);
       await getAesKey();
+      if (expectedLatestGeneration !== undefined && maxGen > expectedLatestGeneration) {
+        throw new StaleGenerationError(
+          `检测到并发新备份世代（期望基线 v${expectedLatestGeneration}，当前最新 v${maxGen}）`,
+        );
+      }
       const nextGen = maxGen + 1;
       const manifest: BackupGenerationManifest = {
         ...manifestInput,
         schemaVersion: 1,
         generation: nextGen,
       };
-      // 校验所有引用分片可读且匹配摘要
       for (const item of collectRefs(manifest)) {
         const cipher = chunks.get(`${item.category}/${item.ref.key}`);
         if (!cipher) throw new Error(`缺少分片: ${item.category}/${item.ref.key}`);
@@ -560,26 +729,39 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       maxGen = nextGen;
       manifests.set(nextGen, cipher);
 
+      // 原子更新空库意图：仅在新世代提交成功后更新
+      const hasData = manifest.summary.bookCount > 0 || manifest.summary.clonedVoiceCount > 0;
+      if (hasData) opLog.emptyLibraryIntent = false;
+      else if (manifest.emptyLibraryIntent) opLog.emptyLibraryIntent = true;
+
+      // 仅按「完整可恢复版本」计数，确保至少保留 keep (>=2) 个真正可恢复版本
       const scanned = await scanManifests();
-      if (scanned.valid.length > keep) {
-        for (const old of scanned.valid.slice(keep)) {
+      if (scanned.recoverable.length > keep) {
+        for (const old of scanned.recoverable.slice(keep)) {
           if (old.generation) manifests.delete(old.generation);
         }
+        const reachable = new Set<string>();
+        for (const m of scanned.recoverable.slice(0, keep)) {
+          for (const r of collectRefs(m)) reachable.add(`${r.category}/${r.ref.key}`);
+        }
+        let preReadable = true;
+        if (preRestoreCipher) {
+          try {
+            const pre = JSON.parse(await decrypt(preRestoreCipher)) as BackupGenerationManifest;
+            for (const r of collectRefs(pre)) reachable.add(`${r.category}/${r.ref.key}`);
+          } catch {
+            preReadable = false;
+          }
+        }
+        if (preReadable) {
+          for (const k of [...chunks.keys()]) {
+            if (!reachable.has(k)) chunks.delete(k);
+          }
+        }
       }
-      // GC 不可达分片（保留 retained generations + preRestoreSnapshot）
-      const reachable = new Set<string>();
-      for (const m of scanned.valid.slice(0, keep)) {
-        for (const r of collectRefs(m)) reachable.add(`${r.category}/${r.ref.key}`);
-      }
-      if (preRestoreCipher) {
-        const pre = JSON.parse(await decrypt(preRestoreCipher)) as BackupGenerationManifest;
-        for (const r of collectRefs(pre)) reachable.add(`${r.category}/${r.ref.key}`);
-      }
-      for (const k of [...chunks.keys()]) {
-        if (!reachable.has(k)) chunks.delete(k);
-      }
+
       const after = await scanManifests();
-      indexCipher = await encrypt(JSON.stringify({ generations: after.valid.map(toMeta) }));
+      indexCipher = await encrypt(JSON.stringify({ generations: after.recoverable.map(toMeta) }));
       lastError = null;
       diagEvents.push({ at: Date.now(), event: 'backup.generation_committed', detail: `gen=${nextGen}` });
       return toMeta(manifest);
@@ -606,7 +788,7 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
         }
       }
       const scanned = await scanManifests();
-      const metas = scanned.valid.map(toMeta);
+      const metas = scanned.recoverable.map(toMeta);
       if (metas.length > 0) {
         indexCipher = await encrypt(JSON.stringify({ generations: metas }));
       }
@@ -654,7 +836,25 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     },
 
     async savePreRestoreSnapshot(manifest) {
-      preRestoreCipher = await encrypt(JSON.stringify(manifest));
+      if (faults.diskFull) {
+        lastError = '本地剩余存储空间不足，无法保存恢复前快照';
+        throw new Error(lastError);
+      }
+      if (faults.failPreRestoreSnapshot) {
+        lastError = '模拟恢复前快照保存失败';
+        throw new Error(lastError);
+      }
+      const ok = await checkManifestChunksRecoverable(manifest);
+      if (!ok) {
+        throw new Error('恢复前快照引用分片不完整或已损坏');
+      }
+      const cipher = await encrypt(JSON.stringify(manifest));
+      // 写后回读验证
+      const parsed = JSON.parse(await decrypt(cipher)) as BackupGenerationManifest;
+      if (!(await checkManifestChunksRecoverable(parsed))) {
+        throw new Error('恢复前快照写后回读校验失败');
+      }
+      preRestoreCipher = cipher;
     },
 
     async readPreRestoreSnapshot() {
@@ -666,14 +866,26 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
       preRestoreCipher = null;
     },
 
-    async recordOperation(opId, type, targetId) {
-      opLog.operations.push({ opId, type, targetId, status: 'pending', createdAt: Date.now() });
+    async recordOperation(opId, type, targetId, extra) {
+      if (faults.failNextRecordOperation) {
+        faults.failNextRecordOperation = false;
+        throw new Error('模拟删除/恢复意图记录写入失败');
+      }
+      opLog.operations.push({
+        opId,
+        type,
+        targetId,
+        status: 'pending',
+        ...(extra ?? {}),
+        createdAt: Date.now(),
+      });
     },
 
-    async updateOperationStatus(opId, status, emptyLibraryIntent) {
+    async updateOperationStatus(opId, status, emptyLibraryIntent, phase) {
       for (let i = opLog.operations.length - 1; i >= 0; i -= 1) {
         if (opLog.operations[i].opId === opId) {
           opLog.operations[i].status = status;
+          if (phase) opLog.operations[i].phase = phase;
           opLog.operations[i].updatedAt = Date.now();
           break;
         }
@@ -692,6 +904,11 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
         emptyLibraryIntent: opLog.emptyLibraryIntent,
         operations: opLog.operations.map((o) => ({ ...o })),
       };
+    },
+
+    async reportBackgroundFailure(detail) {
+      lastError = detail;
+      diagEvents.push({ at: Date.now(), event: 'backup.background.failed', detail });
     },
 
     async beginRestore() {
@@ -758,6 +975,18 @@ export function createInMemoryEncryptedBackupBridge(): InMemoryEncryptedBackupTe
     rawEncryptedManifests: manifests,
     corruptGeneration(generation: number) {
       manifests.set(generation, new Uint8Array([0x00, 0x01, 0x02, 0x03]));
+    },
+    corruptChunk(category: BackupChunkCategory, key: string, preserveLength = true) {
+      const fullKey = `${category}/${key}`;
+      const existing = chunks.get(fullKey);
+      if (existing && preserveLength) {
+        const corrupted = new Uint8Array(existing);
+        corrupted[corrupted.length - 1] ^= 0xff;
+        corrupted[corrupted.length - 2] ^= 0xaa;
+        chunks.set(fullKey, corrupted);
+      } else {
+        chunks.set(fullKey, new Uint8Array([0x51, 0x47, 0x42, 0x4b, 1, 12, ...new Uint8Array(40)]));
+      }
     },
     corruptIndex() {
       indexCipher = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
