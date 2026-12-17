@@ -3,14 +3,19 @@
  * 角色与音色绑定（阶段 2B）会在本页顶部补上「多人配音 / 单音色通读」切换。
  */
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Chapter, CharacterProfile } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
+import { CharacterDisambiguationModal } from '../components/CharacterDisambiguationModal';
 import { CharacterSheet } from '../components/CharacterSheet';
 import { IdleCacheDialog } from '../components/IdleCacheDialog';
 import { speakerColorVar } from '../core/characterBinding';
+import {
+  detectDisambiguationCandidates,
+  type DisambiguationCandidate,
+} from '../core/characterDisambiguation';
 import { matchVoicesToCharacters } from '../core/aiService';
-import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon } from '../components/icons';
+import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon, SparklesIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import {
   aiAnnotationProgress,
@@ -72,6 +77,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [idleCacheOpen, setIdleCacheOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [disambiguationOpen, setDisambiguationOpen] = useState(false);
   const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
   const [newCharacterName, setNewCharacterName] = useState('');
   const [mergeMode, setMergeMode] = useState(false);
@@ -110,6 +116,18 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     tryOpen();
     return pendingOpenIdleCacheDialogBookId.subscribe(tryOpen);
   }, [book?.id]);
+
+  const disambiguationCandidates = useMemo(
+    () => detectDisambiguationCandidates(characters, chapters),
+    [characters, chapters],
+  );
+  const candidateByPrimaryId = useMemo(() => {
+    const map = new Map<string, DisambiguationCandidate>();
+    for (const c of disambiguationCandidates) {
+      if (!map.has(c.primaryCharacterId)) map.set(c.primaryCharacterId, c);
+    }
+    return map;
+  }, [disambiguationCandidates]);
 
   if (!book) {
     return (
@@ -535,9 +553,34 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               <span class="section-head__meta">{characters.length} 个</span>
             </div>
 
+            <button
+              type="button"
+              class={`disambig-entry${disambiguationCandidates.length > 0 ? ' has-pending' : ''}`}
+              onClick={() => setDisambiguationOpen(true)}
+            >
+              <span class="disambig-entry__main">
+                <SparklesIcon size={15} />
+                <span class="disambig-entry__text">
+                  <span class="disambig-entry__title">模糊人物消歧</span>
+                  <span class="disambig-entry__desc">
+                    {disambiguationCandidates.length > 0
+                      ? '集中处理疑似重复、别名冲突与低频碎片'
+                      : '当前无待处理角色，可随时复查'}
+                  </span>
+                </span>
+              </span>
+              <span class={`chip${disambiguationCandidates.length > 0 ? ' chip--warn' : ''}`}>
+                {disambiguationCandidates.length > 0
+                  ? `待处理 ${disambiguationCandidates.length} 项`
+                  : '已核对'}
+              </span>
+              <ChevronRightIcon size={15} />
+            </button>
+
             <ul class="character-list">
               {characters.map((character) => {
                 const selected = selectedIds.includes(character.id);
+                const candidate = candidateByPrimaryId.get(character.id);
                 return (
                   <li
                     key={character.id}
@@ -570,6 +613,13 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                         <span class="character-name">
                           {character.name}
                           {character.isNarrator && character.name !== '旁白' ? '（旁白）' : ''}
+                          {candidate ? (
+                            <span
+                              class={`chip character-flag${candidate.kind === 'alias_conflict' ? ' chip--warn' : ''}`}
+                            >
+                              {candidate.kindLabel}
+                            </span>
+                          ) : null}
                         </span>
                         <span class="character-meta">
                           {ENGINE_LABEL[character.engine]} · {voiceLabelFor(character)} ·{' '}
@@ -650,6 +700,11 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           setSheetOpen(false);
           setEditingCharacter(null);
         }}
+      />
+
+      <CharacterDisambiguationModal
+        open={disambiguationOpen}
+        onClose={() => setDisambiguationOpen(false)}
       />
 
       <ChapterPreviewDialog chapter={previewChapter} onClose={() => setPreviewChapter(null)} />

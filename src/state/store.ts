@@ -442,37 +442,116 @@ export async function addCharacter(name: string): Promise<CharacterProfile | nul
 }
 
 /** 删除角色：其台词统一归回旁白，避免出现「哑句」 */
-export async function deleteCharacterProfile(characterId: string): Promise<void> {
+export async function deleteCharacterProfile(
+  characterId: string,
+  options: { markManual?: boolean } = {},
+): Promise<number> {
   const { activeChapters, characters, activeBookId } = appStore.get();
-  if (!activeBookId) return;
+  if (!activeBookId) return 0;
   const target = characters.find((character) => character.id === characterId);
-  if (!target || target.isNarrator) return;
+  if (!target || target.isNarrator) return 0;
 
+  const narratorId = characters.find((character) => character.isNarrator)?.id ?? NARRATOR_ID;
+  let moved = 0;
+  const changedChapters: Chapter[] = [];
   const chapters = activeChapters.map((chapter) => {
     let changed = false;
     const lines = chapter.lines.map((line) => {
       if (line.speakerId !== characterId) return line;
       changed = true;
-      return { ...line, speakerId: NARRATOR_ID };
+      moved += 1;
+      return options.markManual
+        ? { ...line, speakerId: narratorId, manualSpeaker: true }
+        : { ...line, speakerId: narratorId };
     });
-    return changed ? { ...chapter, lines } : chapter;
+    if (!changed) return chapter;
+    const nextChapter = { ...chapter, lines };
+    changedChapters.push(nextChapter);
+    return nextChapter;
   });
 
+  // 清理其他角色 independentFrom 中对已删角色的引用
+  const cleanedPeers = characters
+    .filter(
+      (c) =>
+        c.id !== characterId &&
+        c.independentFrom?.some((entry) => entry === characterId || entry === target.name),
+    )
+    .map((c) => ({
+      ...c,
+      independentFrom: (c.independentFrom ?? []).filter(
+        (entry) => entry !== characterId && entry !== target.name,
+      ),
+    }));
+
   appStore.set((prev) => ({ ...prev, activeChapters: chapters }));
-  await Promise.all(chapters.map((chapter) => putChapter(chapter)));
+  await Promise.all(changedChapters.map((chapter) => putChapter(chapter)));
+  await Promise.all(cleanedPeers.map((peer) => putCharacter(peer)));
   await deleteCharacterRecord(characterId);
   await refreshCharacters();
   await recalcSentenceCounts();
+  for (const ch of changedChapters) {
+    if (isChapterLoaded(ch.id)) {
+      const snap = playerEngine.getSnapshot();
+      const wasPlaying = snap.status === 'playing';
+      loadChapter(ch, snap.lineIndex, { skipFlush: true });
+      if (wasPlaying) play();
+    }
+  }
+  notifyBookMetadataOrCharactersChanged(activeBookId);
+  return moved;
+}
+
+/** 消歧归入旁白：复用角色删除并锁定改派句的 manualSpeaker，确保后续重跑不覆盖 */
+export async function reassignCharacterToNarrator(characterId: string): Promise<number> {
+  return deleteCharacterProfile(characterId, { markManual: true });
+}
+
+/** 消歧确认保持独立：持久化独立标记与互不合并关系，重启及后续重跑均保持 */
+export async function confirmCharacterIndependent(
+  primaryId: string,
+  relatedId?: string,
+): Promise<void> {
+  const { characters, activeBookId } = appStore.get();
+  if (!activeBookId) return;
+  const primary = characters.find((c) => c.id === primaryId);
+  if (!primary || primary.isNarrator) return;
+
+  const updates: CharacterProfile[] = [];
+  if (relatedId && relatedId !== primaryId) {
+    const related = characters.find((c) => c.id === relatedId);
+    if (related && !related.isNarrator) {
+      const nextPrimaryIndep = [
+        ...new Set([...(primary.independentFrom ?? []), related.id, related.name.trim()].filter(Boolean)),
+      ];
+      const nextRelatedIndep = [
+        ...new Set([...(related.independentFrom ?? []), primary.id, primary.name.trim()].filter(Boolean)),
+      ];
+      updates.push({ ...primary, disambiguationConfirmed: true, independentFrom: nextPrimaryIndep });
+      updates.push({ ...related, independentFrom: nextRelatedIndep });
+    } else {
+      updates.push({ ...primary, disambiguationConfirmed: true });
+    }
+  } else {
+    updates.push({ ...primary, disambiguationConfirmed: true });
+  }
+
+  await Promise.all(updates.map((u) => putCharacter(u)));
+  await refreshCharacters();
   notifyBookMetadataOrCharactersChanged(activeBookId);
 }
 
-/** 合并角色：sourceIds 的台词改派到 targetId 后删除源角色 */
+/** 合并角色：sourceIds 的台词跨章改派到 targetId（锁定 manualSpeaker）、并入别名、保留目标音色绑定并删除源角色 */
 export async function mergeCharacters(targetId: string, sourceIds: readonly string[]): Promise<number> {
-  const { activeChapters, activeBookId } = appStore.get();
+  const { activeChapters, activeBookId, characters } = appStore.get();
   const sources = new Set(sourceIds.filter((id) => id && id !== targetId));
   if (sources.size === 0) return 0;
 
+  const target = characters.find((c) => c.id === targetId);
+  const sourceProfiles = characters.filter((c) => sources.has(c.id));
+
   let moved = 0;
+  const changedChapters: Chapter[] = [];
   const chapters = activeChapters.map((chapter) => {
     let changed = false;
     const lines = chapter.lines.map((line) => {
@@ -480,16 +559,50 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
       if (nextSpeaker === line.speakerId) return line;
       changed = true;
       moved += 1;
-      return { ...line, speakerId: nextSpeaker };
+      return { ...line, speakerId: nextSpeaker, manualSpeaker: true };
     });
-    return changed ? { ...chapter, lines } : chapter;
+    if (!changed) return chapter;
+    const nextChapter = { ...chapter, lines };
+    changedChapters.push(nextChapter);
+    return nextChapter;
   });
 
+  // 将被合并角色的主名与别名并入目标角色，后续重跑 AI 解析可直接归并到目标角色
+  if (target && !target.isNarrator && sourceProfiles.length > 0) {
+    const mergedAliases = [
+      ...new Set(
+        [
+          ...(target.aliases ?? []),
+          ...sourceProfiles.flatMap((sp) => [sp.name.trim(), ...(sp.aliases ?? []).map((a) => a.trim())]),
+        ].filter((alias) => alias && alias !== target.name.trim() && alias !== '旁白'),
+      ),
+    ];
+    const sourceTokens = new Set(sourceProfiles.flatMap((sp) => [sp.id, sp.name.trim()]));
+    const nextIndependent = target.independentFrom?.filter((entry) => !sourceTokens.has(entry));
+    const updatedTarget: CharacterProfile = {
+      ...target,
+      aliases: mergedAliases,
+      ...(nextIndependent && nextIndependent.length > 0 ? { independentFrom: nextIndependent } : {}),
+    };
+    if (!nextIndependent || nextIndependent.length === 0) {
+      delete updatedTarget.independentFrom;
+    }
+    await putCharacter(updatedTarget);
+  }
+
   appStore.set((prev) => ({ ...prev, activeChapters: chapters }));
-  await Promise.all(chapters.map((chapter) => putChapter(chapter)));
+  await Promise.all(changedChapters.map((chapter) => putChapter(chapter)));
   await Promise.all([...sources].map((id) => deleteCharacterRecord(id)));
   await refreshCharacters();
   await recalcSentenceCounts();
+  for (const ch of changedChapters) {
+    if (isChapterLoaded(ch.id)) {
+      const snap = playerEngine.getSnapshot();
+      const wasPlaying = snap.status === 'playing';
+      loadChapter(ch, snap.lineIndex, { skipFlush: true });
+      if (wasPlaying) play();
+    }
+  }
   if (activeBookId) notifyBookMetadataOrCharactersChanged(activeBookId);
   return moved;
 }
@@ -592,25 +705,73 @@ export async function applyAnnotation(
   };
 
   // 1) characters 数组：纯内存新建或合并（避免在最终事务前向 IndexedDB 写半成品角色）
+  const isBlockedAliasMerge = (existing: CharacterProfile, candidate: AnnotatedCharacter): boolean => {
+    const candidateName = candidate.name.trim();
+    if (existing.name.trim() === candidateName) return false;
+    if (existing.independentFrom?.includes(candidateName)) return true;
+    const candidateTerms = new Set([
+      candidateName,
+      ...(candidate.aliases ?? []).map((a) => a.trim()).filter(Boolean),
+    ]);
+    if (existing.independentFrom?.some((entry) => candidateTerms.has(entry))) return true;
+    // 明确性别冲突（男 vs 女）绝不因别名重叠被自动归并（保护同姓不同性别人物）
+    if (
+      existing.gender &&
+      candidate.gender &&
+      existing.gender !== 'neutral' &&
+      candidate.gender !== 'neutral' &&
+      ((existing.gender === 'male' && candidate.gender === 'female') ||
+        (existing.gender === 'female' && candidate.gender === 'male'))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   for (const ac of result.characters) {
     const name = ac.name.trim();
     if (!name) continue;
-    const existingId =
-      nameToId.get(name) ??
-      (ac.aliases ?? []).map((a) => nameToId.get(a.trim())).find((v): v is string => Boolean(v));
+    let existingId = nameToId.get(name);
+    if (!existingId) {
+      for (const alias of ac.aliases ?? []) {
+        const hitId = nameToId.get(alias.trim());
+        if (!hitId) continue;
+        const candidateExisting = characters.find((c) => c.id === hitId);
+        if (candidateExisting && isBlockedAliasMerge(candidateExisting, ac)) continue;
+        existingId = hitId;
+        break;
+      }
+    }
     if (!existingId) {
       ensureCharacter(name, ac);
       continue;
     }
     const idx = characters.findIndex((c) => c.id === existingId);
     if (idx < 0) continue;
-    const mergedAliases = [
-      ...new Set([
-        ...(characters[idx].aliases ?? []),
-        ...(ac.aliases ?? []).map((a) => a.trim()).filter(Boolean),
-      ]),
-    ];
     const existing = characters[idx];
+    if (isBlockedAliasMerge(existing, ac)) {
+      const profile = makeCharacterProfile(bookId, name, characters.length + 1);
+      if (ac.gender) profile.gender = ac.gender;
+      if (ac.ageGroup) profile.ageGroup = ac.ageGroup;
+      if (ac.voiceDescription) profile.voiceDescription = ac.voiceDescription;
+      if (ac.aliases?.length) {
+        profile.aliases = [...new Set(ac.aliases.map((a) => a.trim()).filter(Boolean))];
+      }
+      characters.push(profile);
+      nameToId.set(name, profile.id);
+      registerAliases(profile.id, profile.aliases);
+      continue;
+    }
+    const blockedTerms = new Set(existing.independentFrom ?? []);
+    const incomingAliases = (ac.aliases ?? [])
+      .map((a) => a.trim())
+      .filter((a) => a && a !== existing.name.trim() && !blockedTerms.has(a));
+    if (name !== existing.name.trim() && !blockedTerms.has(name)) {
+      incomingAliases.push(name);
+    }
+    const mergedAliases = [
+      ...new Set([...(existing.aliases ?? []), ...incomingAliases]),
+    ];
     const keepGender =
       existing.manualProfile || (existing.gender && existing.gender !== 'neutral');
     const keepAge = existing.manualProfile || Boolean(existing.ageGroup);
@@ -622,7 +783,7 @@ export async function applyAnnotation(
       aliases: mergedAliases,
     };
     characters[idx] = updated;
-    nameToId.set(name, existingId);
+    if (!blockedTerms.has(name)) nameToId.set(name, existingId);
     registerAliases(existingId, mergedAliases);
   }
 

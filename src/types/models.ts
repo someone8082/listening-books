@@ -137,6 +137,10 @@ export interface CharacterProfile {
   manualVoice?: boolean;
   /** 用户手动编辑过性别或年龄段：后续 AI 解析不覆写 */
   manualProfile?: boolean;
+  /** 用户已在消歧界面明确确认「保持独立」，重启及重跑后不再重复报低频碎片 */
+  disambiguationConfirmed?: boolean;
+  /** 用户明确确认与之保持独立的角色 ID 或规范名称（如同姓不同人），防止重跑自动合并或重复误报 */
+  independentFrom?: string[];
 }
 
 export interface AudioCacheEntry {
