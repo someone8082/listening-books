@@ -4,9 +4,11 @@
  * 定时关闭、系统离线 TTS 兜底。
  */
 
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { CharacterProfile, ScriptLine } from '../types/models';
 import { findSpeakerCharacter, speakerColorVar } from '../core/characterBinding';
+import { audioBackend } from '../core/audioBackend';
+import { getCachedAudioWithSource } from '../core/audioCache';
 import { formatRate, formatSeekStep, formatRemaining } from '../core/playerEngine';
 import {
   AlarmIcon,
@@ -47,14 +49,21 @@ import {
   usePlaybackProgress,
   usePlayerSnapshot,
   useRealtimeCooldown,
+  computeSegmentCacheKey,
+  forceSynthesizeLineAudio,
+  planChapterSegments,
+  playerEngine,
 } from '../state/player';
 import {
+  appStore,
   addCharacter,
   assignLineSpeaker,
+  saveLineCorrection,
   selectChapter,
   showToast,
   useAppStore,
 } from '../state/store';
+import { LineCorrectionSheet, type LineCorrectionDraft } from '../components/LineCorrectionSheet';
 interface PlayerPageProps {
   onNavigate: (tab: TabKey) => void;
 }
@@ -77,6 +86,11 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const [newAssignName, setNewAssignName] = useState('');
   const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
+  const [correctionTarget, setCorrectionTarget] = useState<ScriptLine | null>(null);
+  const [correctionBusy, setCorrectionBusy] = useState<'preview' | 'save' | null>(null);
+  const [cacheStates, setCacheStates] = useState<Record<string, 'querying' | 'cached-indexeddb' | 'cached-native' | 'missing'>>({});
+  const correctionAbortRef = useRef<AbortController | null>(null);
+  const correctionSeqRef = useRef(0);
   const [readerOpen, setReaderOpen] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const listRef = useRef<HTMLDivElement>(null);
@@ -87,7 +101,75 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
     sync();
     return unsub;
   }, []);
+
+  useEffect(() => {
+    const hadCorrection = correctionTarget !== null || correctionBusy !== null;
+    correctionAbortRef.current?.abort();
+    if (hadCorrection) audioBackend.stop();
+    correctionAbortRef.current = null;
+    correctionSeqRef.current += 1;
+    setCorrectionBusy(null);
+    setCorrectionTarget(null);
+  }, [book?.id, snapshot.chapterId]);
+
+  useEffect(() => {
+    const chapter = chapters[chapterIndex];
+    if (!chapter) {
+      setCacheStates({});
+      return;
+    }
+    const bookId = book?.id;
+    const chapterId = chapter.id;
+    let cancelled = false;
+    const next: Record<string, 'querying' | 'cached-indexeddb' | 'cached-native' | 'missing'> = {};
+    const { segments, plans } = plannedChapter;
+    for (const segment of segments) {
+      next[computeSegmentCacheKey(plans[segment.startIndex], segment)] = 'querying';
+    }
+    setCacheStates(next);
+    void Promise.all(
+      segments.map(async (segment) => {
+        const plan = plans[segment.startIndex];
+        const key = computeSegmentCacheKey(plan, segment);
+        const hit = await getCachedAudioWithSource(key);
+        if (
+          cancelled ||
+          appStore.get().activeBookId !== bookId ||
+          playerEngine.getSnapshot().chapterId !== chapterId
+        ) {
+          return null;
+        }
+        return {
+          key,
+          status: hit
+            ? hit.source === 'native'
+              ? ('cached-native' as const)
+              : ('cached-indexeddb' as const)
+            : ('missing' as const),
+        };
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      setCacheStates((current) => {
+        const merged = { ...current };
+        for (const result of results) {
+          if (result) merged[result.key] = result.status;
+        }
+        return merged;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [chapters, chapterIndex, characters, settings, book?.id, book?.castMode, book?.defaultClonedVoiceId]);
+
+  useEffect(() => () => correctionAbortRef.current?.abort(), []);
   const aiBusy = aiSnap?.status === 'running';
+
+  const plannedChapter = useMemo(
+    () => planChapterSegments(chapters[chapterIndex]?.lines ?? []),
+    [chapters, chapterIndex, characters, settings, book?.castMode, book?.defaultClonedVoiceId],
+  );
 
   const speakerLabel = (speakerId: string): string => {
     const character = findSpeakerCharacter(characters, speakerId);
@@ -143,6 +225,132 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
       chapterIndex,
       detailedDirecting: shouldRetryChapterDetailed(chapter, book.pendingReparse),
     });
+  };
+
+  const cacheStatusForLine = (lineIndex: number): 'querying' | 'cached-indexeddb' | 'cached-native' | 'missing' => {
+    const chapter = chapters[chapterIndex];
+    if (!chapter) return 'missing';
+    const { segments, plans } = planChapterSegments(chapter.lines);
+    const segment = segments.find((item) => lineIndex >= item.startIndex && lineIndex <= item.endIndex);
+    if (!segment) return 'missing';
+    return cacheStates[computeSegmentCacheKey(plans[segment.startIndex], segment)] ?? 'querying';
+  };
+
+  const correctionContextIsCurrent = (line: ScriptLine, sequence: number, signal: AbortSignal): boolean => {
+    const current = appStore.get();
+    const player = playerEngine.getSnapshot();
+    return (
+      !signal.aborted &&
+      sequence === correctionSeqRef.current &&
+      current.activeBookId === book?.id &&
+      player.chapterId === snapshot.chapterId &&
+      current.activeChapters.some(
+        (chapter) => chapter.id === snapshot.chapterId && chapter.lines.some((item) => item.id === line.id),
+      )
+    );
+  };
+
+  const restoreAfterCorrection = (wasPlaying: boolean, chapterId: string, lineIndex: number): void => {
+    const currentState = appStore.get();
+    const chapter = currentState.activeChapters.find((item) => item.id === chapterId);
+    if (!chapter || lineIndex < 0 || lineIndex >= chapter.lines.length) return;
+    loadChapter(chapter, lineIndex, { skipFlush: true });
+    if (wasPlaying) play();
+  };
+
+  const previewCorrection = async (line: ScriptLine, draft: LineCorrectionDraft): Promise<void> => {
+    correctionAbortRef.current?.abort();
+    const controller = new AbortController();
+    correctionAbortRef.current = controller;
+    const sequence = correctionSeqRef.current + 1;
+    correctionSeqRef.current = sequence;
+    const wasPlaying = snapshot.status === 'playing';
+    const chapterId = snapshot.chapterId;
+    const playbackLineIndex = snapshot.lineIndex;
+    let previewFailed = false;
+    pause();
+    setCorrectionBusy('preview');
+    try {
+      const previewLine: ScriptLine = {
+        ...line,
+        speakerId: draft.speakerId,
+        styleTag: draft.styleTag,
+        inlineTag: draft.inlineTag,
+        directingHint: draft.directingHint,
+        manualDirecting: draft.directingTouched || line.manualDirecting,
+      };
+      const result = await forceSynthesizeLineAudio(previewLine, {
+        cacheMode: 'preview',
+        signal: controller.signal,
+      });
+      if (!correctionContextIsCurrent(line, sequence, controller.signal)) return;
+      const previewBytes = new Uint8Array(result.bytes);
+      await audioBackend.play(new Blob([previewBytes.buffer], { type: result.mimeType }), {
+        rate: snapshot.rate,
+      });
+      if (!correctionContextIsCurrent(line, sequence, controller.signal)) return;
+    } catch (error) {
+      previewFailed = true;
+      if (!controller.signal.aborted) showToast(error instanceof Error ? error.message : '试听失败', 'error');
+    } finally {
+      if (correctionSeqRef.current === sequence) {
+        setCorrectionBusy(null);
+        correctionAbortRef.current = null;
+        if (previewFailed) restoreAfterCorrection(wasPlaying, chapterId, playbackLineIndex);
+      }
+    }
+  };
+
+  const saveCorrection = async (line: ScriptLine, draft: LineCorrectionDraft): Promise<void> => {
+    correctionAbortRef.current?.abort();
+    const controller = new AbortController();
+    correctionAbortRef.current = controller;
+    const sequence = correctionSeqRef.current + 1;
+    correctionSeqRef.current = sequence;
+    const wasPlaying = snapshot.status === 'playing';
+    const chapterId = snapshot.chapterId;
+    const playbackLineIndex = snapshot.lineIndex;
+    pause();
+    setCorrectionBusy('save');
+    try {
+      showToast('正在重新合成，将消耗 TTS API 额度', 'info');
+      const correctedLine: ScriptLine = {
+        ...line,
+        speakerId: draft.speakerId,
+        styleTag: draft.styleTag,
+        inlineTag: draft.inlineTag,
+        directingHint: draft.directingHint,
+        manualDirecting: draft.directingTouched || line.manualDirecting,
+      };
+      const result = await forceSynthesizeLineAudio(correctedLine, {
+        cacheMode: 'replace',
+        signal: controller.signal,
+      });
+      if (!correctionContextIsCurrent(line, sequence, controller.signal)) return;
+      const updated = await saveLineCorrection(chapterId, line.id, {
+        ...(draft.speakerId !== line.speakerId ? { speakerId: draft.speakerId } : {}),
+        ...(draft.directingTouched
+          ? {
+              styleTag: draft.styleTag,
+              inlineTag: draft.inlineTag,
+              directingHint: draft.directingHint,
+            }
+          : {}),
+      });
+      if (!correctionContextIsCurrent(line, sequence, controller.signal) || !updated) return;
+      loadChapter(updated, updated.lines.findIndex((item) => item.id === line.id), { skipFlush: true });
+      setCorrectionTarget(null);
+      showToast(result.cacheUpdated ? '已保存并替换这一句音频' : '已保存这一句修正', 'success');
+      if (wasPlaying) play();
+    } catch (error) {
+      if (!controller.signal.aborted) showToast(error instanceof Error ? error.message : '重新合成失败，已保留原音频', 'error');
+      restoreAfterCorrection(wasPlaying, chapterId, playbackLineIndex);
+    } finally {
+      if (correctionSeqRef.current === sequence) {
+        setCorrectionBusy(null);
+        correctionAbortRef.current = null;
+      }
+    }
   };
 
   const { lines, lineIndex, status } = snapshot;
@@ -269,6 +477,15 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         <div class="script-list" ref={listRef}>
           {lines.map((line, index) => {
             const active = index === lineIndex;
+            const cacheStatus = cacheStatusForLine(index);
+            const cacheLabel =
+              cacheStatus === 'querying'
+                ? '查询缓存…'
+                : cacheStatus === 'cached-indexeddb'
+                  ? '已缓存 · 本地'
+                  : cacheStatus === 'cached-native'
+                    ? '已缓存 · 设备'
+                    : '未缓存';
             return (
               <div
                 key={line.id}
@@ -287,12 +504,28 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
                 >
                   {speakerLabel(line.speakerId)}
                 </button>
+                <div class="script-line__meta">
+                  {line.styleTag ? <span class="script-line__tag">{line.styleTag}</span> : null}
+                  {line.inlineTag ? <span class="script-line__tag">{line.inlineTag}</span> : null}
+                  <span class={`script-line__cache script-line__cache--${cacheStatus}`}>
+                    {cacheLabel}
+                  </span>
+                </div>
                 <button
                   type="button"
                   class="script-line__text-btn"
                   onClick={() => jumpToLine(index)}
                 >
                   <span class="script-line__text">{line.text}</span>
+                </button>
+                <button
+                  type="button"
+                  class="script-line__more"
+                  aria-label={`编辑第 ${index + 1} 句`}
+                  title="编辑本句"
+                  onClick={() => setCorrectionTarget(line)}
+                >
+                  ···
                 </button>
                 {active && playing ? <span class="script-line__pulse" aria-hidden="true" /> : null}
               </div>
@@ -512,6 +745,26 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
         open={editingCharacter !== null}
         character={editingCharacter}
         onClose={() => setEditingCharacter(null)}
+      />
+
+      <LineCorrectionSheet
+        open={correctionTarget !== null}
+        line={correctionTarget}
+        characters={characters}
+        busy={correctionBusy}
+        onPreview={(draft) => {
+          if (correctionTarget) void previewCorrection(correctionTarget, draft);
+        }}
+        onSave={(draft) => {
+          if (correctionTarget) void saveCorrection(correctionTarget, draft);
+        }}
+        onClose={() => {
+          correctionAbortRef.current?.abort();
+          audioBackend.stop();
+          correctionAbortRef.current = null;
+          setCorrectionBusy(null);
+          setCorrectionTarget(null);
+        }}
       />
 
       <AiReaderModal

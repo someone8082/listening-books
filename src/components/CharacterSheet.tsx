@@ -6,7 +6,7 @@
  */
 
 import { useEffect, useState } from 'preact/hooks';
-import type { AgeTag, CharacterProfile, CloneSceneMode, GenderTag, TtsEngine } from '../types/models';
+import type { AgeTag, CharacterProfile, CloneSceneMode, ClonedVoice, GenderTag, TtsEngine } from '../types/models';
 import {
   CLONE_SCENE_OPTIONS,
   MIMO_PRESET_VOICES,
@@ -18,6 +18,7 @@ import { ttsManager } from '../core/ttsManager';
 import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { deleteCharacterProfile, saveCharacterProfile, showToast, useAppStore } from '../state/store';
 import { ConfirmDialog } from './Overlay';
+import { VoiceCloneSheet } from './VoiceCloneSheet';
 import { PlayIcon, SoundWaveIcon, StopIcon, TrashIcon } from './icons';
 
 interface CharacterSheetProps {
@@ -53,6 +54,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [cloneSheetOpen, setCloneSheetOpen] = useState(false);
 
   const characterId = character?.id ?? null;
 
@@ -254,7 +256,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
           </div>
 
           {engine === 'mimo_clone' ? (
-            <label class="field">
+            <div class="field">
               <span class="field__label">绑定的克隆音色</span>
               <select
                 class="select-input"
@@ -268,7 +270,11 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
                   </option>
                 ))}
               </select>
-            </label>
+              <button type="button" class="btn btn--ghost btn--sm" onClick={() => setCloneSheetOpen(true)}>
+                ＋ 就地创建克隆音色
+              </button>
+              <span class="field__hint">创建完成后会自动回到此处并选中新音色，当前编辑内容会保留。</span>
+            </div>
           ) : null}
 
           {engine === 'mimo_preset' ? (
@@ -339,6 +345,9 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
               音色资产与演出身份已解耦：改这里不会影响音色库里的原始录音，也不会影响其它角色的绑定。
             </span>
           </div>
+          {engine !== 'system_tts' ? (
+            <p class="sheet__hint">MiMo 试听会发起云端合成请求，可能消耗 API 额度；未填写 Key 时不会发起请求。</p>
+          ) : null}
 
           {!character.isNarrator ? (
             <button
@@ -395,6 +404,18 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
         该角色绑定的音色会一并解绑，原本属于它的台词将统一归到旁白，不会丢失。
       </ConfirmDialog>
     ) : null}
+    <VoiceCloneSheet
+      open={cloneSheetOpen}
+      hasGlobalDefault={Boolean(settings.globalDefaultClonedVoiceId)}
+      setAsGlobalDefaultByDefault={false}
+      allowSetAsGlobalDefault={false}
+      onSaved={(voice: ClonedVoice) => {
+        setClonedVoiceId(voice.id);
+        setEngine('mimo_clone');
+        setCloneSheetOpen(false);
+      }}
+      onClose={() => setCloneSheetOpen(false)}
+    />
     </>
   );
 }

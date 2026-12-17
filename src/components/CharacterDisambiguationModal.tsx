@@ -71,6 +71,7 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
 
   const [filter, setFilter] = useState<'all' | DisambiguationKind>('all');
   const [targetSelections, setTargetSelections] = useState<Record<string, string>>({});
+  const [expandedExamples, setExpandedExamples] = useState<Record<string, boolean>>({});
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -297,6 +298,17 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                     : undefined;
                   const mergeTargets = nonNarrators.filter((c) => c.id !== primary.id);
                   const selectedTargetId = resolveMergeTargetId(candidate);
+                  const showAllExamples = Boolean(expandedExamples[candidate.id]);
+                  const primaryExamples = showAllExamples
+                    ? candidate.examples
+                    : candidate.examples.slice(0, 1);
+                  const relatedExamples = candidate.relatedExamples
+                    ? showAllExamples
+                      ? candidate.relatedExamples
+                      : candidate.relatedExamples.slice(0, 1)
+                    : [];
+                  const hasMoreExamples =
+                    candidate.examples.length > 1 || (candidate.relatedExamples?.length ?? 0) > 1;
 
                   return (
                     <article
@@ -353,7 +365,7 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                         <div class="disambig-examples">
                           <span class="disambig-examples__label">「{primary.name}」原句预览</span>
                           <ul class="disambig-examples__list">
-                            {candidate.examples.map((ex) => (
+                            {primaryExamples.map((ex) => (
                               <li key={`${ex.chapterIndex}:${ex.lineIndex}`}>
                                 <span class="disambig-examples__loc">
                                   第 {ex.chapterIndex + 1} 章 #{ex.lineIndex + 1}
@@ -371,7 +383,7 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                         <div class="disambig-examples disambig-examples--peer">
                           <span class="disambig-examples__label">「{related.name}」对照原句</span>
                           <ul class="disambig-examples__list">
-                            {candidate.relatedExamples.map((ex) => (
+                            {relatedExamples.map((ex) => (
                               <li key={`rel:${ex.chapterIndex}:${ex.lineIndex}`}>
                                 <span class="disambig-examples__loc">
                                   第 {ex.chapterIndex + 1} 章 #{ex.lineIndex + 1}
@@ -382,6 +394,27 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                           </ul>
                         </div>
                       ) : null}
+
+                      {hasMoreExamples ? (
+                        <button
+                           type="button"
+                           class="btn btn--ghost disambig-examples__toggle"
+                           aria-expanded={showAllExamples}
+                           onClick={() =>
+                             setExpandedExamples((prev) => ({
+                               ...prev,
+                               [candidate.id]: !showAllExamples,
+                             }))
+                           }
+                         >
+                           {showAllExamples ? '收起原句' : '查看更多原句'}
+                           {!showAllExamples ? (
+                             <span class="disambig-examples__toggle-count">
+                               （共 {candidate.examples.length + (candidate.relatedExamples?.length ?? 0)} 条）
+                             </span>
+                           ) : null}
+                         </button>
+                       ) : null}
 
                       <div class="disambig-controls">
                         {mergeTargets.length > 0 ? (

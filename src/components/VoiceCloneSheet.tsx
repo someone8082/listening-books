@@ -27,8 +27,14 @@ import { MicIcon, PlayIcon, SoundWaveIcon, StopIcon, UploadIcon } from './icons'
 interface VoiceCloneSheetProps {
   open: boolean;
   hasGlobalDefault: boolean;
+  /** 新建时是否默认勾选「设为全局默认」；书籍/角色就地创建必须关闭，避免污染全局设置。 */
+  setAsGlobalDefaultByDefault?: boolean;
+  /** 禁止时隐藏全局默认选项并确保保存不会修改全局设置。 */
+  allowSetAsGlobalDefault?: boolean;
   /** 传入则为编辑模式：保留 id / createdAt，可选择性替换参考音频 */
   voice?: ClonedVoice | null;
+  /** 新建或保存后回传音色；用于从角色编辑页就地绑定。 */
+  onSaved?: (voice: ClonedVoice) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -66,7 +72,15 @@ function newVoiceId(): string {
     : `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: VoiceCloneSheetProps) {
+export function VoiceCloneSheet({
+  open,
+  hasGlobalDefault,
+  setAsGlobalDefaultByDefault = true,
+  allowSetAsGlobalDefault = true,
+  voice,
+  onSaved,
+  onClose,
+}: VoiceCloneSheetProps) {
   const editing = voice ?? null;
   const [sourceTab, setSourceTab] = useState<'upload' | 'record'>('upload');
   // 默认保留原文件：二次重采样会损伤声纹细节，只有非标准格式/超限时才转码
@@ -90,7 +104,9 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
   const [tagsText, setTagsText] = useState('');
   const [styleMode, setStyleMode] = useState<CloneSceneMode>('pure');
   const [defaultStyle, setDefaultStyle] = useState('');
-  const [setAsDefault, setSetAsDefault] = useState(!hasGlobalDefault);
+  const [setAsDefault, setSetAsDefault] = useState(
+    allowSetAsGlobalDefault && setAsGlobalDefaultByDefault && !hasGlobalDefault,
+  );
   const [saving, setSaving] = useState(false);
 
   const editingId = editing?.id ?? null;
@@ -103,7 +119,9 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
     setTagsText(editing && editing.tags.length > 0 ? editing.tags.join(', ') : '');
     setStyleMode(editing?.styleMode ?? 'pure');
     setDefaultStyle(editing?.defaultStyle ?? '');
-    setSetAsDefault(editing ? false : !hasGlobalDefault);
+    setSetAsDefault(
+      !editing && allowSetAsGlobalDefault && setAsGlobalDefaultByDefault && !hasGlobalDefault,
+    );
     setPrepared(null);
     setSourceFileName('');
     setSourceTab('upload');
@@ -283,7 +301,8 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
         audioDigest: digestBase64(audio.base64Data),
         createdAt: editing?.createdAt ?? Date.now(),
       };
-      await saveClonedVoice(next, { setAsGlobalDefault: setAsDefault });
+      await saveClonedVoice(next, { setAsGlobalDefault: allowSetAsGlobalDefault && setAsDefault });
+      await onSaved?.(next);
       showToast(
         editing ? `已更新音色「${next.name}」` : `已保存克隆音色「${next.name}」`,
         'success',
@@ -541,7 +560,7 @@ export function VoiceCloneSheet({ open, hasGlobalDefault, voice, onClose }: Voic
             </div>
 
             {/* 编辑模式不显示：音色卡已有独立的「设为默认 / 取消默认」 */}
-            {!editing ? (
+            {!editing && allowSetAsGlobalDefault ? (
               <label class="check-row">
                 <input
                   type="checkbox"

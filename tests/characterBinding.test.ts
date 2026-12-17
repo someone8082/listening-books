@@ -130,6 +130,44 @@ describe('resolveVoiceForLine', () => {
     expect(resolved.voiceKey).toContain('v2');
   });
 
+  it('多人模式中未单独绑定音色的旁白优先使用本书默认克隆音色', () => {
+    const unboundNarrator = makeNarratorCharacter('book-1');
+    const resolved = resolveVoiceForLine({
+      line: makeLine(unboundNarrator.id),
+      book: makeBook({ castMode: 'multi', defaultClonedVoiceId: 'v2' }),
+      characters: [unboundNarrator],
+      clonedVoices: voices,
+      settings: makeSettings({}, 'v1'),
+    });
+    expect(resolved.engine).toBe('mimo_clone');
+    expect(resolved.voiceKey).toContain('v2');
+  });
+
+  it('多人模式本书默认音色无效时，旁白回退有效全局克隆音色', () => {
+    const unboundNarrator = makeNarratorCharacter('book-1');
+    const resolved = resolveVoiceForLine({
+      line: makeLine(UNKNOWN_SPEAKER_ID),
+      book: makeBook({ castMode: 'multi', defaultClonedVoiceId: 'deleted' }),
+      characters: [unboundNarrator],
+      clonedVoices: voices,
+      settings: makeSettings({}, 'v1'),
+    });
+    expect(resolved.engine).toBe('mimo_clone');
+    expect(resolved.voiceKey).toContain('v1');
+  });
+
+  it('多人模式中用户明确把旁白设为离线音色时，不被本书默认覆盖', () => {
+    const explicitlyOfflineNarrator = { ...makeNarratorCharacter('book-1'), manualVoice: true };
+    const resolved = resolveVoiceForLine({
+      line: makeLine(explicitlyOfflineNarrator.id),
+      book: makeBook({ castMode: 'multi', defaultClonedVoiceId: 'v2' }),
+      characters: [explicitlyOfflineNarrator],
+      clonedVoices: voices,
+      settings: makeSettings(),
+    });
+    expect(resolved.engine).toBe('system_tts');
+  });
+
   it('单音色模式无克隆音色但设置了全局默认预置音色时，使用具体预置 Voice ID', () => {
     const settings: AppSettings = {
       ...makeSettings(),

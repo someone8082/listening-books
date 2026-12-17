@@ -262,10 +262,8 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
   // 未绑定任何角色（角色表为空）时走旁白设置，再回退预置或系统音色
   if (!character) {
     const fallback = mimoReady
-      ? pickClonedVoice(
-          book.defaultClonedVoiceId ?? settings.globalDefaultClonedVoiceId,
-          clonedVoices,
-        )
+      ? (pickClonedVoice(book.defaultClonedVoiceId, clonedVoices) ??
+        pickClonedVoice(settings.globalDefaultClonedVoiceId, clonedVoices))
       : undefined;
     if (fallback) {
       return {
@@ -293,6 +291,38 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
 
   // 没填 Key 时所有 MiMo 引擎都回退离线音色，而不是播放时报错暂停
   if (!mimoReady) return systemVoice(book.id, 'no-key');
+
+  // 多人模式下未明确绑定在线音色的旁白，按本书默认 → 全局默认 → 预置 → 系统语音回退。
+  // `UNKNOWN_SPEAKER_ID` 也会映射到旁白，因此未知说话人沿用同一条兜底规则。
+  if (character.isNarrator && character.engine === 'system_tts' && !character.manualVoice) {
+    const fallbackClone =
+      pickClonedVoice(book.defaultClonedVoiceId, clonedVoices) ??
+      pickClonedVoice(settings.globalDefaultClonedVoiceId, clonedVoices);
+    if (fallbackClone) {
+      return {
+        engine: 'mimo_clone',
+        bookId: book.id,
+        clonedVoice: fallbackClone,
+        roleStyle,
+        directingHint,
+        voiceKey: voiceFingerprint(fallbackClone),
+        styleKey: buildStyleKey({ engine: 'mimo_clone', character, voice: fallbackClone, settings, line }),
+      };
+    }
+    const fallbackPreset = settings.globalDefaultPresetVoice?.trim();
+    if (fallbackPreset) {
+      return {
+        engine: 'mimo_preset',
+        bookId: book.id,
+        presetVoice: fallbackPreset,
+        roleStyle,
+        directingHint,
+        voiceKey: `preset:${fallbackPreset}`,
+        styleKey: buildStyleKey({ engine: 'mimo_preset', character, settings, line }),
+      };
+    }
+    return systemVoice(book.id, 'narrator-fallback');
+  }
 
   if (character.engine === 'mimo_design') {
     const designPrompt = character.voiceDescription.trim() || character.name;

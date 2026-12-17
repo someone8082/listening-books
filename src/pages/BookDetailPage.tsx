@@ -3,11 +3,12 @@
  * 角色与音色绑定（阶段 2B）会在本页顶部补上「多人配音 / 单音色通读」切换。
  */
 
-import { useEffect, useMemo, useState } from 'preact/hooks';
-import type { Chapter, CharacterProfile } from '../types/models';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { Chapter, CharacterProfile, ClonedVoice } from '../types/models';
 import { ChapterPreviewDialog } from '../components/ChapterPreviewDialog';
 import { CharacterDisambiguationModal } from '../components/CharacterDisambiguationModal';
 import { CharacterSheet } from '../components/CharacterSheet';
+import { VoiceCloneSheet } from '../components/VoiceCloneSheet';
 import { IdleCacheDialog } from '../components/IdleCacheDialog';
 import { speakerColorVar } from '../core/characterBinding';
 import {
@@ -15,6 +16,8 @@ import {
   type DisambiguationCandidate,
 } from '../core/characterDisambiguation';
 import { matchVoicesToCharacters } from '../core/aiService';
+import { MimoRateLimitError, mimoTtsClient } from '../core/mimoTts';
+import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon, SparklesIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import {
@@ -37,9 +40,20 @@ import {
   resumeFromProgress,
   selectChapter,
   setCastMode,
+  setBookDefaultClonedVoice,
   showToast,
   useAppStore,
 } from '../state/store';
+
+export function resolveBookDefaultVoiceId(
+  book: { defaultClonedVoiceId?: string },
+  voices: readonly ClonedVoice[],
+  globalDefaultVoiceId?: string,
+): string | undefined {
+  const validIds = new Set(voices.map((voice) => voice.id));
+  if (book.defaultClonedVoiceId && validIds.has(book.defaultClonedVoiceId)) return book.defaultClonedVoiceId;
+  return globalDefaultVoiceId && validIds.has(globalDefaultVoiceId) ? globalDefaultVoiceId : undefined;
+}
 
 const ENGINE_LABEL: Record<CharacterProfile['engine'], string> = {
   mimo_clone: '克隆',
@@ -77,6 +91,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [idleCacheOpen, setIdleCacheOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
+  const [voicePreviewing, setVoicePreviewing] = useState(false);
+  const voicePreviewRef = useRef<AudioPlaybackHandle | null>(null);
   const [disambiguationOpen, setDisambiguationOpen] = useState(false);
   const [editingCharacter, setEditingCharacter] = useState<CharacterProfile | null>(null);
   const [newCharacterName, setNewCharacterName] = useState('');
@@ -234,6 +251,42 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     if (character.engine === 'mimo_preset') return character.presetVoice ?? '默认预置';
     if (character.engine === 'mimo_design') return '文字捏声';
     return '系统离线';
+  };
+
+  const bookDefaultVoiceId = resolveBookDefaultVoiceId(
+    book,
+    clonedVoices,
+    settings.globalDefaultClonedVoiceId,
+  );
+  const bookDefaultVoice = clonedVoices.find((voice) => voice.id === bookDefaultVoiceId) ?? null;
+
+  const previewBookDefaultVoice = async (): Promise<void> => {
+    if (!bookDefaultVoice || voicePreviewing) return;
+    if (!settings.mimo.apiKey.trim()) {
+      showToast('请先在设置中填写小米 MiMo API Key', 'error');
+      return;
+    }
+    setVoicePreviewing(true);
+    try {
+      const result = await mimoTtsClient.synthesize(
+        {
+          mode: 'mimo_clone',
+          text: '风轻轻吹过长街，灯影里传来熟悉的声音。',
+          clonedVoice: bookDefaultVoice,
+          priority: 'preview',
+        },
+        settings.mimo,
+      );
+      const handle = playAudioBlob(result.blob);
+      voicePreviewRef.current = handle;
+      await handle.finished.catch(() => undefined);
+    } catch (error) {
+      showToast(error instanceof MimoRateLimitError ? error.message : error instanceof Error ? error.message : '试听失败', 'error');
+    } finally {
+      voicePreviewRef.current?.stop();
+      voicePreviewRef.current = null;
+      setVoicePreviewing(false);
+    }
   };
 
   const openCharacterSheet = (character: CharacterProfile): void => {
@@ -548,6 +601,34 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               </p>
             </div>
 
+            <div class="field book-default-voice">
+              <span class="field__label">本书默认音色</span>
+              <select
+                class="select-input"
+                value={bookDefaultVoiceId ?? ''}
+                onChange={(event) => void setBookDefaultClonedVoice(event.currentTarget.value || undefined)}
+              >
+                <option value="">跟随全局默认{settings.globalDefaultClonedVoiceId ? '（克隆）' : ''}</option>
+                {clonedVoices.map((voice) => (
+                  <option key={voice.id} value={voice.id}>
+                    {voice.name} · {voice.gender === 'female' ? '女声' : voice.gender === 'male' ? '男声' : '中性'}
+                  </option>
+                ))}
+              </select>
+              <div class="book-default-voice__actions">
+                <button type="button" class="btn btn--ghost btn--sm" disabled={!bookDefaultVoice || voicePreviewing} onClick={() => void previewBookDefaultVoice()}>
+                  {voicePreviewing ? '试听中…' : '试听'}
+                </button>
+                <button type="button" class="btn btn--ghost btn--sm" onClick={() => setVoiceSheetOpen(true)}>
+                  ＋ 新建音色
+                </button>
+                {book.defaultClonedVoiceId && !bookDefaultVoice ? (
+                  <span class="field__hint">原本书音色已删除，当前已安全回退到有效全局默认。</span>
+                ) : null}
+              </div>
+              <p class="field__hint">音色试听会请求 MiMo 生成语音，可能消耗 API 额度；未填写 Key 时不会发起请求。</p>
+            </div>
+
             <div class="section-head">
               <h2 class="section-head__title">角色与音色</h2>
               <span class="section-head__meta">{characters.length} 个</span>
@@ -700,6 +781,18 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           setSheetOpen(false);
           setEditingCharacter(null);
         }}
+      />
+
+      <VoiceCloneSheet
+        open={voiceSheetOpen}
+        hasGlobalDefault={Boolean(settings.globalDefaultClonedVoiceId)}
+        setAsGlobalDefaultByDefault={false}
+        allowSetAsGlobalDefault={false}
+        onSaved={(voice: ClonedVoice) => {
+          setVoiceSheetOpen(false);
+          void setBookDefaultClonedVoice(voice.id);
+        }}
+        onClose={() => setVoiceSheetOpen(false)}
       />
 
       <CharacterDisambiguationModal
