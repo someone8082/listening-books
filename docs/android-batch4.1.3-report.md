@@ -14,7 +14,7 @@
   三个 APK 已下载并核对 SHA-256、版本 19 / 1.0.19-mocktest。
 - **精简回归 R01–R04 PASS**（R01–R03 三音色交接+离线 24 句；R04 坏记录回退后继续到 12/12）。
   R05/R06 仅单测覆盖；R07 部分（R01 diag 验证 requested/started/ended 各24）；R08 未执行。
-- **P0 数据丢失专项：D01 PASS；D02/D03 重放未复现（部分）；D04（不执行飞行模式）复现 IndexedDB 整库损坏；D05（关闭预取）未复现；D06（仅原生缓存）复现。D07–D08 未完成 / D08 blocked（备份未实现）。**
+- **P0 数据丢失专项：D01 PASS；D02/D03 未复现（部分）；D04 复现；D05 未复现；D06 复现；D07 已整理（7 条现场）。D08 blocked（备份未实现）。**
 - **⚠️ 本轮 Build 19 期间第三次复现 IndexedDB 整库损坏**（`B10-X-repro-20261217-1230/`）：
   Build 19 的 R02 两次「离线 24/24 成功后调 export_diag（点设置 tab）」都触发模拟器宿主异常退出；第二次重启后
   `Corruption: missing start of fragmented record(2)` → 书架 0 本。**根因未定，不能算已修；最高危继续挂起。**
@@ -119,7 +119,7 @@
 | D04 不执行飞行模式，其余一致 | **REPRODUCED** | `build19/D04-no-airplane/`：清缓存→prefetch2→前台12/12自动暂停(idb23/native0/total23)→**不飞行**→am force-stop→am start → 书架0本/idb0；logcat 13:11:05.607 `Corruption: missing start of fragmented record(2)`（④次）。 |
 | D05 关闭预取，其余一致 | **未复现（部分）** | `build19/D05-prefetch-off/`：prefetch0：前台12/12自动暂停(idb23/native0/total23)→飞行→cold start→离线12/12 20.9s(total23未变)→无 corruption；随后 export_diag 致设备 offline。 |
 | D06 仅使用原生缓存 | **REPRODUCED** | `build19/D06-native-only/`：清缓存→闲时缓存第1-2章 done（**idb0 / native24**）→飞行→cold start → 书架0本/idb0；logcat 13:16:31.235 同签名 corruption（⑤次）。 |
-| D07 已发生模拟器异常退出后数据库完整性检查 | 部分（有现场） | 见 §5：Build19 两次退出后第1次重启数据完整(idb17/native24)；第2次重启出现 corruption，书架0/idb0 |
+| D07 已发生模拟器异常退出后数据库完整性检查 | **已整理** | `build19/D07-after-exit-integrity/summary.json`：B18-E1/E2 各少1 key；B18-E3 完好；B19-E1 完好；B19-E2 corruption；B19-D04/D06 corruption — 退出后完整性不一。 |
 | D08 备份功能后模拟丢失与恢复 | **BLOCKED** | Batch 4.2 仅交设计（`docs/android-batch4.2-data-protection-design.md`），未实现，无法测 |
 
 - 全专项要求的「同一时间基准记录操作时点 / 数据库事务开始成功中止 / emulator 输出与宿主退出原因 / 存储空间/完整正文摘要逐轮检查」
@@ -157,7 +157,7 @@
 
 1. **IndexedDB 整库损坏第三次复现（Build19）** — 最高危、根因未知、不能算已修；`B10-X-repro-20261217-1230/`。
 2. 模拟器宿主异常退出频发（Build18 3 次 + Build19 多次）；与 export_diag 点设置/点本书 tab 关联待进一步隔离。
-3. D07–D08 未做（D08 blocked）；D02/D03/D05 仅重放一轮、R05/R06 仅单测；R08 未做；事务/时点日志未做 → 待补。
+3. D08 blocked（备份未实现）；D02/D03/D05 仅重放一轮、R05/R06 仅单测；R08 未做；事务/时点日志未做 → 待补。
 4. `player.cache.cleanup_failed` 后未做「本次会话已确认失效来源集合」（审核可选建议）。
 5. 所有验证仍为模拟器 + mock；未用真机/真实 API Key/私人书/旧版 cn.qinggu.tts。
 6. Build 19 定位为数据安全专项测试版；**正式发布/旧版真实数据迁移仍暂缓**。
