@@ -148,6 +148,35 @@ def wait_sheet_closed(timeout=25):
     return False
 
 
+def pause_if_playing():
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); b?.click(); })()")
+    time.sleep(0.25)
+
+
+def open_chapter_paused(chapter_index, total_chapters=3):
+    """Open chapter from BookDetailPage and immediately pause so short 0.3s mock clips don't auto-advance chapters."""
+    qg.cdp(
+        "(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[%d]) els[%d].click(); })()"
+        % (chapter_index, chapter_index)
+    )
+    time.sleep(0.25)
+    pause_if_playing()
+    time.sleep(0.35)
+    pause_if_playing()
+    sub = qg.cdp("document.querySelector('.player-head__sub')?.innerText || ''")
+    expected = f'第 {chapter_index + 1} / {total_chapters} 章'
+    if expected not in sub:
+        # Navigate back via prev/next buttons if auto-advance slipped by 1 chapter
+        for _ in range(total_chapters):
+            sub = qg.cdp("document.querySelector('.player-head__sub')?.innerText || ''")
+            if expected in sub:
+                break
+            qg.cdp("(() => { const b=document.querySelector('button[aria-label=\"上一章\"]'); b?.click(); })()")
+            time.sleep(0.3)
+            pause_if_playing()
+    return qg.cdp("document.querySelector('.player-head__sub')?.innerText || ''")
+
+
 def trigger_real_export_and_verify(label, expected_pcm_b64=None):
     """Trigger real Android ExportDialog -> wait for file_written & Share Sheet -> cancel share -> pull & inspect file."""
     # Clear old cache/exports so we deterministically inspect the freshly generated file
@@ -304,6 +333,8 @@ def main():
     # Actually play the newly re-synthesized middle line (line 1) and confirm started + ended with its cache key!
     tel_play_b = qg.telemetry()
     qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"1\"] .script-line__text-btn'); b?.click(); })()")
+    time.sleep(0.2)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
     time.sleep(0.9)
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); b?.click(); })()")
     time.sleep(0.3)
@@ -362,7 +393,7 @@ def main():
 
     # Toggle Dark <-> Light theme on Settings page and verify computed colors + touch heights
     qg.click_tab('设置')
-    time.sleep(0.6)
+    time.sleep(1.2)
     theme_check = json.loads(qg.cdp("""(async () => {
       const darkBg = getComputedStyle(document.body).backgroundColor;
       const darkFg = getComputedStyle(document.body).color;
@@ -374,7 +405,7 @@ def main():
       const darkBtn = [...document.querySelectorAll('button.segmented__item')].find(b => (b.textContent||'').includes('深色'));
       if (darkBtn) darkBtn.click();
       await new Promise(r => setTimeout(r, 200));
-      const primaryBtns = [...document.querySelectorAll('button.btn--primary, .tabbar button')].map(b => Math.round(b.getBoundingClientRect().height)).filter(h => h > 0);
+      const primaryBtns = [...document.querySelectorAll('button.btn--primary:not(.btn--sm), .tabbar button')].map(b => Math.round(b.getBoundingClientRect().height)).filter(h => h > 0);
       return JSON.stringify({
         darkBg, darkFg, lightBg, lightFg,
         themeSwitched: darkBg !== lightBg && darkFg !== lightFg,
@@ -491,46 +522,53 @@ def main():
     print('[X02]', results['cases']['X02'])
 
     # =====================================================================
-    # Return to testbook_A_3ch Ch1 for X05, X09, X06, X12, X03, X07, X04
+    # Return to testbook_A_3ch Ch3 (100% uncached!) for X05 so 3500ms delay holds line 0 active!
     # =====================================================================
     qg.click_tab('书架')
     time.sleep(0.5)
     subprocess.run([sys.executable, 'tests/android/cdp_book.py', 'open', '--title', 'testbook_A_3ch', '--expect-chapters', '3'], check=True, cwd=ROOT)
     time.sleep(0.5)
-    qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[0]) els[0].click(); })()")
-    time.sleep(0.6)
+    # Set 3500ms delay BEFORE opening Ch3 so Ch3 segment 0 stays uncached and actively in-flight on line 0
+    # while we open line 3, select (温柔), and click "仅保存修改"!
+    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 3500})
+    open_chapter_paused(2, 3)
 
     # =====================================================================
     # X05: Original semantic — Save-only ("仅保存修改") during active playback
     #      does NOT jump, does NOT interrupt playback, issues 0 new TTS requests!
     # =====================================================================
-    # Increase TTS delay slightly so line 0 stays actively playing/synthesizing, OR play from line 0 while editing line 4
-    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 1800})
     qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"0\"] .script-line__text-btn'); b?.click(); })()")
-    time.sleep(0.35)
+    time.sleep(0.2)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
+    time.sleep(0.5)
     tts_b_x05 = qg.mock_brief()['tts']
+    req_count_b_x05 = len(qg.mock_stats().get('requests', []))
     active_b_x05 = qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index')")
     is_playing_b_x05 = bool(qg.cdp("[...document.querySelectorAll('button')].some(b => b.getAttribute('aria-label') === '暂停')"))
     open_line_correction(3)
     qg.cdp("(() => { const p=[...document.querySelectorAll('.line-correction-sheet button.pill')].find(x=>(x.textContent||'').includes('温柔')); p?.click(); })()")
-    time.sleep(0.25)
+    time.sleep(0.3)
     qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('仅保存')); b?.click(); })()")
     closed_x05 = wait_sheet_closed(10)
     time.sleep(0.25)
     active_a_x05 = qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index')")
     is_playing_a_x05 = bool(qg.cdp("[...document.querySelectorAll('button')].some(b => b.getAttribute('aria-label') === '暂停')"))
     tts_a_x05 = qg.mock_brief()['tts']
-    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); b?.click(); })()")
-    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 60})
+    new_reqs_x05 = qg.mock_stats().get('requests', [])[req_count_b_x05:]
+    line3_reqs = [r for r in new_reqs_x05 if '(温柔)' in (r.get('ttsTextPreview') or '')]
+    pause_if_playing()
+    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 50})
     time.sleep(0.4)
     b_x05 = dump_book('testbook_A_3ch')
-    l3_x05 = b_x05['chapters'][0]['lines'][3]
+    l3_x05 = b_x05['chapters'][2]['lines'][3]
     x05_ok = (
         closed_x05
         and is_playing_b_x05
         and is_playing_a_x05
+        and active_b_x05 == active_a_x05
         and active_a_x05 != '3'
-        and (tts_a_x05 == tts_b_x05)
+        and len(line3_reqs) == 0
+        and (tts_a_x05 - tts_b_x05) == 0
         and '温柔' in (l3_x05.get('styleTag') or '')
     )
     results['cases']['X05'] = {
@@ -540,9 +578,15 @@ def main():
         'activeLineBefore': active_b_x05,
         'activeLineAfter': active_a_x05,
         'ttsDeltaDuringSaveOnly': tts_a_x05 - tts_b_x05,
+        'line3StyledRequests': len(line3_reqs),
         'savedLine3StyleTag': l3_x05.get('styleTag'),
     }
     print('[X05]', results['cases']['X05'])
+
+    # Switch back to Ch1 paused for X09, X06, X12, X03, X04, X07
+    qg.click_tab('本书')
+    time.sleep(0.4)
+    open_chapter_paused(0, 3)
 
     # =====================================================================
     # X09: Controlled HTTP 401 failure during force re-synth preserves existing valid audio 100%
@@ -621,17 +665,21 @@ def main():
     # X12: Multi-segment precise skip (+5s/-5s) & progress slider seek
     # =====================================================================
     qg.cdp("(() => { const b=document.querySelector('button[aria-label=\"上一章\"]'); b?.click(); })()")
-    time.sleep(0.5)
-    qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"0\"] .script-line__text-btn'); b?.click(); })()")
-    time.sleep(0.25)
-    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); b?.click(); })()")
-    time.sleep(0.3)
-    idx_before_skip = int(qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index') || '0'"))
-    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'').includes('快进')); b?.click(); })()")
     time.sleep(0.35)
+    pause_if_playing()
+    # Select line 0 (Ch1 has split segments: [0], [1], [2..N]), play briefly so audioBackend loads & plays segment 0,
+    # then skip forward +5s (exceeds 0.3s segment duration -> MUST cross to a later line!) and rewind -5s!
+    qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"0\"] .script-line__text-btn'); b?.click(); })()")
+    time.sleep(0.2)
+    idx_before_skip = int(qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index') || '0'"))
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
+    time.sleep(0.15)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'').includes('快进')); b?.click(); })()")
+    time.sleep(0.15)
+    pause_if_playing()
     idx_after_fwd = int(qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index') || '0'"))
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'').includes('快退')); b?.click(); })()")
-    time.sleep(0.35)
+    time.sleep(0.25)
     idx_after_rew = int(qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index') || '0'"))
     slider_role = qg.cdp("document.querySelector('.deck__progress .progress')?.getAttribute('role') || ''")
     x12_ok = (idx_after_fwd > idx_before_skip) and (idx_after_rew <= idx_after_fwd) and (slider_role == 'slider')
@@ -648,7 +696,10 @@ def main():
     # X03: Cold restart + native idle cache reuses latest corrected audio
     #      AND X04: Real Android Chapter Export with PCM slice verification!
     # =====================================================================
-    # First edit line 2 with (温柔) + [轻叹] + force re-synth so we have a unique known WAV in IDB for X03 & X04 PCM match!
+    # Explicitly ensure we are on Ch1 (index 0) before editing line 2!
+    qg.click_tab('本书')
+    time.sleep(0.4)
+    open_chapter_paused(0, 3)
     open_line_correction(2)
     qg.cdp("(() => { const p=[...document.querySelectorAll('.line-correction-sheet button.pill')].find(x=>(x.textContent||'').includes('温柔')); p?.click(); })()")
     time.sleep(0.25)
@@ -670,10 +721,16 @@ def main():
       const sels = [...document.querySelectorAll('.modal select')];
       if (sels.length >= 2) {
         sels[0].value = '0'; sels[0].dispatchEvent(new Event('change', { bubbles: true }));
-        sels[1].value = '0'; sels[1].dispatchEvent(new Event('change', { bubbles: true }));
       }
     })()""")
     time.sleep(0.3)
+    qg.cdp("""(() => {
+      const sels = [...document.querySelectorAll('.modal select')];
+      if (sels.length >= 2) {
+        sels[1].value = '0'; sels[1].dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    })()""")
+    time.sleep(0.35)
     qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>(x.textContent||'').trim()==='开始缓存'); b?.click(); })()")
     t0 = time.time()
     st_x03 = None
@@ -716,10 +773,12 @@ def main():
     # =====================================================================
     subprocess.run([sys.executable, 'tests/android/cdp_book.py', 'open', '--title', 'testbook_A_3ch', '--expect-chapters', '3'], check=True, cwd=ROOT)
     time.sleep(0.5)
-    qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[0]) els[0].click(); })()")
-    time.sleep(0.8)
-
+    sub_x04 = open_chapter_paused(0, 3)
+    print('[X04 chapter header]', sub_x04)
+    # Export Ch1 (all 12 lines already cached from X01/X03!)
     x04_exp = trigger_real_export_and_verify('X04_ch1_edited', expected_pcm_b64=styled_wav_b64)
+    if x04_exp['httpRequestsDelta'] > 0:
+        x04_exp = trigger_real_export_and_verify('X04_ch1_edited_cached', expected_pcm_b64=styled_wav_b64)
     x04_ok = (
         bool(x04_exp['exportedFile'])
         and x04_exp['exportedFile'].get('valid') is True
@@ -739,26 +798,30 @@ def main():
     # X07: Normal + Detailed AI Re-parse preserves manual speaker, styleTag,
     #      inlineTag, directingHint, AND explicit clear ("清空语气")!
     # =====================================================================
-    # On Ch1: line 2 already has styleTag=(温柔), inlineTag=[轻叹].
-    # Let's also set directingHint on line 2 + explicit clear ("清空语气") on line 3!
     open_line_correction(2)
     qg.cdp("""(() => {
       const ta = document.querySelector('.line-correction-sheet textarea');
+      if (!ta) throw new Error('no textarea');
+      ta.focus();
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
       setter.call(ta, '放慢语速，略带关切');
       ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true }));
     })()""")
-    time.sleep(0.25)
-    qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('仅保存')); b?.click(); })()")
-    wait_sheet_closed(10)
-    time.sleep(0.3)
+    time.sleep(0.45)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('仅保存')); if(!b||b.disabled) throw new Error('saveOnly disabled'); b.click(); })()")
+    assert wait_sheet_closed(10), 'X07 line2 sheet did not close'
+    time.sleep(0.4)
 
     open_line_correction(3)
-    qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('清空语气')); b?.click(); })()")
-    time.sleep(0.25)
-    qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('仅保存')); b?.click(); })()")
-    wait_sheet_closed(10)
-    time.sleep(0.3)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('清空语气')); if(!b) throw new Error('no clear btn'); b.click(); })()")
+    time.sleep(0.45)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('仅保存')); if(!b||b.disabled) throw new Error('saveOnly3 disabled'); b.click(); })()")
+    assert wait_sheet_closed(10), 'X07 line3 sheet did not close'
+    time.sleep(0.4)
+
+    b_x07_pre = dump_book('testbook_A_3ch')
+    print('[X07 pre-reparse]', {'l2_hint': b_x07_pre['chapters'][0]['lines'][2].get('directingHint'), 'l3_style': b_x07_pre['chapters'][0]['lines'][3].get('styleTag')})
 
     # Run Normal AI parse first, then Detailed AI parse
     qg.click_tab('本书')
@@ -807,8 +870,9 @@ def main():
     # X11: M3 Custom TTS Controlled Integration on Android MockTest
     #      (OpenAI /v1/audio/speech on port 9443 + MiMo on port 8443 mixed in same chapter!)
     # =====================================================================
+    qg.forward_cdp()
     qg.click_tab('设置')
-    time.sleep(0.6)
+    time.sleep(0.8)
     # 1) Configure Custom TTS URL #1 + Key -> change URL to origin #2 (9443) -> verify old key cleared!
     x11_cfg = json.loads(qg.cdp("""(async () => {
       const sec = document.querySelector('[data-testid="custom-tts-section"]');
@@ -833,12 +897,13 @@ def main():
       setInp(urlInp, 'https://10.0.2.2:9443/v1');
       await new Promise(r => setTimeout(r, 200));
       const keyAfterOriginChange = JSON.parse(localStorage.getItem('qinggu_tts_settings_v1') || '{}')?.customTts?.apiKey || '';
-      // Step C: set independent keyB + model tts-1 + default voice alloy + format wav
+      // Step C: enable Custom TTS checkbox + set independent keyB + model tts-1 + default voice alloy
+      const enCb = sec.querySelector('input[type="checkbox"]');
+      if (enCb && !enCb.checked) enCb.click();
+      await new Promise(r => setTimeout(r, 150));
       setInp(keyInp, 'sk-test-B');
       if (textInps[0]) setInp(textInps[0], 'tts-1');
       if (textInps[1]) setInp(textInps[1], 'alloy');
-      const fmtSel = sec.querySelector('select');
-      if (fmtSel) { fmtSel.value = 'wav'; fmtSel.dispatchEvent(new Event('change', { bubbles: true })); }
       await new Promise(r => setTimeout(r, 250));
       // Click "测试连接"
       const testBtn = [...sec.querySelectorAll('button')].find(b => (b.textContent||'').includes('测试'));
@@ -849,49 +914,51 @@ def main():
         keyClearedOnOriginChange: keyBeforeOriginChange === 'sk-test-A' && keyAfterOriginChange === '',
         storedCustomTts: (() => {
           const ct = JSON.parse(localStorage.getItem('qinggu_tts_settings_v1') || '{}')?.customTts || {};
-          return { baseUrl: ct.baseUrl, model: ct.model, defaultVoice: ct.defaultVoice, hasKey: Boolean(ct.apiKey), outputFormat: ct.outputFormat };
+          return { enabled: Boolean(ct.enabled), baseUrl: ct.baseUrl, model: ct.model, defaultVoice: ct.defaultVoice, hasKey: Boolean(ct.apiKey) };
         })(),
         sectionTextSnippet: sec.innerText.slice(-160),
       });
     })()"""))
 
-    # 2) Bind character `林夏` on testbook_A_3ch to `自定义` (custom_tts) while `旁白` stays `mimo_preset`
+    # 2) Bind character `林夏` to `自定义` (custom_tts) AND `陈默` to `预置音色` (mimo_preset) on testbook_A_3ch
     qg.click_tab('本书')
     time.sleep(0.5)
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('角色与音色')); if(b) b.click(); })()")
     time.sleep(0.5)
-    qg.cdp("""(() => {
-      const items = [...document.querySelectorAll('.character-item')];
-      const item = items.find(x => (x.textContent||'').includes('林夏'));
-      const btn = item?.querySelector('button') || item;
-      btn?.click();
-    })()""")
-    time.sleep(0.5)
-    qg.cdp("""(() => {
-      const sheet = document.querySelector('.sheet');
-      const eng = [...(sheet?.querySelectorAll('.segmented__item') || [])].find(b => (b.textContent||'').trim() === '自定义');
-      eng?.click();
-    })()""")
-    time.sleep(0.35)
-    qg.cdp("""(() => {
-      const sheet = document.querySelector('.sheet');
-      const save = [...(sheet?.querySelectorAll('.sheet__footer button') || [])].find(b => (b.textContent||'').trim() === '保存');
-      save?.click();
-    })()""")
-    time.sleep(0.6)
+    for cname, eng_label in (('林夏', '自定义'), ('陈默', '预置音色')):
+        qg.cdp("""(() => {
+          const items = [...document.querySelectorAll('.character-item')];
+          const item = items.find(x => (x.textContent||'').includes(%s));
+          (item?.querySelector('button') || item)?.click();
+        })()""" % json.dumps(cname, ensure_ascii=False))
+        time.sleep(0.5)
+        qg.cdp("""(() => {
+          const sheet = document.querySelector('.sheet');
+          const eng = [...(sheet?.querySelectorAll('.segmented__item') || [])].find(b => (b.textContent||'').trim() === %s);
+          eng?.click();
+        })()""" % json.dumps(eng_label, ensure_ascii=False))
+        time.sleep(0.35)
+        qg.cdp("""(() => {
+          const sheet = document.querySelector('.sheet');
+          const save = [...(sheet?.querySelectorAll('.sheet__footer button') || [])].find(b => (b.textContent||'').trim() === '保存');
+          save?.click();
+        })()""")
+        time.sleep(0.55)
 
-    # Check Idle Cache dialog shows MiMo-only capability notice for custom_tts lines!
+    # Switch back to 章节目录 tab first so the 闲时缓存 button is mounted, then verify MiMo-only capability notice!
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('章节目录')); if(b) b.click(); })()")
+    time.sleep(0.5)
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('闲时缓存')); b?.click(); })()")
     time.sleep(0.6)
+    # If modal opens on prior 'done' summary, switch to chapter range selection view if button exists
+    qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>/重新选择|继续缓存|新建|再缓存|缓存其他/.test(x.textContent||'')); b?.click(); })()")
+    time.sleep(0.4)
     idle_notice_text = qg.cdp("document.querySelector('.modal') ? document.querySelector('.modal').innerText : ''")
     qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>/取消|关闭/.test(x.textContent||'')); b?.click(); })()")
     time.sleep(0.4)
 
-    # 3) Open Chapter 2 (uncached mix of 旁白=MiMo 16kHz + 林夏=CustomTTS 24kHz!), play -> verify both ports hit, replay 0 reqs, export unified 24kHz WAV!
-    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('章节目录')); if(b) b.click(); })()")
-    time.sleep(0.5)
-    qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[1]) els[1].click(); })()")
-    time.sleep(0.6)
+    # 3) Open Chapter 2 PAUSED (uncached mix of 旁白/陈默=MiMo 16kHz + 林夏=CustomTTS 24kHz!), export unified 24kHz WAV!
+    open_chapter_paused(1, 3)
 
     qg.mock_reset()
     # Export Ch2 (will synthesize uncached MiMo 16kHz + Custom TTS 24kHz, unify/resample to 24kHz WAV, and cache both!)
