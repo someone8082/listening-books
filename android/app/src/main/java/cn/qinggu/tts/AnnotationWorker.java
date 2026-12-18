@@ -77,6 +77,9 @@ public final class AnnotationWorker extends Worker {
     @Override @NonNull
     public Result doWork() {
         try {
+            if (getRunAttemptCount() >= 5) {
+                return Result.success(new Data.Builder().putString("message", "系统多次中断解析，进度已保留，请手动继续").build());
+            }
             setForegroundAsync(foreground("正在准备章节")).get(15, TimeUnit.SECONDS);
             main.post(this::startRuntime);
             while (!finished.await(5, TimeUnit.SECONDS)) {
@@ -111,7 +114,7 @@ public final class AnnotationWorker extends Worker {
     }
 
     private void startRuntime() {
-        if (isStopped() || finished.getCount() == 0) return;
+        if (closed.get() || isStopped() || finished.getCount() == 0) return;
         try {
             runtime = new WebView(getApplicationContext());
             runtime.getSettings().setAllowFileAccess(false);
@@ -164,6 +167,7 @@ public final class AnnotationWorker extends Worker {
 
         @JavascriptInterface
         public void progress(String value, String label) {
+            if (!isStopped() && label.startsWith("正在重试解析")) transport.noteRetry();
             if (isStopped()) return;
             heartbeat = android.os.SystemClock.elapsedRealtime();
             setProgressAsync(new Data.Builder().putString("progress", value).build());

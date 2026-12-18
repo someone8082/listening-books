@@ -21,9 +21,13 @@ import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon, SparklesIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import {
+  type AiAnnotationProgress,
   aiAnnotationProgress,
   aiDetailedDirectingStore,
   cancelAiAnnotation,
+  isAiAnnotationRunning,
+  stopAiAnnotationAndWait,
+  switchAnnotation,
   discardPendingBookReparse,
   resumeBookReparse,
   setAiDetailedDirecting,
@@ -35,6 +39,8 @@ import { idleCacheProgress, pendingOpenIdleCacheDialogBookId } from '../state/id
 import { play } from '../state/player';
 import {
   addCharacter,
+  appStore,
+  openBook,
   applyVoiceMatches,
   mergeCharacters,
   resumeFromProgress,
@@ -44,6 +50,20 @@ import {
   showToast,
   useAppStore,
 } from '../state/store';
+
+export function annotationHint(
+  currentId: string,
+  task: Pick<AiAnnotationProgress, 'bookId' | 'bookTitle' | 'status' | 'message'> | null,
+  remaining: number,
+): string {
+  if (!task) return '';
+  if (task.bookId === currentId) return task.message;
+  if (task.status !== 'running') return '';
+  const action = remaining > 0
+    ? `本书进度已保留，剩 ${remaining} 章。请等该任务结束，或切回该书暂停后，再继续本书解析。`
+    : '请等该任务结束，或切回该书暂停后，再解析本书。';
+  return `《${task.bookTitle}》正在后台解析。${action}`;
+}
 
 export function resolveBookDefaultVoiceId(
   book: { defaultClonedVoiceId?: string },
@@ -134,6 +154,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeTarget, setMergeTarget] = useState('');
   const [detailedDirecting, setDetailedDirectingView] = useState(aiDetailedDirectingStore.get);
+  const [switchBusy, setSwitchBusy] = useState(false);
   const [matchBusy, setMatchBusy] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
   const [cacheSnap, setCacheSnap] = useState(idleCacheProgress.get);
@@ -205,12 +226,14 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   ).length;
   const sameBookAiSnap = aiSnap && aiSnap.bookId === book.id ? aiSnap : null;
   const aiRunning = sameBookAiSnap?.status === 'running';
-  const aiBusy = aiSnap?.status === 'running' || matchBusy;
+  const otherTask = aiSnap?.status === 'running' && aiSnap.bookId !== book.id ? aiSnap : null;
+  const aiBusy = aiSnap?.status === 'running' || matchBusy || switchBusy;
   const bookPendingReparse =
     book.pendingReparse && book.pendingReparse.remainingChapterIds.length > 0
       ? book.pendingReparse
       : null;
 
+  const aiHint = annotationHint(book.id, aiSnap, bookPendingReparse?.remainingChapterIds.length ?? 0);
   const effectiveDetailed = bookPendingReparse
     ? bookPendingReparse.detailedDirecting
     : detailedDirecting;
@@ -226,6 +249,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   };
 
   const runAnnotateAll = (forceReparseAll = false): void => {
+    if (forceReparseAll && !window.confirm('确认重新解析全书？将保留人工校正，重新请求全部章节。')) return;
     void startAnnotateBook({
       bookId: book.id,
       bookTitle: book.title,
@@ -239,6 +263,26 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
       bookId: book.id,
       bookTitle: book.title,
     });
+  };
+
+  const switchToHere = async (): Promise<void> => {
+    if (!otherTask || switchBusy || aiAnnotationProgress.get()?.bookId !== otherTask.bookId) return;
+    if (!window.confirm(`暂停《${otherTask.bookTitle}》并解析《${book.title}》？已完成章节会保留，当前未完成章节可能需要重新请求。`)) return;
+    setSwitchBusy(true);
+    try {
+      await switchAnnotation(
+        () => stopAiAnnotationAndWait(otherTask.bookId, '切换解析任务'),
+        () => appStore.get().activeBookId === book.id && !isAiAnnotationRunning(),
+        () => bookPendingReparse ? runResumeReparse() : runAnnotateAll(),
+      );
+      if (aiAnnotationProgress.get()?.bookId === otherTask.bookId && isAiAnnotationRunning()) {
+        showToast('原任务尚未停止，请稍后重试', 'info');
+      }
+    } catch {
+      showToast('未能确认原任务已暂停，本书未启动', 'error');
+    } finally {
+      setSwitchBusy(false);
+    }
   };
 
   const runMatchVoices = async (): Promise<void> => {
@@ -492,6 +536,27 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           <div class="stack">
             <div class="field">
               <span class="field__label">AI 角色解析（BYOK）</span>
+              <progress aria-label="本书已解析章节" value={book.aiParsedChapters} max={Math.max(1, book.chapterCount)}
+                style={{ width: '100%', accentColor: 'var(--success)' }} />
+              {otherTask ? (
+                <div class="stack">
+                  <p class="sheet__hint" role="status">
+                    {aiHint} {otherTask.currentChapterNumber > 0 ? `原书第 ${otherTask.currentChapterNumber} 章` : ''}
+                  </p>
+                  <div class="pill-row">
+                    <button type="button" class="btn btn--ghost" disabled={switchBusy}
+                      onClick={() => void openBook(otherTask.bookId).catch(() => showToast('原书无法打开', 'error'))}>
+                      查看原书任务
+                    </button>
+                    {bookPendingReparse || unparsedCount > 0 ? (
+                      <button type="button" class="btn btn--primary" disabled={switchBusy || matchBusy}
+                        onClick={() => void switchToHere()}>
+                        {switchBusy ? '正在暂停原书…' : '暂停原书并切换'}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
               <div class="pill-row">
                 <button
                   type="button"
@@ -594,13 +659,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                   ）
                 </span>
               </label>
-              {sameBookAiSnap?.message ? (
+              {!otherTask && aiHint ? (
                 <p class="sheet__hint" role="status">
-                  {sameBookAiSnap.message}
-                </p>
-              ) : aiSnap?.status === 'running' ? (
-                <p class="sheet__hint" role="status">
-                  《{aiSnap.bookTitle}》正在后台解析。本书尚未启动，切回原书可暂停任务。
+                  {aiHint}
                 </p>
               ) : null}
               <p class="sheet__hint">

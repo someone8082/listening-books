@@ -14,6 +14,7 @@
  */
 
 import type { BookPendingReparse, Chapter, CharacterProfile, LlmSettings } from '../types/models';
+import { annotationDigest } from '../core/annotationJob';
 import { annotateChapter, type LlmDeps } from '../core/aiService';
 import { logDiag } from '../core/diagnostics';
 import { normalizeBaseUrl } from '../core/httpClient';
@@ -33,6 +34,7 @@ import { flushPendingAutoBackup, getRestoreEpoch } from './backupManager';
 import { isDbWritesBlocked } from '../storage/db';
 
 export interface AiAnnotationProgress {
+  retryMessage?: string;
   status: 'running' | 'paused' | 'done' | 'cancelled' | 'error';
   mode: 'chapter' | 'book';
   bookId: string;
@@ -179,7 +181,16 @@ async function runSingleChapter(
       detailedDirecting,
       signal,
     },
-    deps,
+    {
+      ...deps,
+      annotationRetry: {
+        scope: await annotationDigest(boundLlm),
+        notify: (message) => {
+          if (!signal.aborted) aiAnnotationProgress.set(old => old?.bookId === bookId && old.status === 'running'
+            ? { ...old, message, retryMessage: message } : old);
+        },
+      },
+    },
   );
   if (signal.aborted || isDbWritesBlocked() || getRestoreEpoch() !== startEpoch) {
     logDiag('info', 'ai.annotate.discarded_after_restore', { bookId, chapterId: chapter.id });
@@ -210,13 +221,13 @@ export function cancelAiAnnotation(bookId?: string): void {
 }
 
 /** 取消并等待目标书籍的 AI 解析任务彻底退出（供删书流程调用，删书事务会自动一并删除该书断点） */
-export async function stopAiAnnotationAndWait(bookId?: string): Promise<void> {
+export async function stopAiAnnotationAndWait(bookId?: string, reason = '书籍已删除'): Promise<void> {
   if (supportsBackgroundAnnotation) await pauseBackgroundAnnotation(aiAnnotationProgress, bookId);
   const task = activeTask;
   if (!task) return;
   if (bookId && task.bookId !== bookId) return;
   if (!task.controller.signal.aborted) {
-    task.controller.abort('书籍已删除');
+    task.controller.abort(reason);
   }
   try {
     await task.promise;
@@ -807,4 +818,18 @@ export function resetAiAnnotationForTest(): void {
   activeTask = null;
   aiAnnotationProgress.set(null);
   aiDetailedDirectingStore.set(false);
+}
+
+let switching = false;
+export async function switchAnnotation(
+  pause: () => Promise<void>, allowed: () => boolean, start: () => void,
+): Promise<void> {
+  if (switching) return;
+  switching = true;
+  try {
+    await pause();
+    if (allowed()) start();
+  } finally {
+    switching = false;
+  }
 }

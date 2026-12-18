@@ -68,9 +68,7 @@ final class AnnotationTransport {
                     TOTAL_SUCCESS.incrementAndGet();
                 } else {
                     TOTAL_FAILED.incrementAndGet();
-                    if (status == 429 || status >= 500) {
-                        TOTAL_RETRIES.incrementAndGet();
-                    }
+
                 }
                 InputStream stream = status == 200 ? connection.getInputStream() : connection.getErrorStream();
                 StringBuilder text = new StringBuilder();
@@ -80,15 +78,23 @@ final class AnnotationTransport {
                         while ((line = reader.readLine()) != null) text.append(line).append('\n');
                     }
                 }
-                deliver.accept(new JSONObject().put("status", status).put("text", text.toString()).toString());
+                JSONObject headers = new JSONObject().put("retry-after", connection.getHeaderField("Retry-After"));
+                deliver.accept(new JSONObject().put("status", status).put("headers", headers)
+                    .put("text", text.toString()).toString());
             } catch (Exception error) {
-                TOTAL_FAILED.incrementAndGet();
-                deliver.accept("null");
+                if (!network.isShutdown()) {
+                    TOTAL_FAILED.incrementAndGet();
+                    deliver.accept("null");
+                }
             } finally {
                 active = null;
                 if (connection != null) connection.disconnect();
             }
         });
+    }
+
+    void noteRetry() {
+        TOTAL_RETRIES.incrementAndGet();
     }
 
     void close() {

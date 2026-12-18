@@ -35,6 +35,30 @@ import {
 import { makeNarratorCharacter } from '../src/core/characterBinding';
 import type { HttpRequest, HttpResponse } from '../src/core/httpClient';
 import type { Book, Chapter } from '../src/types/models';
+import { annotationHint } from '../src/pages/BookDetailPage';
+
+describe('跨书解析状态提示', () => {
+  const task = { bookId: 'a', bookTitle: '甲', status: 'running', message: '甲书第 3 章' } as const;
+
+  it('乙书有断点时显示乙书剩余章数，不套用甲书的进度', () => {
+    const hint = annotationHint('b', task, 57);
+    expect(hint).toContain('《甲》正在后台解析');
+    expect(hint).toContain('本书进度已保留，剩 57 章');
+    expect(hint).not.toContain('尚未启动');
+    expect(hint).not.toContain(task.message);
+  });
+
+  it('无断点时不推断本书从未解析，外书暂停后撤掉提示', () => {
+    expect(annotationHint('b', task, 0)).toContain('暂停后，再解析本书');
+    expect(annotationHint('b', { ...task, status: 'paused' }, 57)).toBe('');
+    expect(annotationHint('b', null, 57)).toBe('');
+  });
+
+  it('本书任务仅展示自身消息，空消息不回退到跨书提示', () => {
+    expect(annotationHint('a', task, 57)).toBe(task.message);
+    expect(annotationHint('a', { ...task, message: '' }, 57)).toBe('');
+  });
+});
 
 function makeBook(id: string, title: string, chapterCount: number): Book {
   return {

@@ -45,7 +45,7 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
     return;
   }
   appStore.set((state) => ({ ...state, settings }));
-  let retry = false;
+  // 传输错误由逐请求重试处理，禁止 WorkManager 叠加整章重试。
   let failure = '解析失败，请打开原书重试';
   const transport: HttpTransport = async (request) => {
     if (host.isRestoreInProgress?.() || Number(host.getRestoreEpoch?.() ?? 0) !== initialEpoch) {
@@ -60,9 +60,11 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
       window.receiveAnnotation = (response) => {
         window.receiveAnnotation = undefined;
         const status = response?.status ?? 0;
-        retry = !status || status === 429 || status >= 500;
-        if (status !== 200) failure = status ? `解析请求失败（HTTP ${status}），请检查配置后继续` : '网络不可用';
-        if (response) resolve({ ...response, headers: {} });
+        if (status === 429 || status === 408 || status >= 500) {
+          failure = `解析服务暂不可用（HTTP ${status}），请稍后继续`;
+        }
+        else if (status !== 200) failure = status ? `解析请求失败（HTTP ${status}），请检查配置后继续` : '网络不可用';
+        if (response) resolve({ ...response, headers: response.headers ?? {} });
         else reject(new Error(failure));
       };
       host.request(request.url, request.headers?.Authorization ?? '', request.body ?? '');
@@ -98,10 +100,11 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
         : undefined;
     lastProgressCompleted = completedChapters;
     lastProgressChapterId = nextCurrentId;
-    const label = `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
+    const label = state.retryMessage ?? `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
     host.progress(
       JSON.stringify({
         mode,
+        retryMessage: state.retryMessage,
         currentChapterNumber,
         bookChapterCount,
         completedChapters,
@@ -141,7 +144,7 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
   }
   const result = aiAnnotationProgress.get();
   if (result?.status === 'done') host.finish(result.message.slice(0, 240), false, true);
-  else host.finish(failure, retry, false);
+  else host.finish(result?.message.includes('额度不足') ? '解析额度不足，请检查账户后继续' : failure, false, false);
 }
 
 const host = window.AnnotationHost;

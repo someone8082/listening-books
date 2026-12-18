@@ -25,6 +25,7 @@ import {
   type HttpTransport,
 } from './httpClient';
 import { logDiag } from './diagnostics';
+import { requestAnnotation } from './annotationRetry';
 import { supportsTemperature } from './llmProviders';
 import {
   guardChapterLineSpeakers,
@@ -175,6 +176,7 @@ export interface AnnotationResult {
 }
 
 export interface LlmDeps {
+  annotationRetry?: { scope: string; notify: (message: string) => void };
   transport?: HttpTransport;
 }
 
@@ -1137,19 +1139,21 @@ async function llmChatDetailed(
   if (!skipTemperature) payload.temperature = options.temperature ?? 0.2;
   if (wantJson) payload.response_format = { type: 'json_object' };
   const body = JSON.stringify(payload);
-  const response = await httpRequest(
-    {
+  const request = {
       url,
-      method: 'POST',
+      method: 'POST' as const,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${settings.apiKey.trim()}`,
       },
       body,
       signal: options.signal,
-    },
-    deps.transport ?? defaultHttpTransport,
-  );
+  };
+  const transport = deps.transport ?? defaultHttpTransport;
+  const policy = deps.annotationRetry;
+  const response = policy
+    ? await requestAnnotation(request, transport, policy.scope, policy.notify)
+    : await httpRequest(request, transport);
   if (response.status !== 200) {
     const info = extractLlmErrorInfo(response.text);
     const detail = info.message;

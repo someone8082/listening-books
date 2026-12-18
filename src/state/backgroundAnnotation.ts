@@ -272,8 +272,8 @@ async function publish(state: NativeState, progress: Progress, version: number):
     completedChapters: completedNow, skippedChapters: 0, partialChapters: 0,
     currentChapterNumber: number, currentChapterTitle: '', bookChapterCount: book.chapterCount,
     remainingChapterIds: book.pendingReparse?.remainingChapterIds ?? [],
-    message: state.waiting ? '等待网络或系统调度，满足条件后自动继续'
-      : number ? `后台解析第 ${number} / ${book.chapterCount} 章…` : '正在准备后台解析…',
+    message: detail.retryMessage || (state.waiting ? '等待网络或系统调度，满足条件后自动继续'
+      : number ? `后台解析第 ${number} / ${book.chapterCount} 章…` : '正在准备后台解析…'),
   });
   logDiag('info', 'ai.background.progress', { bookId, chapterNumber: number, waiting: state.waiting });
   // 单纯等待/章节开始进度变动不重读章节与角色；仅在实际新增已完成章节时增量刷新
