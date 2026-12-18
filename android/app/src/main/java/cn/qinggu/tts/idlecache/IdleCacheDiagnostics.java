@@ -16,7 +16,7 @@ import org.json.JSONObject;
  */
 public final class IdleCacheDiagnostics {
 
-    private static final int MAX_EVENTS = 60;
+    private static final int MAX_EVENTS = 40;
     private static final String FILE_NAME = "diagnostics.json";
     private static final String HTTP_STATS_FILE = "http_stats.json";
     private static final Object LOCK = new Object();

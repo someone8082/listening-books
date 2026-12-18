@@ -227,7 +227,7 @@ export async function formatDiagnosticsAsync(): Promise<string> {
         `电池优化放行：${native.batteryOptimizationIgnored ? '是' : '否'}`,
         `通知权限：${native.notificationPermission}`,
         ...(native.httpStats ? [`原生请求统计：${JSON.stringify(native.httpStats)}`] : []),
-        '原生事件（最近最多 60 条）：',
+        '原生事件（最近最多 40 条）：',
       );
       for (const ev of native.events ?? []) {
         extraLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
