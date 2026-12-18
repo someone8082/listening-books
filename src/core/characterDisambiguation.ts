@@ -7,6 +7,7 @@
  */
 
 import type { Chapter, CharacterProfile, GenderTag, AgeTag } from '../types/models';
+import { nowMs, recordPerfSpan } from './perfMonitor';
 
 export type DisambiguationKind = 'alias_conflict' | 'suspected_duplicate' | 'low_frequency';
 
@@ -208,71 +209,6 @@ function parseNameDescriptor(rawInput: string): NameDescriptor {
   return { raw, isHonorificVariant: false, coreName: raw };
 }
 
-/**
- * 判断两个非旁白角色名是否构成疑似重复变体：
- * - 明确男女冲突绝不判疑似重复（例如「林晚(女)」与「林伯(男)」同姓不同人）
- * - 明显跨代年龄冲突不触发同姓称呼变体（例如「周明(中年)」与「周小满(童年)」）
- * - 仅匹配强称呼/简称关系（如 顾沉↔顾队/阿沉、林晚↔晚姐、林伯↔老林、林晚↔林晚晴）
- */
-function matchSuspectedDuplicateReason(a: CharacterProfile, b: CharacterProfile): string | null {
-  if (hasExplicitGenderConflict(a.gender, b.gender)) return null;
-
-  const na = normalizeName(a.name);
-  const nb = normalizeName(b.name);
-  if (!na || !nb || na === nb) return null;
-
-  // 1) 包含关系（较短名至少 2 字，且不含明显跨代冲突）
-  if (!hasIncompatibleAge(a.ageGroup, b.ageGroup)) {
-    if (na.length >= 2 && nb.includes(na)) {
-      return `「${na}」为「${nb}」的名称包含简称，疑似指向同一人物`;
-    }
-    if (nb.length >= 2 && na.includes(nb)) {
-      return `「${nb}」为「${na}」的名称包含简称，疑似指向同一人物`;
-    }
-  }
-
-  // 2) 称呼/职务/昵称变体（至少一方为称呼变体，避免把任意两个同姓全名误判为重复）
-  const da = parseNameDescriptor(na);
-  const db = parseNameDescriptor(nb);
-  if (!da.isHonorificVariant && !db.isHonorificVariant) return null;
-  if (hasIncompatibleAge(a.ageGroup, b.ageGroup)) return null;
-
-  // 2a) 一方全名 + 另一方称呼变体命中其名尾或姓氏（如 顾沉↔阿沉、顾沉↔顾队、林晚↔晚姐）
-  const matchFullAndVariant = (full: NameDescriptor, variant: NameDescriptor): string | null => {
-    if (full.isHonorificVariant || !variant.isHonorificVariant) return null;
-    // 命中名尾（如 顾沉 -> 阿沉 / 晚姐 -> 林晚）
-    if (
-      full.givenTailHint &&
-      variant.givenTailHint &&
-      (full.givenTailHint === variant.givenTailHint ||
-        (full.givenTailHint.length >= 2 && full.givenTailHint.endsWith(variant.givenTailHint)))
-    ) {
-      return `「${variant.raw}」疑似为「${full.raw}」的昵称/称呼变体`;
-    }
-    // 命中姓氏 + 职务/称谓（如 顾沉 -> 顾队 / 顾先生 / 老顾）
-    if (full.surnameHint && variant.surnameHint && full.surnameHint === variant.surnameHint) {
-      return `「${variant.raw}」疑似为「${full.raw}」的姓氏/职务称呼变体`;
-    }
-    return null;
-  };
-
-  const fullVsVariant = matchFullAndVariant(da, db) ?? matchFullAndVariant(db, da);
-  if (fullVsVariant) return fullVsVariant;
-
-  // 2b) 双方都是称呼变体且共享同一姓氏核心（如 林伯 ↔ 老林）
-  if (
-    da.isHonorificVariant &&
-    db.isHonorificVariant &&
-    da.surnameHint &&
-    db.surnameHint &&
-    da.surnameHint === db.surnameHint
-  ) {
-    return `「${da.raw}」与「${db.raw}」均为同姓「${da.surnameHint}」的称呼变体，疑似同一人物`;
-  }
-
-  return null;
-}
-
 interface CharacterLineStats {
   lineCount: number;
   chapterIndices: Set<number>;
@@ -354,10 +290,86 @@ export function previewDisambiguationImpact(
   };
 }
 
+interface IndexedCharacter {
+  idx: number;
+  profile: CharacterProfile;
+  normName: string;
+  terms: string[];
+  termSet: Set<string>;
+  independentSet: Set<string>;
+  descriptor: NameDescriptor;
+}
+
+function areIndexedIndependent(a: IndexedCharacter, b: IndexedCharacter): boolean {
+  return (
+    a.independentSet.has(b.profile.id) ||
+    (b.normName.length > 0 && a.independentSet.has(b.normName)) ||
+    b.independentSet.has(a.profile.id) ||
+    (a.normName.length > 0 && b.independentSet.has(a.normName))
+  );
+}
+
+function matchIndexedSuspectedDuplicateReason(
+  a: IndexedCharacter,
+  b: IndexedCharacter,
+): string | null {
+  if (hasExplicitGenderConflict(a.profile.gender, b.profile.gender)) return null;
+
+  const na = a.normName;
+  const nb = b.normName;
+  if (!na || !nb || na === nb) return null;
+
+  if (!hasIncompatibleAge(a.profile.ageGroup, b.profile.ageGroup)) {
+    if (na.length >= 2 && nb.includes(na)) {
+      return `「${na}」为「${nb}」的名称包含简称，疑似指向同一人物`;
+    }
+    if (nb.length >= 2 && na.includes(nb)) {
+      return `「${nb}」为「${na}」的名称包含简称，疑似指向同一人物`;
+    }
+  }
+
+  const da = a.descriptor;
+  const db = b.descriptor;
+  if (!da.isHonorificVariant && !db.isHonorificVariant) return null;
+  if (hasIncompatibleAge(a.profile.ageGroup, b.profile.ageGroup)) return null;
+
+  const matchFullAndVariant = (full: NameDescriptor, variant: NameDescriptor): string | null => {
+    if (full.isHonorificVariant || !variant.isHonorificVariant) return null;
+    if (
+      full.givenTailHint &&
+      variant.givenTailHint &&
+      (full.givenTailHint === variant.givenTailHint ||
+        (full.givenTailHint.length >= 2 && full.givenTailHint.endsWith(variant.givenTailHint)))
+    ) {
+      return `「${variant.raw}」疑似为「${full.raw}」的昵称/称呼变体`;
+    }
+    if (full.surnameHint && variant.surnameHint && full.surnameHint === variant.surnameHint) {
+      return `「${variant.raw}」疑似为「${full.raw}」的姓氏/职务称呼变体`;
+    }
+    return null;
+  };
+
+  const fullVsVariant = matchFullAndVariant(da, db) ?? matchFullAndVariant(db, da);
+  if (fullVsVariant) return fullVsVariant;
+
+  if (
+    da.isHonorificVariant &&
+    db.isHonorificVariant &&
+    da.surnameHint &&
+    db.surnameHint &&
+    da.surnameHint === db.surnameHint
+  ) {
+    return `「${da.raw}」与「${db.raw}」均为同姓「${da.surnameHint}」的称呼变体，疑似同一人物`;
+  }
+
+  return null;
+}
+
 /**
- * 扫描全书角色与章节，生成待用户集中确认的模糊人物清单。
+ * 扫描全书角色与章节，生成待用户集中确认的模糊人物清单（RC2 预索引优化版）。
  *
  * 原则：
+ * - 使用名称/别名倒排索引、二字子串索引与姓氏/尾名分桶，在 500+ 角色规模下消除 O(N^2) 重复集合分配；
  * - 只提出检测依据与原句预览，绝不自动合并角色；
  * - 用户已显式确认保持独立（`independentFrom` / `disambiguationConfirmed`）的项目不再重复打扰。
  */
@@ -365,10 +377,25 @@ export function detectDisambiguationCandidates(
   characters: readonly CharacterProfile[],
   chapters: readonly Chapter[],
 ): DisambiguationCandidate[] {
+  const t0 = nowMs();
   const nonNarrators = characters.filter((c) => !c.isNarrator);
   if (nonNarrators.length === 0) return [];
 
   const stats = buildLineStats(chapters);
+  const indexed: IndexedCharacter[] = nonNarrators.map((profile, idx) => {
+    const normName = normalizeName(profile.name);
+    const terms = collectNameTerms(profile);
+    return {
+      idx,
+      profile,
+      normName,
+      terms,
+      termSet: new Set(terms),
+      independentSet: new Set(profile.independentFrom ?? []),
+      descriptor: parseNameDescriptor(normName),
+    };
+  });
+
   const candidates: DisambiguationCandidate[] = [];
   const pairedKeys = new Set<string>();
   const pairedPrimaryIds = new Set<string>();
@@ -376,74 +403,149 @@ export function detectDisambiguationCandidates(
   const pairKey = (id1: string, id2: string): string =>
     id1 < id2 ? `${id1}::${id2}` : `${id2}::${id1}`;
 
-  // 1) 别名冲突 & 完全重名
-  for (let i = 0; i < nonNarrators.length; i += 1) {
-    for (let j = i + 1; j < nonNarrators.length; j += 1) {
-      const a = nonNarrators[i];
-      const b = nonNarrators[j];
-      if (areCharactersMarkedIndependent(a, b)) continue;
+  const addBucket = (map: Map<string, number[]>, key: string | undefined, idx: number): void => {
+    if (!key) return;
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = [];
+      map.set(key, bucket);
+    }
+    bucket.push(idx);
+  };
 
-      const termsA = collectNameTerms(a);
-      const termsB = new Set(collectNameTerms(b));
-      const shared = termsA.filter((t) => termsB.has(t));
-      if (shared.length === 0) continue;
+  // 1) 别名冲突 & 完全重名（通过规范化名称/别名倒排索引，仅比对实际共享词条的角色对）
+  const termBuckets = new Map<string, number[]>();
+  for (const item of indexed) {
+    for (const term of item.terms) {
+      addBucket(termBuckets, term, item.idx);
+    }
+  }
+  const aliasPairsChecked = new Set<string>();
+  for (const bucket of termBuckets.values()) {
+    if (bucket.length < 2) continue;
+    for (let bi = 0; bi < bucket.length; bi += 1) {
+      for (let bj = bi + 1; bj < bucket.length; bj += 1) {
+        const ia = indexed[bucket[bi]];
+        const ib = indexed[bucket[bj]];
+        const pk = pairKey(ia.profile.id, ib.profile.id);
+        if (aliasPairsChecked.has(pk)) continue;
+        aliasPairsChecked.add(pk);
+        if (areIndexedIndependent(ia, ib)) continue;
 
-      const { primary, related } = pickPrimaryAndRelated(a, b, stats);
-      const pStat = stats.get(primary.id);
-      const rStat = stats.get(related.id);
-      const sameMainName = normalizeName(primary.name) === normalizeName(related.name);
-      const reason = sameMainName
-        ? `存在两条同名角色「${primary.name}」，请核对原句决定合并或保持独立（系统不自动合并同名角色）`
-        : `「${primary.name}」与「${related.name}」存在别名/称呼冲突（重叠：${shared.join('、')}）`;
+        const shared = ia.terms.filter((t) => ib.termSet.has(t));
+        if (shared.length === 0) continue;
 
-      const pk = pairKey(a.id, b.id);
-      pairedKeys.add(pk);
-      pairedPrimaryIds.add(primary.id);
-      candidates.push({
-        id: `alias:${pk}`,
-        kind: 'alias_conflict',
-        kindLabel: KIND_LABELS.alias_conflict,
-        primaryCharacterId: primary.id,
-        relatedCharacterId: related.id,
-        suggestedTargetId: related.id,
-        reason,
-        affectedLineCount: pStat?.lineCount ?? primary.sentenceCount,
-        affectedChapterCount: pStat?.chapterIndices.size ?? 0,
-        examples: pStat?.examples ?? [],
-        relatedExamples: (rStat?.examples ?? []).slice(0, 2),
-      });
+        const { primary, related } = pickPrimaryAndRelated(ia.profile, ib.profile, stats);
+        const pStat = stats.get(primary.id);
+        const rStat = stats.get(related.id);
+        const sameMainName = normalizeName(primary.name) === normalizeName(related.name);
+        const reason = sameMainName
+          ? `存在两条同名角色「${primary.name}」，请核对原句决定合并或保持独立（系统不自动合并同名角色）`
+          : `「${primary.name}」与「${related.name}」存在别名/称呼冲突（重叠：${shared.join('、')}）`;
+
+        pairedKeys.add(pk);
+        pairedPrimaryIds.add(primary.id);
+        candidates.push({
+          id: `alias:${pk}`,
+          kind: 'alias_conflict',
+          kindLabel: KIND_LABELS.alias_conflict,
+          primaryCharacterId: primary.id,
+          relatedCharacterId: related.id,
+          suggestedTargetId: related.id,
+          reason,
+          affectedLineCount: pStat?.lineCount ?? primary.sentenceCount,
+          affectedChapterCount: pStat?.chapterIndices.size ?? 0,
+          examples: pStat?.examples ?? [],
+          relatedExamples: (rStat?.examples ?? []).slice(0, 2),
+        });
+      }
     }
   }
 
-  // 2) 疑似重复角色（名称包含 / 称呼变体）
-  for (let i = 0; i < nonNarrators.length; i += 1) {
-    for (let j = i + 1; j < nonNarrators.length; j += 1) {
-      const a = nonNarrators[i];
-      const b = nonNarrators[j];
-      const pk = pairKey(a.id, b.id);
-      if (pairedKeys.has(pk) || areCharactersMarkedIndependent(a, b)) continue;
+  // 2) 疑似重复角色（二字子串索引 + 姓氏/名尾分桶，仅对候选桶内角色对调用匹配函数）
+  const bigramBuckets = new Map<string, number[]>();
+  const surnameBuckets = new Map<string, number[]>();
+  const tailBuckets = new Map<string, number[]>();
+  for (const item of indexed) {
+    const n = item.normName;
+    if (n.length >= 2) {
+      const seenBigrams = new Set<string>();
+      for (let pos = 0; pos <= n.length - 2; pos += 1) {
+        const bg = n.slice(pos, pos + 2);
+        if (seenBigrams.has(bg)) continue;
+        seenBigrams.add(bg);
+        addBucket(bigramBuckets, bg, item.idx);
+      }
+    }
+    const d = item.descriptor;
+    addBucket(surnameBuckets, d.surnameHint, item.idx);
+    if (d.givenTailHint) {
+      addBucket(tailBuckets, d.givenTailHint, item.idx);
+      if (d.givenTailHint.length >= 2) {
+        addBucket(tailBuckets, d.givenTailHint.slice(-1), item.idx);
+      }
+    }
+  }
 
-      const dupReason = matchSuspectedDuplicateReason(a, b);
-      if (!dupReason) continue;
+  const dupPairsChecked = new Set<string>();
+  const checkDupPair = (ia: IndexedCharacter, ib: IndexedCharacter): void => {
+    if (ia.idx === ib.idx) return;
+    const pk = pairKey(ia.profile.id, ib.profile.id);
+    if (pairedKeys.has(pk) || dupPairsChecked.has(pk)) return;
+    dupPairsChecked.add(pk);
+    if (areIndexedIndependent(ia, ib)) return;
 
-      const { primary, related } = pickPrimaryAndRelated(a, b, stats);
-      const pStat = stats.get(primary.id);
-      const rStat = stats.get(related.id);
-      pairedKeys.add(pk);
-      pairedPrimaryIds.add(primary.id);
-      candidates.push({
-        id: `dup:${pk}`,
-        kind: 'suspected_duplicate',
-        kindLabel: KIND_LABELS.suspected_duplicate,
-        primaryCharacterId: primary.id,
-        relatedCharacterId: related.id,
-        suggestedTargetId: related.id,
-        reason: dupReason,
-        affectedLineCount: pStat?.lineCount ?? primary.sentenceCount,
-        affectedChapterCount: pStat?.chapterIndices.size ?? 0,
-        examples: pStat?.examples ?? [],
-        relatedExamples: (rStat?.examples ?? []).slice(0, 2),
-      });
+    const dupReason = matchIndexedSuspectedDuplicateReason(ia, ib);
+    if (!dupReason) return;
+
+    const { primary, related } = pickPrimaryAndRelated(ia.profile, ib.profile, stats);
+    const pStat = stats.get(primary.id);
+    const rStat = stats.get(related.id);
+    pairedKeys.add(pk);
+    pairedPrimaryIds.add(primary.id);
+    candidates.push({
+      id: `dup:${pk}`,
+      kind: 'suspected_duplicate',
+      kindLabel: KIND_LABELS.suspected_duplicate,
+      primaryCharacterId: primary.id,
+      relatedCharacterId: related.id,
+      suggestedTargetId: related.id,
+      reason: dupReason,
+      affectedLineCount: pStat?.lineCount ?? primary.sentenceCount,
+      affectedChapterCount: pStat?.chapterIndices.size ?? 0,
+      examples: pStat?.examples ?? [],
+      relatedExamples: (rStat?.examples ?? []).slice(0, 2),
+    });
+  };
+
+  for (const item of indexed) {
+    // 2a) 包含关系：短名 na (len>=2) 若为 nb 的子串，nb 必定包含 na 的前 2 个字符
+    if (item.normName.length >= 2) {
+      const hits = bigramBuckets.get(item.normName.slice(0, 2));
+      if (hits) {
+        for (const otherIdx of hits) {
+          if (otherIdx !== item.idx) checkDupPair(item, indexed[otherIdx]);
+        }
+      }
+    }
+    // 2b) 称呼变体：仅需与共享姓氏提示或尾名提示的桶内角色比对
+    if (item.descriptor.isHonorificVariant) {
+      if (item.descriptor.surnameHint) {
+        const hits = surnameBuckets.get(item.descriptor.surnameHint);
+        if (hits) {
+          for (const otherIdx of hits) {
+            if (otherIdx !== item.idx) checkDupPair(item, indexed[otherIdx]);
+          }
+        }
+      }
+      if (item.descriptor.givenTailHint) {
+        const hits = tailBuckets.get(item.descriptor.givenTailHint);
+        if (hits) {
+          for (const otherIdx of hits) {
+            if (otherIdx !== item.idx) checkDupPair(item, indexed[otherIdx]);
+          }
+        }
+      }
     }
   }
 
@@ -482,5 +584,9 @@ export function detectDisambiguationCandidates(
     return a.id.localeCompare(b.id);
   });
 
+  recordPerfSpan('disambiguation', 'detectDisambiguationCandidates', nowMs() - t0, {
+    characters: nonNarrators.length,
+    candidates: candidates.length,
+  });
   return candidates;
 }

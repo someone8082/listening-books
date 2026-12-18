@@ -24,12 +24,17 @@ import {
   useAppStore,
 } from '../state/store';
 import { ConfirmDialog } from './Overlay';
-import { CheckIcon, SparklesIcon } from './icons';
+import { CheckIcon, ChevronRightIcon, SparklesIcon } from './icons';
 
 interface CharacterDisambiguationModalProps {
   open: boolean;
   onClose: () => void;
+  /** 复用父页面已计算的消歧候选，避免打开弹窗时重复全书扫描 */
+  candidates?: readonly DisambiguationCandidate[];
 }
+
+const INITIAL_CANDIDATE_BATCH = 30;
+const INITIAL_PICKER_BATCH = 40;
 
 type PendingAction =
   | {
@@ -63,7 +68,11 @@ const AGE_LABEL: Record<NonNullable<CharacterProfile['ageGroup']>, string> = {
   elder: '老年',
 };
 
-export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambiguationModalProps) {
+export function CharacterDisambiguationModal({
+  open,
+  onClose,
+  candidates: externalCandidates,
+}: CharacterDisambiguationModalProps) {
   const book = useAppStore((state) => state.activeBook);
   const chapters = useAppStore((state) => state.activeChapters);
   const characters = useAppStore((state) => state.characters);
@@ -74,14 +83,30 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
   const [expandedExamples, setExpandedExamples] = useState<Record<string, boolean>>({});
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [busy, setBusy] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_CANDIDATE_BATCH);
+  const [pickingCandidateId, setPickingCandidateId] = useState<string | null>(null);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [pickerLimit, setPickerLimit] = useState(INITIAL_PICKER_BATCH);
 
-  const candidates = useMemo(
-    () => detectDisambiguationCandidates(characters, chapters),
-    [characters, chapters],
+  // 弹窗关闭时绝不执行重复消歧计算；父页面传入候选时直接复用
+  const candidates = useMemo(() => {
+    if (!open) return [];
+    if (externalCandidates) return externalCandidates;
+    return detectDisambiguationCandidates(characters, chapters);
+  }, [open, externalCandidates, characters, chapters]);
+
+  const charById = useMemo(
+    () => (open ? new Map(characters.map((c) => [c.id, c])) : new Map<string, CharacterProfile>()),
+    [open, characters],
   );
-
-  const charById = useMemo(() => new Map(characters.map((c) => [c.id, c])), [characters]);
-  const nonNarrators = useMemo(() => characters.filter((c) => !c.isNarrator), [characters]);
+  const nonNarrators = useMemo(
+    () => (open ? characters.filter((c) => !c.isNarrator) : []),
+    [open, characters],
+  );
+  const clonedVoiceNameById = useMemo(
+    () => (open ? new Map(clonedVoices.map((v) => [v.id, v.name])) : new Map<string, string>()),
+    [open, clonedVoices],
+  );
 
   const counts = useMemo(() => {
     const map: Record<DisambiguationKind, number> = {
@@ -98,15 +123,38 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
     [candidates, filter],
   );
 
+  const pickingCandidate = useMemo(
+    () => (pickingCandidateId ? candidates.find((c) => c.id === pickingCandidateId) ?? null : null),
+    [pickingCandidateId, candidates],
+  );
+
+  const pickerFilteredTargets = useMemo(() => {
+    if (!pickingCandidate) return [];
+    const primaryId = pickingCandidate.primaryCharacterId;
+    const q = pickerQuery.trim().toLowerCase();
+    const list: CharacterProfile[] = [];
+    for (const c of nonNarrators) {
+      if (c.id === primaryId) continue;
+      if (q) {
+        const hitName = c.name.toLowerCase().includes(q);
+        const hitAlias = c.aliases.some((a) => a.toLowerCase().includes(q));
+        if (!hitName && !hitAlias) continue;
+      }
+      list.push(c);
+    }
+    return list;
+  }, [pickingCandidate, nonNarrators, pickerQuery]);
+
   if (!open || !book) return null;
 
   const voiceBrief = (character: CharacterProfile): string => {
     if (character.engine === 'mimo_clone') {
-      const voice = clonedVoices.find((v) => v.id === character.clonedVoiceId);
-      return voice ? `克隆·${voice.name}` : '克隆·未绑';
+      const name = character.clonedVoiceId ? clonedVoiceNameById.get(character.clonedVoiceId) : undefined;
+      return name ? `克隆·${name}` : '克隆·未绑';
     }
     if (character.engine === 'mimo_preset') return `预置·${character.presetVoice ?? '默认'}`;
     if (character.engine === 'mimo_design') return '捏声';
+    if (character.engine === 'custom_tts') return '自定义';
     return '离线';
   };
 
@@ -241,7 +289,10 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                 role="tab"
                 aria-selected={filter === 'all'}
                 class={`pill${filter === 'all' ? ' is-active' : ''}`}
-                onClick={() => setFilter('all')}
+                onClick={() => {
+                  setFilter('all');
+                  setVisibleLimit(INITIAL_CANDIDATE_BATCH);
+                }}
               >
                 全部 ({candidates.length})
               </button>
@@ -250,7 +301,10 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                 role="tab"
                 aria-selected={filter === 'alias_conflict'}
                 class={`pill${filter === 'alias_conflict' ? ' is-active' : ''}`}
-                onClick={() => setFilter('alias_conflict')}
+                onClick={() => {
+                  setFilter('alias_conflict');
+                  setVisibleLimit(INITIAL_CANDIDATE_BATCH);
+                }}
               >
                 别名冲突 ({counts.alias_conflict})
               </button>
@@ -259,7 +313,10 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                 role="tab"
                 aria-selected={filter === 'suspected_duplicate'}
                 class={`pill${filter === 'suspected_duplicate' ? ' is-active' : ''}`}
-                onClick={() => setFilter('suspected_duplicate')}
+                onClick={() => {
+                  setFilter('suspected_duplicate');
+                  setVisibleLimit(INITIAL_CANDIDATE_BATCH);
+                }}
               >
                 疑似重复 ({counts.suspected_duplicate})
               </button>
@@ -268,7 +325,10 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                 role="tab"
                 aria-selected={filter === 'low_frequency'}
                 class={`pill${filter === 'low_frequency' ? ' is-active' : ''}`}
-                onClick={() => setFilter('low_frequency')}
+                onClick={() => {
+                  setFilter('low_frequency');
+                  setVisibleLimit(INITIAL_CANDIDATE_BATCH);
+                }}
               >
                 低频碎片 ({counts.low_frequency})
               </button>
@@ -290,14 +350,15 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
               </div>
             ) : (
               <div class="disambig-list">
-                {visibleCandidates.map((candidate) => {
+                {visibleCandidates.slice(0, visibleLimit).map((candidate) => {
                   const primary = charById.get(candidate.primaryCharacterId);
                   if (!primary) return null;
                   const related = candidate.relatedCharacterId
                     ? charById.get(candidate.relatedCharacterId)
                     : undefined;
-                  const mergeTargets = nonNarrators.filter((c) => c.id !== primary.id);
+                  const hasMergeTarget = nonNarrators.length > 1;
                   const selectedTargetId = resolveMergeTargetId(candidate);
+                  const selectedTarget = selectedTargetId ? charById.get(selectedTargetId) : undefined;
                   const showAllExamples = Boolean(expandedExamples[candidate.id]);
                   const primaryExamples = showAllExamples
                     ? candidate.examples
@@ -417,24 +478,27 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                        ) : null}
 
                       <div class="disambig-controls">
-                        {mergeTargets.length > 0 ? (
+                        {hasMergeTarget ? (
                           <div class="disambig-merge-row">
-                            <select
-                              class="select-input"
+                            <button
+                              type="button"
+                              class="disambig-target-btn"
+                              data-testid="disambig-target-picker"
                               aria-label={`选择合并「${primary.name}」的目标角色`}
-                              value={selectedTargetId}
                               disabled={busy}
-                              onChange={(event) => {
-                                const value = event.currentTarget.value;
-                                setTargetSelections((prev) => ({ ...prev, [candidate.id]: value }));
+                              onClick={() => {
+                                setPickerQuery('');
+                                setPickerLimit(INITIAL_PICKER_BATCH);
+                                setPickingCandidateId(candidate.id);
                               }}
                             >
-                              {mergeTargets.map((target) => (
-                                <option key={target.id} value={target.id}>
-                                  合并到：{target.name}（{target.sentenceCount} 句 · {voiceBrief(target)}）
-                                </option>
-                              ))}
-                            </select>
+                              <span class="disambig-target-btn__text">
+                                {selectedTarget
+                                  ? `合并到：${selectedTarget.name}（${selectedTarget.sentenceCount} 句 · ${voiceBrief(selectedTarget)}）`
+                                  : '选择合并目标角色…'}
+                              </span>
+                              <ChevronRightIcon size={14} />
+                            </button>
                             <button
                               type="button"
                               class="btn btn--primary disambig-btn"
@@ -468,6 +532,15 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
                     </article>
                   );
                 })}
+                {visibleCandidates.length > visibleLimit ? (
+                  <button
+                    type="button"
+                    class="btn btn--ghost btn--block"
+                    onClick={() => setVisibleLimit((prev) => prev + INITIAL_CANDIDATE_BATCH)}
+                  >
+                    加载更多候选（已显示 {visibleLimit} / {visibleCandidates.length}）
+                  </button>
+                ) : null}
               </div>
             )}
           </div>
@@ -479,6 +552,92 @@ export function CharacterDisambiguationModal({ open, onClose }: CharacterDisambi
           </div>
         </div>
       </div>
+
+      {pickingCandidate ? (
+        <div
+          class="scrim scrim--bottom"
+          role="presentation"
+          onClick={() => setPickingCandidateId(null)}
+        >
+          <div
+            class="sheet disambig-picker-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="选择合并目标角色"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <span class="sheet__handle" />
+            <h3 class="sheet__title">
+              将「{charById.get(pickingCandidate.primaryCharacterId)?.name ?? ''}」合并到
+            </h3>
+            <div class="disambig-picker-search">
+              <input
+                type="search"
+                class="text-input"
+                aria-label="搜索目标角色"
+                placeholder="搜索角色名或别名…"
+                value={pickerQuery}
+                onInput={(event) => {
+                  setPickerQuery(event.currentTarget.value);
+                  setPickerLimit(INITIAL_PICKER_BATCH);
+                }}
+              />
+            </div>
+            <div class="sheet__scroll disambig-picker-list">
+              {pickerFilteredTargets.length === 0 ? (
+                <p class="sheet__hint">未找到匹配的目标角色。</p>
+              ) : (
+                <>
+                  {pickerFilteredTargets.slice(0, pickerLimit).map((target) => {
+                    const isSelected = resolveMergeTargetId(pickingCandidate) === target.id;
+                    return (
+                      <button
+                        key={target.id}
+                        type="button"
+                        class={`disambig-picker-item${isSelected ? ' is-selected' : ''}`}
+                        onClick={() => {
+                          setTargetSelections((prev) => ({
+                            ...prev,
+                            [pickingCandidate.id]: target.id,
+                          }));
+                          setPickingCandidateId(null);
+                        }}
+                      >
+                        <span class="disambig-picker-item__main">
+                          <strong>{target.name}</strong>
+                          <span class="character-meta">
+                            {target.sentenceCount} 句 · {voiceBrief(target)}
+                            {target.aliases.length > 0 ? ` · 别名：${target.aliases.slice(0, 3).join('/')}` : ''}
+                          </span>
+                        </span>
+                        {isSelected ? <CheckIcon size={15} /> : null}
+                      </button>
+                    );
+                  })}
+                  {pickerFilteredTargets.length > pickerLimit ? (
+                    <button
+                      type="button"
+                      class="btn btn--ghost btn--block"
+                      onClick={() => setPickerLimit((prev) => prev + INITIAL_PICKER_BATCH)}
+                    >
+                      显示更多角色（已显示 {pickerLimit} / {pickerFilteredTargets.length}）
+                    </button>
+                  ) : null}
+                </>
+              )}
+            </div>
+            <div class="sheet__footer">
+              <button
+                type="button"
+                class="btn btn--ghost"
+                onClick={() => setPickingCandidateId(null)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {pendingAction ? (
         <ConfirmDialog

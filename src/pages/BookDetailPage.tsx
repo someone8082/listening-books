@@ -836,10 +836,13 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
         onClose={() => setVoiceSheetOpen(false)}
       />
 
-      <CharacterDisambiguationModal
-        open={disambiguationOpen}
-        onClose={() => setDisambiguationOpen(false)}
-      />
+      {disambiguationOpen ? (
+        <CharacterDisambiguationModal
+          open={disambiguationOpen}
+          candidates={disambiguationCandidates}
+          onClose={() => setDisambiguationOpen(false)}
+        />
+      ) : null}
 
       <ChapterPreviewDialog chapter={previewChapter} onClose={() => setPreviewChapter(null)} />
       {idleCacheOpen ? (
