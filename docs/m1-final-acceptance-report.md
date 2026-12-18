@@ -143,3 +143,12 @@ R01–R10 见 `docs/m1-build22-acceptance-report.md` 与 `docs/m1-build23-accept
 - 确定性 X01–X08 与 R01–R10 通过，可视为回归基线稳定。
 
 建议：追加 Agnes 额度后继续专攻精标旁白规则（例如用确定性规则兜底：对 `lineIsDialogue=false` 且无引号的句子，speaker 强制为旁白——需先有未授权/授权判断），再补齐 R12/R13/R15。
+
+---
+
+## Build 26 后续整改与最终收口补充（2026-12-18）
+
+上述 Build 25 遗留问题（精标旁白错派、伪角色黑名单误伤、额度台账算术错与 R14 漏记、R11 20 列证据链、以及 R11–R15 真服务全链路验收与 M2–M5 主线交付）已在 **Build 26（Commit `f3d98a3`，GitHub Actions Run `50215774641`）** 全部完成整改与验收：
+
+- 精标旁白：离线 10 组回放 **26/26 (100%)**、真实 `agnes-3.0-flash` 8 轮金标 **208/208 (100%)**、Build 26 `preview` 模拟器实测 **47/47 (100%)**（明确对白 19/19、旁白 26/26、歧义回退 2/2、伪角色 0）。
+- 完整 M0–M5 最终交付报告、审计后额度台账、MiMo 三模型（含授权样本克隆）可试听样本与 Build 26 APK 校验值请见统一交付报告：[docs/v1-final-delivery-report.md](v1-final-delivery-report.md)。
