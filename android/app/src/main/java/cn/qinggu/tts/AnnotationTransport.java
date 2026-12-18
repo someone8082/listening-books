@@ -8,21 +8,48 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONException;
 import org.json.JSONObject;
 
-/** 后台页面的 HttpTransport 适配器。请求内容和认证头只在内存中传递。 */
+/** 后台页面的 HttpTransport 适配器。请求内容和认证头只在内存中传递，仅记录脱敏请求计数。 */
 final class AnnotationTransport {
+    private static final AtomicInteger TOTAL_REQUESTS = new AtomicInteger(0);
+    private static final AtomicInteger TOTAL_SUCCESS = new AtomicInteger(0);
+    private static final AtomicInteger TOTAL_FAILED = new AtomicInteger(0);
+    private static final AtomicInteger TOTAL_RETRIES = new AtomicInteger(0);
+    private static volatile int lastStatus = 0;
+    private static volatile String lastHost = "";
+
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private volatile HttpsURLConnection active;
+
+    static JSONObject getStatsJson() {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("requests", TOTAL_REQUESTS.get());
+            obj.put("success", TOTAL_SUCCESS.get());
+            obj.put("failed", TOTAL_FAILED.get());
+            obj.put("retries", TOTAL_RETRIES.get());
+            obj.put("lastStatus", lastStatus);
+            obj.put("lastHost", lastHost);
+        } catch (JSONException ignored) {
+            // 常量键不会失败
+        }
+        return obj;
+    }
 
     void post(String url, String authorization, String body, Consumer<String> deliver) {
         if (network.isShutdown()) return;
         network.execute(() -> {
             HttpsURLConnection connection = null;
+            TOTAL_REQUESTS.incrementAndGet();
             try {
-                connection = (HttpsURLConnection) new URL(url).openConnection();
+                URL parsedUrl = new URL(url);
+                lastHost = parsedUrl.getHost() != null ? parsedUrl.getHost() : "";
+                connection = (HttpsURLConnection) parsedUrl.openConnection();
                 active = connection;
                 if (network.isShutdown()) return;
                 connection.setInstanceFollowRedirects(false);
@@ -36,6 +63,15 @@ final class AnnotationTransport {
                     out.write(body.getBytes(StandardCharsets.UTF_8));
                 }
                 int status = connection.getResponseCode();
+                lastStatus = status;
+                if (status >= 200 && status < 300) {
+                    TOTAL_SUCCESS.incrementAndGet();
+                } else {
+                    TOTAL_FAILED.incrementAndGet();
+                    if (status == 429 || status >= 500) {
+                        TOTAL_RETRIES.incrementAndGet();
+                    }
+                }
                 InputStream stream = status == 200 ? connection.getInputStream() : connection.getErrorStream();
                 StringBuilder text = new StringBuilder();
                 if (stream != null) {
@@ -46,6 +82,7 @@ final class AnnotationTransport {
                 }
                 deliver.accept(new JSONObject().put("status", status).put("text", text.toString()).toString());
             } catch (Exception error) {
+                TOTAL_FAILED.incrementAndGet();
                 deliver.accept("null");
             } finally {
                 active = null;

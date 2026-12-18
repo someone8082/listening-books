@@ -26,7 +26,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -34,9 +38,17 @@ import org.json.JSONObject;
 public final class AnnotationWorker extends Worker {
     private static final String CHANNEL = "qinggu_annotation";
     private static final int NOTIFICATION = 41931;
+    private static final int MAX_PENDING_BACKUP_TASKS = 64;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final CountDownLatch finished = new CountDownLatch(1);
     private final AnnotationTransport transport = new AnnotationTransport();
+    private final ExecutorService backupExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "qinggu-annotation-backup");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicInteger pendingBackupTasks = new AtomicInteger(0);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile long heartbeat = android.os.SystemClock.elapsedRealtime();
     private volatile Result outcome = Result.retry();
     private WebView runtime;
@@ -87,7 +99,9 @@ public final class AnnotationWorker extends Worker {
     }
 
     private void closeRuntime() {
+        closed.set(true);
         transport.close();
+        backupExecutor.shutdownNow();
         main.post(() -> {
             if (runtime == null) return;
             runtime.destroy();
@@ -172,86 +186,42 @@ public final class AnnotationWorker extends Worker {
             return BackupStore.getInstance(getApplicationContext()).getRestoreEpoch();
         }
 
+        /**
+         * 真异步原生备份桥：仅做入队后立即返回，所有 BackupStore 加密/分片/校验 I/O 在独立后台线程执行，
+         * 完成后通过 window.__qgBackupAsyncResult(json) 异步回传，彻底杜绝阻塞 WebView 共享渲染主线程。
+         */
         @JavascriptInterface
-        public String backupGetStatus() {
-            try {
-                return BackupStore.getInstance(getApplicationContext()).getStatus().toString();
-            } catch (Exception e) {
-                return "{\"available\":false,\"error\":\"status_failed\"}";
+        public void backupInvokeAsync(String requestId, String method, String payloadJson) {
+            if (requestId == null || requestId.isEmpty()) return;
+            heartbeat = android.os.SystemClock.elapsedRealtime();
+            if (closed.get() || isStopped() || backupExecutor.isShutdown()) {
+                deliverBackupAsyncResult(buildAsyncError(requestId, "WORKER_CLOSED", "后台解析上下文已关闭"));
+                return;
             }
-        }
-
-        @JavascriptInterface
-        public String backupHasChunks(String category, String keysJson, String expectedHashesJson) {
+            int queued = pendingBackupTasks.incrementAndGet();
+            if (queued > MAX_PENDING_BACKUP_TASKS) {
+                pendingBackupTasks.decrementAndGet();
+                deliverBackupAsyncResult(buildAsyncError(requestId, "QUEUE_OVERFLOW", "后台备份队列已满，稍后重试"));
+                return;
+            }
+            final long submittedNanos = System.nanoTime();
+            final Context appCtx = getApplicationContext();
             try {
-                JSONArray arr = new JSONArray(keysJson);
-                List<String> keys = new ArrayList<>();
-                for (int i = 0; i < arr.length(); i++) {
-                    String k = arr.optString(i, "");
-                    if (!k.isEmpty()) keys.add(k);
-                }
-                java.util.Map<String, String> hashes = null;
-                if (expectedHashesJson != null && !expectedHashesJson.isEmpty()) {
-                    JSONObject obj = new JSONObject(expectedHashesJson);
-                    hashes = new java.util.HashMap<>();
-                    java.util.Iterator<String> it = obj.keys();
-                    while (it.hasNext()) {
-                        String k = it.next();
-                        String v = obj.optString(k, "");
-                        if (!v.isEmpty()) hashes.put(k, v);
+                backupExecutor.execute(() -> {
+                    try {
+                        if (closed.get() || isStopped()) return;
+                        BackupStore store = BackupStore.getInstance(appCtx);
+                        store.recordQueueWaitNanos(System.nanoTime() - submittedNanos);
+                        String responseJson = executeBackupAsyncCommand(store, requestId, method, payloadJson);
+                        heartbeat = android.os.SystemClock.elapsedRealtime();
+                        deliverBackupAsyncResult(responseJson);
+                    } finally {
+                        pendingBackupTasks.decrementAndGet();
                     }
-                }
-                List<String> existing = BackupStore.getInstance(getApplicationContext()).hasChunks(category, keys, hashes);
-                return new JSONObject().put("ok", true).put("existingKeys", new JSONArray(existing)).toString();
-            } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
-            }
-        }
-
-        @JavascriptInterface
-        public String backupPutChunk(String category, String key, String text, String expectedSha256) {
-            try {
-                byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-                String sha = BackupStore.getInstance(getApplicationContext())
-                    .putChunk(category, key, bytes, expectedSha256 != null && !expectedSha256.isEmpty() ? expectedSha256 : null);
-                return new JSONObject().put("ok", true).put("sha256", sha).put("sizeBytes", bytes.length).toString();
-            } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
-            }
-        }
-
-        @JavascriptInterface
-        public String backupCommitGeneration(
-            String manifestJson,
-            int retainCount,
-            int expectedLatestGeneration,
-            long expectedRestoreEpoch
-        ) {
-            try {
-                Integer expectedGen = expectedLatestGeneration >= 0 ? Integer.valueOf(expectedLatestGeneration) : null;
-                Long expectedEpoch = expectedRestoreEpoch >= 0L ? Long.valueOf(expectedRestoreEpoch) : null;
-                // 后台解析永远禁止绕过意外缺失保护（allowMissingOverride=false）
-                JSONObject committed = BackupStore.getInstance(getApplicationContext())
-                    .commitGeneration(new JSONObject(manifestJson), retainCount, expectedGen, expectedEpoch, false);
-                return new JSONObject().put("ok", true).put("generation", committed).toString();
-            } catch (BackupStore.StaleGenerationException e) {
-                return "{\"ok\":false,\"code\":\"STALE_GENERATION\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
-            } catch (BackupStore.RestoreBarrierException e) {
-                return "{\"ok\":false,\"code\":\"RESTORE_BARRIER\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
-            } catch (BackupStore.UnexpectedDataLossException e) {
-                return "{\"ok\":false,\"code\":\"UNEXPECTED_DATA_LOSS\",\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
-            } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
-            }
-        }
-
-        @JavascriptInterface
-        public String backupSetEmptyLibraryIntent(boolean emptyIntent) {
-            try {
-                BackupStore.getInstance(getApplicationContext()).setEmptyLibraryIntent(emptyIntent);
-                return "{\"ok\":true}";
-            } catch (Exception e) {
-                return "{\"ok\":false,\"error\":\"" + sanitizeBridgeErr(e) + "\"}";
+                });
+            } catch (RuntimeException rejected) {
+                pendingBackupTasks.decrementAndGet();
+                deliverBackupAsyncResult(buildAsyncError(requestId, "WORKER_CLOSED", "后台备份执行器已停止"));
             }
         }
 
@@ -260,9 +230,128 @@ public final class AnnotationWorker extends Worker {
             BackupStore.getInstance(getApplicationContext()).reportBackgroundFailure(detail);
         }
 
-        private String sanitizeBridgeErr(Exception e) {
-            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            return msg.replace("\\", "\\\\").replace("\"", "'").replace("\n", " ");
+        private void deliverBackupAsyncResult(String responseJson) {
+            main.post(() -> {
+                if (runtime == null || closed.get() || isStopped()) return;
+                runtime.evaluateJavascript(
+                    "window.__qgBackupAsyncResult && window.__qgBackupAsyncResult(" + JSONObject.quote(responseJson) + ")",
+                    null
+                );
+            });
         }
+    }
+
+    /** 可由 Robolectric 直接单测的异步命令分发实现（不含任何阻塞等待）。 */
+    static String executeBackupAsyncCommand(
+        BackupStore store,
+        String requestId,
+        String method,
+        String payloadJson
+    ) {
+        try {
+            JSONObject payload = (payloadJson != null && !payloadJson.isEmpty())
+                ? new JSONObject(payloadJson)
+                : new JSONObject();
+            JSONObject resp = new JSONObject();
+            resp.put("requestId", requestId);
+            resp.put("ok", true);
+            if ("getStatus".equals(method)) {
+                resp.put("data", store.getStatus());
+            } else if ("hasChunks".equals(method)) {
+                String category = payload.optString("category", "");
+                JSONArray arr = payload.optJSONArray("keys");
+                List<String> keys = new ArrayList<>();
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        String k = arr.optString(i, "");
+                        if (!k.isEmpty()) keys.add(k);
+                    }
+                }
+                JSONObject hashObj = payload.optJSONObject("expectedHashes");
+                java.util.Map<String, String> hashes = null;
+                if (hashObj != null) {
+                    hashes = new java.util.HashMap<>();
+                    java.util.Iterator<String> it = hashObj.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        String v = hashObj.optString(k, "");
+                        if (!v.isEmpty()) hashes.put(k, v);
+                    }
+                }
+                List<String> existing = store.hasChunks(category, keys, hashes);
+                resp.put("data", new JSONObject().put("existingKeys", new JSONArray(existing)));
+            } else if ("putChunk".equals(method)) {
+                String category = payload.optString("category", "");
+                String key = payload.optString("key", "");
+                String text = payload.optString("text", "");
+                String expectedSha256 = payload.optString("sha256", "");
+                byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                String sha = store.putChunk(
+                    category,
+                    key,
+                    bytes,
+                    !expectedSha256.isEmpty() ? expectedSha256 : null
+                );
+                resp.put("data", new JSONObject().put("sha256", sha).put("sizeBytes", bytes.length));
+            } else if ("commitGeneration".equals(method)) {
+                JSONObject manifest = payload.getJSONObject("manifest");
+                int retainCount = payload.optInt("retainCount", BackupStore.MIN_RETAINED_GENERATIONS);
+                int expectedGenRaw = payload.optInt("expectedLatestGeneration", -1);
+                long expectedEpochRaw = payload.optLong("expectedRestoreEpoch", -1L);
+                Integer expectedGen = expectedGenRaw >= 0 ? Integer.valueOf(expectedGenRaw) : null;
+                Long expectedEpoch = expectedEpochRaw >= 0L ? Long.valueOf(expectedEpochRaw) : null;
+                // 后台解析永远禁止绕过意外缺失保护（allowMissingOverride=false）
+                JSONObject committed = store.commitGeneration(manifest, retainCount, expectedGen, expectedEpoch, false);
+                resp.put("data", committed);
+            } else if ("setEmptyLibraryIntent".equals(method)) {
+                store.setEmptyLibraryIntent(payload.optBoolean("emptyLibraryIntent", false));
+                resp.put("data", new JSONObject().put("ok", true));
+            } else if ("getRestoreState".equals(method)) {
+                resp.put(
+                    "data",
+                    new JSONObject()
+                        .put("restoreInProgress", store.isRestoreInProgress())
+                        .put("restoreEpoch", store.getRestoreEpoch())
+                );
+            } else if ("reportFailure".equals(method)) {
+                store.reportBackgroundFailure(payload.optString("detail", ""));
+                resp.put("data", new JSONObject().put("ok", true));
+            } else {
+                return buildAsyncError(requestId, "UNSUPPORTED_METHOD", "不支持的后台备份方法: " + method);
+            }
+            return resp.toString();
+        } catch (BackupCrypto.KeystoreUnavailableException e) {
+            return buildAsyncError(requestId, "KEYSTORE_UNAVAILABLE", sanitizeBridgeErr(e));
+        } catch (BackupStore.StaleGenerationException e) {
+            return buildAsyncError(requestId, "STALE_GENERATION", sanitizeBridgeErr(e));
+        } catch (BackupStore.RestoreBarrierException e) {
+            return buildAsyncError(requestId, "RESTORE_BARRIER", sanitizeBridgeErr(e));
+        } catch (BackupStore.UnexpectedDataLossException e) {
+            return buildAsyncError(requestId, "UNEXPECTED_DATA_LOSS", sanitizeBridgeErr(e));
+        } catch (BackupStore.ImmutableChunkConflictException e) {
+            return buildAsyncError(requestId, "IMMUTABLE_CONFLICT", sanitizeBridgeErr(e));
+        } catch (BackupStore.InsufficientSpaceException e) {
+            return buildAsyncError(requestId, "INSUFFICIENT_SPACE", sanitizeBridgeErr(e));
+        } catch (Exception e) {
+            return buildAsyncError(requestId, "ERROR", sanitizeBridgeErr(e));
+        }
+    }
+
+    private static String buildAsyncError(String requestId, String code, String message) {
+        try {
+            return new JSONObject()
+                .put("requestId", requestId)
+                .put("ok", false)
+                .put("code", code)
+                .put("error", message != null ? message : "后台备份操作失败")
+                .toString();
+        } catch (Exception ignored) {
+            return "{\"requestId\":\"\",\"ok\":false,\"code\":\"ERROR\",\"error\":\"serialize_failed\"}";
+        }
+    }
+
+    private static String sanitizeBridgeErr(Exception e) {
+        String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        return msg.replace("\\", "\\\\").replace("\"", "'").replace("\n", " ");
     }
 }

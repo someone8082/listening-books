@@ -12,11 +12,37 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 @CapacitorPlugin(name = "BookAnnotation")
 public class AnnotationPlugin extends Plugin {
     private static final String NAME = "qinggu_book_annotation";
+    private ExecutorService wmExecutor;
+
+    @Override
+    public void load() {
+        wmExecutor = Executors.newSingleThreadExecutor();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (wmExecutor != null) {
+            wmExecutor.shutdownNow();
+            wmExecutor = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    private void runAsync(PluginCall call, Runnable task) {
+        ExecutorService exec = wmExecutor;
+        if (exec == null || exec.isShutdown()) {
+            call.reject("后台解析插件未就绪");
+            return;
+        }
+        exec.execute(task);
+    }
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -34,17 +60,23 @@ public class AnnotationPlugin extends Plugin {
             .setInputData(data).addTag("book:" + book)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .build();
-        try {
-            WorkManager.getInstance(getContext()).enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request)
-                .getResult().get(8, TimeUnit.SECONDS);
-            status(call);
-        } catch (Exception error) {
-            call.reject("无法启动后台解析", error);
-        }
+        runAsync(call, () -> {
+            try {
+                WorkManager.getInstance(getContext()).enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request)
+                    .getResult().get(8, TimeUnit.SECONDS);
+                resolveStatus(call);
+            } catch (Exception error) {
+                call.reject("无法启动后台解析", error);
+            }
+        });
     }
 
     @PluginMethod
     public void status(PluginCall call) {
+        runAsync(call, () -> resolveStatus(call));
+    }
+
+    private void resolveStatus(PluginCall call) {
         try {
             WorkManager manager = WorkManager.getInstance(getContext());
             JSObject result = new JSObject();
@@ -66,28 +98,43 @@ public class AnnotationPlugin extends Plugin {
 
     @PluginMethod
     public void pause(PluginCall call) {
-        try {
-            WorkManager.getInstance(getContext()).cancelWorkById(java.util.UUID.fromString(call.getString("id")))
-                .getResult().get(8, TimeUnit.SECONDS);
-            call.resolve();
-        } catch (Exception error) {
-            call.reject("暂停解析失败", error);
-        }
+        final String id = call.getString("id");
+        runAsync(call, () -> {
+            try {
+                WorkManager.getInstance(getContext()).cancelWorkById(java.util.UUID.fromString(id))
+                    .getResult().get(8, TimeUnit.SECONDS);
+                call.resolve();
+            } catch (Exception error) {
+                call.reject("暂停解析失败", error);
+            }
+        });
     }
 
     @PluginMethod
     public void result(PluginCall call) {
-        try {
-            WorkInfo work = WorkManager.getInstance(getContext())
-                .getWorkInfoById(java.util.UUID.fromString(call.getString("id"))).get(5, TimeUnit.SECONDS);
-            JSObject result = new JSObject();
-            if (work != null) {
-                result.put("message", work.getOutputData().getString("message"));
-                result.put("completed", work.getOutputData().getBoolean("completed", false));
+        final String id = call.getString("id");
+        runAsync(call, () -> {
+            try {
+                WorkInfo work = WorkManager.getInstance(getContext())
+                    .getWorkInfoById(java.util.UUID.fromString(id)).get(5, TimeUnit.SECONDS);
+                JSObject result = new JSObject();
+                if (work != null) {
+                    result.put("message", work.getOutputData().getString("message"));
+                    result.put("completed", work.getOutputData().getBoolean("completed", false));
+                }
+                call.resolve(result);
+            } catch (Exception error) {
+                call.reject("读取任务结果失败", error);
             }
-            call.resolve(result);
+        });
+    }
+
+    @PluginMethod
+    public void getStats(PluginCall call) {
+        try {
+            call.resolve(JSObject.fromJSONObject(AnnotationTransport.getStatsJson()));
         } catch (Exception error) {
-            call.reject("读取任务结果失败", error);
+            call.reject("读取后台解析统计失败", error);
         }
     }
 }

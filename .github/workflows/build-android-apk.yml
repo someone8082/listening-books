@@ -144,8 +144,8 @@ jobs:
               if 'BackupStoreRobolectricTest' in os.path.basename(f):
                   backup_tests += t
           print(f"robolectric tests={total} backup_tests={backup_tests} failures={failures} errors={errors} skipped={skipped} files={len(files)}")
-          if len(files) == 0 or total < 25 or backup_tests < 15 or skipped != 0 or failures != 0 or errors != 0:
-              print("::error::Android 单测总数不足 25 条、BackupStoreRobolectricTest 不足 15 条或存在跳过/失败")
+          if len(files) == 0 or total < 27 or backup_tests < 17 or skipped != 0 or failures != 0 or errors != 0:
+              print("::error::Android 单测总数不足 27 条、BackupStoreRobolectricTest 不足 17 条或存在跳过/失败")
               sys.exit(1)
           PY
 

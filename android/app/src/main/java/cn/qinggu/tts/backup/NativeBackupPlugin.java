@@ -310,9 +310,25 @@ public final class NativeBackupPlugin extends Plugin {
 
     @PluginMethod
     public void getDiagnostics(PluginCall call) {
+        BackupStore store = BackupStore.getInstance(getContext());
         JSObject ret = new JSObject();
-        ret.put("events", BackupStore.getInstance(getContext()).getDiagnosticsEvents());
+        ret.put("events", store.getDiagnosticsEvents());
+        try {
+            ret.put("perfMetrics", JSObject.fromJSONObject(store.getPerfMetrics()));
+        } catch (Exception ignored) {
+            // 性能指标序列化失败不影响基础诊断返回
+        }
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getPerfMetrics(PluginCall call) {
+        try {
+            JSONObject metrics = BackupStore.getInstance(getContext()).getPerfMetrics();
+            call.resolve(JSObject.fromJSONObject(metrics));
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "读取备份性能指标失败", e);
+        }
     }
 
     /**
@@ -348,7 +364,10 @@ public final class NativeBackupPlugin extends Plugin {
             call.reject("本地备份插件未就绪");
             return;
         }
+        final long submittedNanos = System.nanoTime();
+        final android.content.Context appCtx = getContext().getApplicationContext();
         executor.execute(() -> {
+            BackupStore.getInstance(appCtx).recordQueueWaitNanos(System.nanoTime() - submittedNanos);
             try {
                 task.run();
             } catch (BackupCrypto.KeystoreUnavailableException e) {

@@ -561,6 +561,82 @@ public class BackupStoreRobolectricTest {
         assertEquals(3, committed3.getInt("generation"));
     }
 
+    @Test
+    public void perfMetricsAndCipherCacheAvoidRedundantDecryptsWhileCatchingBitFlips() throws Exception {
+        // RC2：验证单次提交仅扫描 1 次历史清单、未变分片命中密码学密文指纹缓存且任意 1 比特篡改立即被拒
+        JSONObject m1 = writeSimpleGeneration(store, "book-1", "书一", "内容1", "audio-1");
+        store.commitGeneration(m1, 2);
+
+        JSONObject m2 = writeSimpleGeneration(store, "book-1", "书二", "内容2", "audio-1");
+        store.commitGeneration(m2, 2);
+
+        JSONObject metrics = store.getPerfMetrics();
+        assertEquals(2L, metrics.getLong("commitCount"));
+        // 每次提交仅做 1 次 scanManifestsLocked（原先每次提交做 3 次全量扫描）
+        assertEquals(2L, metrics.getLong("scanManifestsCount"));
+        assertTrue("未变化分片应命中密码学密文指纹缓存", metrics.getLong("cipherCacheHits") > 0L);
+        assertTrue(metrics.has("crypto"));
+        assertTrue(metrics.getJSONObject("crypto").getLong("sha256Count") > 0L);
+
+        // 保持文件长度不变，仅翻转 1 比特：密文指纹缓存必须立刻失配并识别损坏！
+        String chKey = m2.getJSONArray("books").getJSONObject(0).getJSONArray("chapters").getJSONObject(0).getString("key");
+        File chFile = new File(rootDir, "books/" + chKey + ".enc");
+        byte[] raw = Files.readAllBytes(chFile.toPath());
+        raw[raw.length - 1] ^= 0x01;
+        try (FileOutputStream fos = new FileOutputStream(chFile)) {
+            fos.write(raw);
+        }
+        List<String> okKeys = store.hasChunks("books", Collections.singletonList(chKey));
+        assertTrue("翻转 1 比特后绝不能误命中密文指纹缓存", okKeys.isEmpty());
+    }
+
+    @Test
+    public void annotationWorkerAsyncBackupDispatchSupportsFullRoundTripAndErrorCodes() throws Exception {
+        // RC2：验证 AnnotationWorker.executeBackupAsyncCommand 异步命令分发与错误码映射
+        java.lang.reflect.Method dispatch = Class
+            .forName("cn.qinggu.tts.AnnotationWorker")
+            .getDeclaredMethod("executeBackupAsyncCommand", BackupStore.class, String.class, String.class, String.class);
+        dispatch.setAccessible(true);
+
+        String statusRaw = (String) dispatch.invoke(null, store, "req-1", "getStatus", "{}");
+        JSONObject statusResp = new JSONObject(statusRaw);
+        assertTrue(statusResp.getBoolean("ok"));
+        assertEquals("req-1", statusResp.getString("requestId"));
+        assertTrue(statusResp.getJSONObject("data").getBoolean("available"));
+
+        JSONObject putPayload = new JSONObject()
+            .put("category", "progress")
+            .put("key", "prog-async-1")
+            .put("text", "[]");
+        String putRaw = (String) dispatch.invoke(null, store, "req-2", "putChunk", putPayload.toString());
+        JSONObject putResp = new JSONObject(putRaw);
+        assertTrue(putResp.getBoolean("ok"));
+        String sha = putResp.getJSONObject("data").getString("sha256");
+
+        JSONObject hasPayload = new JSONObject()
+            .put("category", "progress")
+            .put("keys", new JSONArray().put("prog-async-1"))
+            .put("expectedHashes", new JSONObject().put("prog-async-1", sha));
+        String hasRaw = (String) dispatch.invoke(null, store, "req-3", "hasChunks", hasPayload.toString());
+        JSONObject hasResp = new JSONObject(hasRaw);
+        assertTrue(hasResp.getBoolean("ok"));
+        assertEquals(1, hasResp.getJSONObject("data").getJSONArray("existingKeys").length());
+
+        // 恢复屏障下提交必须透传 RESTORE_BARRIER 错误码
+        store.beginRestore();
+        JSONObject m1 = writeSimpleGeneration(store, "book-1", "书一", "内容1", "audio-1");
+        JSONObject commitPayload = new JSONObject()
+            .put("manifest", m1)
+            .put("retainCount", 2)
+            .put("expectedLatestGeneration", 0)
+            .put("expectedRestoreEpoch", 0L);
+        String commitRaw = (String) dispatch.invoke(null, store, "req-4", "commitGeneration", commitPayload.toString());
+        JSONObject commitResp = new JSONObject(commitRaw);
+        assertFalse(commitResp.getBoolean("ok"));
+        assertEquals("RESTORE_BARRIER", commitResp.getString("code"));
+        store.endRestore();
+    }
+
     // ---- helpers ----
 
     private JSONObject writeMultiBookGeneration(
