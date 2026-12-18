@@ -79,14 +79,14 @@ def phase_seed(apk_path):
     time.sleep(1.2)
     subprocess.run([sys.executable, 'tests/android/cdp_book.py', 'open', '--title', 'testbook_A_3ch', '--expect-chapters', '3'], check=True, cwd=ROOT)
     time.sleep(0.5)
-    # Bind 旁白 to bingtang + open Ch2 line 2 so reading progress is persisted
+    # Bind 旁白 to 冰糖 + open Ch2 line 2 so reading progress is persisted
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('角色与音色')); b?.click(); })()")
     time.sleep(0.5)
     qg.cdp("(() => { const it=[...document.querySelectorAll('.character-item')].find(x=>(x.textContent||'').includes('旁白')); (it?.querySelector('button')||it)?.click(); })()")
     time.sleep(0.5)
     qg.cdp("(() => { const s=document.querySelector('.sheet'); const b=[...(s?.querySelectorAll('.segmented__item')||[])].find(x=>(x.textContent||'').trim()==='预置音色'); b?.click(); })()")
     time.sleep(0.3)
-    qg.cdp("(() => { const s=document.querySelector('.sheet'); const sel=[...(s?.querySelectorAll('select')||[])].find(x=>[...x.options].some(o=>o.value==='bingtang')); if(sel){sel.value='bingtang'; sel.dispatchEvent(new Event('change',{bubbles:true}));} })()")
+    qg.cdp("(() => { const s=document.querySelector('.sheet'); const sel=[...(s?.querySelectorAll('select')||[])].find(x=>[...x.options].some(o=>o.value==='冰糖')); if(!sel)throw Error('preset not found');{sel.value='冰糖'; sel.dispatchEvent(new Event('change',{bubbles:true}));} })()")
     time.sleep(0.3)
     qg.cdp("(() => { const s=document.querySelector('.sheet'); const b=[...(s?.querySelectorAll('.sheet__footer button')||[])].find(x=>(x.textContent||'').trim()==='保存'); b?.click(); })()")
     time.sleep(0.6)

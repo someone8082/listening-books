@@ -148,7 +148,7 @@ def setup_mock_settings():
         theme: 'dark',
         readingFont: 'serif',
         fontScale: 'comfortable',
-        globalDefaultPresetVoice: 'bingtang',
+        globalDefaultPresetVoice: '冰糖',
         playback: {
           rate: 1, seekStepSec: 5, prefetchCount: 0, keepAwake: true,
           floatingPill: true, forceSingleVoice: false, readChapterTitle: false
@@ -160,7 +160,7 @@ def setup_mock_settings():
           cloneModel: 'mimo-v2.5-tts-voiceclone',
           designModel: 'mimo-v2.5-tts-voicedesign',
           presetModel: 'mimo-v2.5-tts',
-          defaultPresetVoice: 'bingtang',
+          defaultPresetVoice: '冰糖',
           globalStyle: '',
           outputFormat: 'wav',
           minIntervalMs: 0,
@@ -202,24 +202,24 @@ def seed_xiaomi_scale_library():
       const b1Id = 'rc2-book-1';
       const b1Chars = [{
         id: b1Id + ':narrator', bookId: b1Id, name: '旁白', aliases: [], isNarrator: true,
-        engine: 'mimo_preset', presetVoice: 'bingtang', voiceDescription: '', colorIndex: 0, sentenceCount: 600,
+        engine: 'mimo_preset', presetVoice: '冰糖', voiceDescription: '', colorIndex: 0, sentenceCount: 600,
       }];
       for (let p = 0; p < 9; p++) {
         b1Chars.push({
           id: `${b1Id}:alias-a-${p}`, bookId: b1Id, name: `主名甲${cnNums[p]}`, aliases: [`代号${cnNums[p]}`],
-          gender: 'male', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset', presetVoice: 'bingtang',
+          gender: 'male', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset', presetVoice: '冰糖',
           voiceDescription: '', colorIndex: (p % 12) + 1, sentenceCount: 25,
         });
         b1Chars.push({
           id: `${b1Id}:alias-b-${p}`, bookId: b1Id, name: `别名乙${cnNums[p]}`, aliases: [`代号${cnNums[p]}`],
-          gender: 'male', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset', presetVoice: 'moli',
+          gender: 'male', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset', presetVoice: '茉莉',
           voiceDescription: '', colorIndex: ((p + 3) % 12) + 1, sentenceCount: 6,
         });
       }
       for (let lf = 0; lf < 10; lf++) {
         b1Chars.push({
           id: `${b1Id}:low-${lf}`, bookId: b1Id, name: `配角${cnNums[lf]}`, aliases: [],
-          gender: 'female', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset', presetVoice: 'bingtang',
+          gender: 'female', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset', presetVoice: '冰糖',
           voiceDescription: '', colorIndex: (lf % 12) + 1, sentenceCount: 1,
         });
       }
@@ -227,7 +227,7 @@ def seed_xiaomi_scale_library():
         b1Chars.push({
           id: `${b1Id}:reg-${r}`, bookId: b1Id, name: `${surnames[r]}${givenA[r]}${givenB[r]}`, aliases: [],
           gender: r % 2 === 0 ? 'male' : 'female', ageGroup: 'youth', isNarrator: false, engine: 'mimo_preset',
-          presetVoice: 'bingtang', voiceDescription: '', colorIndex: (r % 12) + 1, sentenceCount: 18,
+          presetVoice: '冰糖', voiceDescription: '', colorIndex: (r % 12) + 1, sentenceCount: 18,
         });
       }
       let b1CharsTotal = 0;
@@ -274,11 +274,11 @@ def seed_xiaomi_scale_library():
       const b2Id = 'rc2-book-2';
       const b2Narr = {
         id: b2Id + ':narrator', bookId: b2Id, name: '旁白', aliases: [], isNarrator: true,
-        engine: 'mimo_preset', presetVoice: 'bingtang', voiceDescription: '', colorIndex: 0, sentenceCount: 400,
+        engine: 'mimo_preset', presetVoice: '冰糖', voiceDescription: '', colorIndex: 0, sentenceCount: 400,
       };
       const b2Lead = {
         id: b2Id + ':lead', bookId: b2Id, name: '林夏', aliases: [], isNarrator: false,
-        engine: 'mimo_preset', presetVoice: 'moli', voiceDescription: '', colorIndex: 2, sentenceCount: 250,
+        engine: 'mimo_preset', presetVoice: '茉莉', voiceDescription: '', colorIndex: 2, sentenceCount: 250,
       };
       let b2Total = 0;
       for (let c = 0; c < 51; c++) {
@@ -308,7 +308,7 @@ def seed_xiaomi_scale_library():
       const b3Id = 'rc2-book-3';
       const b3Narr = {
         id: b3Id + ':narrator', bookId: b3Id, name: '旁白', aliases: [], isNarrator: true,
-        engine: 'mimo_preset', presetVoice: 'bingtang', voiceDescription: '', colorIndex: 0, sentenceCount: 60,
+        engine: 'mimo_preset', presetVoice: '冰糖', voiceDescription: '', colorIndex: 0, sentenceCount: 60,
       };
       let b3Total = 0;
       for (let c = 0; c < 15; c++) {
@@ -440,10 +440,11 @@ def main():
     time.sleep(0.5)
     qg.cdp("(() => { const it=[...document.querySelectorAll('.character-item')].find(x=>(x.textContent||'').includes('林夏')); (it?.querySelector('button')||it)?.click(); })()")
     time.sleep(0.4)
-    qg.cdp("(() => { const s=document.querySelector('.sheet'); const sel=[...(s?.querySelectorAll('select')||[])].find(x=>[...x.options].some(o=>o.value==='suda')); if(sel){sel.value='suda'; sel.dispatchEvent(new Event('change',{bubbles:true}));} })()")
+    qg.cdp("(() => { const s=document.querySelector('.sheet'); const sel=[...(s?.querySelectorAll('select')||[])].find(x=>[...x.options].some(o=>o.value==='苏打')); if(!sel)throw Error('preset not found');{sel.value='苏打'; sel.dispatchEvent(new Event('change',{bubbles:true}));} })()")
     time.sleep(0.25)
     qg.cdp("(() => { const s=document.querySelector('.sheet'); const b=[...(s?.querySelectorAll('.sheet__footer button')||[])].find(x=>(x.textContent||'').trim()==='保存'); b?.click(); })()")
     time.sleep(0.6)
+    assert qg.cdp("""new Promise(res=>{let r=indexedDB.open('qinggu_tts_db');r.onsuccess=()=>{let d=r.result,x=d.transaction('characters').objectStore('characters').get('rc2-book-2:lead');x.onsuccess=()=>{res(x.result.manualVoice&&x.result.presetVoice);d.close()}}})""") == '苏打'
     gen2 = trigger_manual_backup_via_ui()
     prober_p1.stop()
 

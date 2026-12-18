@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tests', 'android'))
 import qg_driver as qg  # noqa: E402
 
 qg.PKG = 'cn.qinggu.tts.mocktest'
-OUT_DIR = os.path.join(ROOT, 'logs', 'rc1', 'mocktest')
+OUT_DIR = os.path.join(ROOT, 'logs', 'rc3', 'build31', 'mocktest')
 EXPORT_DIR = os.path.join(OUT_DIR, 'exports')
 os.makedirs(EXPORT_DIR, exist_ok=True)
 
@@ -98,7 +98,7 @@ def setup_mock_settings():
         theme: 'dark',
         readingFont: 'serif',
         fontScale: 'comfortable',
-        globalDefaultPresetVoice: 'bingtang',
+        globalDefaultPresetVoice: '冰糖',
         playback: {
           rate: 1, seekStepSec: 5, prefetchCount: 0, keepAwake: true,
           floatingPill: true, forceSingleVoice: false, readChapterTitle: false
@@ -110,7 +110,7 @@ def setup_mock_settings():
           cloneModel: 'mimo-v2.5-tts-voiceclone',
           designModel: 'mimo-v2.5-tts-voicedesign',
           presetModel: 'mimo-v2.5-tts',
-          defaultPresetVoice: 'bingtang',
+          defaultPresetVoice: '冰糖',
           globalStyle: '',
           outputFormat: 'wav',
           minIntervalMs: 0,
@@ -269,6 +269,9 @@ def trigger_real_export_and_verify(label, expected_pcm_b64=None):
 
 
 def main():
+    if (qg.SERIAL != 'emulator-5554' or qg.adb_shell('getprop ro.kernel.qemu') != '1'
+            or qg.adb_shell('getprop ro.boot.qemu.avd_name') != 'qinggu_api36_clean'):
+        raise RuntimeError('Expected isolated test emulator')
     results = {'suite': 'RC1 MockTest (X01-X12)', 'pkg': qg.PKG, 'cases': {}}
     qg.adb_shell('cmd connectivity airplane-mode disable')
     qg.adb_shell('pm clear ' + qg.PKG)

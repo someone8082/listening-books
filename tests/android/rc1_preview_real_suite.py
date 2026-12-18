@@ -218,7 +218,7 @@ def assign_voice(char_name, engine_label, preset_value=None, clone_name=None, de
       const presetVal = %s, cloneName = %s, designDesc = %s;
       if (presetVal) {
         const sel = [...sheet.querySelectorAll('select')].find(s => [...s.options].some(o => o.value === presetVal));
-        if (sel) { sel.value = presetVal; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+        if (!sel) throw Error('preset not found'); { sel.value = presetVal; sel.dispatchEvent(new Event('change', { bubbles: true })); }
       }
       if (cloneName) {
         const sel = [...sheet.querySelectorAll('select')].find(s => [...s.options].some(o => (o.textContent||'').includes(cloneName)));
@@ -319,13 +319,13 @@ def main():
         qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('角色与音色')); if(b) b.click(); })()")
         time.sleep(0.6)
         # Set book default preset voice if control exists, and bind 3 engines with real preview on 旁白
-        preview_ok = assign_voice('旁白', '预置音色', preset_value='bingtang', preview=True)
+        preview_ok = assign_voice('旁白', '预置音色', preset_value='冰糖', preview=True)
         assign_voice('林晚', '克隆音色', clone_name=clone_voice['name'])
         assign_voice('顾沉', '文字捏声', design_desc='二十多岁青年男性，声音低沉稳重，语速平稳克制。')
         summary['steps']['r12BindAndPreview'] = {
             'status': 'PASS' if preview_ok else 'PARTIAL',
             'previewConfirmedHttpSuccess': bool(preview_ok),
-            'bindings': {'旁白': 'mimo_preset:bingtang', '林晚': f"mimo_clone:{clone_voice['name']}", '顾沉': 'mimo_design'},
+            'bindings': {'旁白': 'mimo_preset:冰糖', '林晚': f"mimo_clone:{clone_voice['name']}", '顾沉': 'mimo_design'},
         }
         print('[R12 Bind + Preview]', summary['steps']['r12BindAndPreview'])
 
