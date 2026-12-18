@@ -1,10 +1,11 @@
 import { annotationDigest, type AnnotationJob } from './core/annotationJob';
 import { logDiag } from './core/diagnostics';
 import type { HttpResponse, HttpTransport } from './core/httpClient';
+import { startPerfMonitor } from './core/perfMonitor';
 import { getBook, listChapters } from './storage/db';
 import { loadSettings } from './storage/settings';
 import { aiAnnotationProgress, resumeBookReparse, startAnnotateChapter } from './state/aiAnnotation';
-import { flushPendingAutoBackup } from './state/backupManager';
+import { flushPendingAutoBackup, setBackupExecutionContext } from './state/backupManager';
 import { appStore } from './state/store';
 
 declare global {
@@ -16,15 +17,7 @@ declare global {
       finish(message: string, retry: boolean, completed: boolean): void;
       isRestoreInProgress?: () => boolean;
       getRestoreEpoch?: () => number;
-      backupGetStatus?: () => string;
-      backupHasChunks?: (category: string, keysJson: string, expectedHashesJson: string) => string;
-      backupPutChunk?: (category: string, key: string, text: string, expectedSha256: string) => string;
-      backupCommitGeneration?: (
-        manifestJson: string,
-        retainCount: number,
-        expectedLatestGeneration: number,
-      ) => string;
-      backupSetEmptyLibraryIntent?: (emptyIntent: boolean) => string;
+      backupInvokeAsync?: (requestId: string, method: string, payloadJson: string) => void;
       backupReportFailure?: (detail: string) => void;
     };
     receiveAnnotation?: (response: HttpResponse | null) => void;
@@ -32,6 +25,8 @@ declare global {
 }
 
 async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
+  setBackupExecutionContext('background_worker');
+  startPerfMonitor('annotation_worker');
   if (host.isRestoreInProgress?.()) {
     host.finish('正在恢复历史备份，后台解析已暂停', false, false);
     return;
@@ -80,18 +75,55 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
   };
 
   let lastBackedUpCompleted = 0;
+  let lastProgressCompleted = 0;
+  let lastProgressChapterId: string | undefined;
+  let bgBackupInFlight = false;
   aiAnnotationProgress.subscribe(() => {
     const state = aiAnnotationProgress.get();
     if (state?.status !== 'running') return;
-    const { mode, currentChapterNumber, bookChapterCount, completedChapters, detailedDirecting, isReparse } = state;
+    const {
+      mode,
+      currentChapterNumber,
+      bookChapterCount,
+      completedChapters,
+      detailedDirecting,
+      isReparse,
+      remainingChapterIds,
+    } = state;
+    const prevChapterId = lastProgressChapterId;
+    const nextCurrentId = remainingChapterIds[0];
+    const completedChapterId =
+      completedChapters > lastProgressCompleted && prevChapterId && prevChapterId !== nextCurrentId
+        ? prevChapterId
+        : undefined;
+    lastProgressCompleted = completedChapters;
+    lastProgressChapterId = nextCurrentId;
     const label = `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
-    host.progress(JSON.stringify({ mode, currentChapterNumber, bookChapterCount, completedChapters, detailedDirecting, isReparse }), label);
-    // 后台 AI 解析独立运行时，每累积完成 5 章即异步刷新一次原生加密增量备份；失败记入诊断且反映到设置页，绝不中断解析
-    if (completedChapters > lastBackedUpCompleted && completedChapters - lastBackedUpCompleted >= 5) {
+    host.progress(
+      JSON.stringify({
+        mode,
+        currentChapterNumber,
+        bookChapterCount,
+        completedChapters,
+        detailedDirecting,
+        isReparse,
+        ...(completedChapterId ? { lastCompletedChapterId: completedChapterId } : {}),
+      }),
+      label,
+    );
+    // 后台 AI 解析独立运行时，每累积完成 5 章即异步刷新一次原生加密增量备份（单飞不堆叠，失败仅记入诊断绝不中断解析）
+    if (
+      !bgBackupInFlight &&
+      completedChapters > lastBackedUpCompleted &&
+      completedChapters - lastBackedUpCompleted >= 5
+    ) {
       lastBackedUpCompleted = completedChapters;
-      void flushPendingAutoBackup('ai_background_batch').catch((err) =>
-        reportBgBackupError('ai_background_batch', err),
-      );
+      bgBackupInFlight = true;
+      void flushPendingAutoBackup('ai_background_batch')
+        .catch((err) => reportBgBackupError('ai_background_batch', err))
+        .finally(() => {
+          bgBackupInFlight = false;
+        });
     }
   });
   const options = { bookId: book.id, bookTitle: book.title, deps: { transport } };

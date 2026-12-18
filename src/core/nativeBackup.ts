@@ -11,6 +11,7 @@
 
 import { registerPlugin } from '@capacitor/core';
 import { sha256Hex } from './backupValidation';
+import { nowMs, recordPerfSpan } from './perfMonitor';
 
 export type BackupChunkCategory = 'books' | 'voices' | 'progress';
 
@@ -240,6 +241,9 @@ export interface NativeBackupBridge {
   endRestore(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getRestoreState(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getDiagnostics(): Promise<{ events: Array<{ at: number; event: string; detail?: string }> }>;
+  getPerfMetrics?(): Promise<Record<string, unknown>>;
+  /** 释放挂起异步回调与监听器（供后台 Worker 退出或测试清理） */
+  dispose?(): void;
 }
 
 interface CapacitorNativeBackupPlugin {
@@ -298,11 +302,15 @@ interface CapacitorNativeBackupPlugin {
   endRestore(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getRestoreState(): Promise<{ restoreInProgress: boolean; restoreEpoch: number }>;
   getDiagnostics(): Promise<{ events: Array<{ at: number; event: string; detail?: string }> }>;
+  getPerfMetrics(): Promise<Record<string, unknown>>;
 }
 
 export interface AnnotationHostBackupSurface {
   isRestoreInProgress?: () => boolean;
   getRestoreEpoch?: () => number;
+  /** RC2 真异步原生备份分发入口（非阻塞提交到独立后台线程，结果经 window.__qgBackupAsyncResult 回传） */
+  backupInvokeAsync?: (requestId: string, method: string, payloadJson: string) => void;
+  /** 兼容历史单元测试同步夹具（生产 Android 已全面迁移至 backupInvokeAsync） */
   backupGetStatus?: () => string;
   backupHasChunks?: (category: string, keysJson: string, expectedHashesJson: string) => string;
   backupPutChunk?: (category: string, key: string, text: string, expectedSha256: string) => string;
@@ -324,6 +332,8 @@ interface CapacitorGlobalShape {
 
 let testBridgeOverride: NativeBackupBridge | null = null;
 let cachedAndroidBridge: NativeBackupBridge | null = null;
+let cachedAnnotationHostSurface: AnnotationHostBackupSurface | null = null;
+let cachedAnnotationHostBridge: NativeBackupBridge | null = null;
 
 function isAndroidNativeBackupPresent(): boolean {
   const cap = (globalThis as { Capacitor?: CapacitorGlobalShape }).Capacitor;
@@ -341,7 +351,10 @@ function isAndroidNativeBackupPresent(): boolean {
 
 function getAnnotationHostBackupSurface(): AnnotationHostBackupSurface | null {
   const host = (globalThis as { AnnotationHost?: AnnotationHostBackupSurface }).AnnotationHost;
-  if (host && typeof host.backupCommitGeneration === 'function') {
+  if (
+    host &&
+    (typeof host.backupInvokeAsync === 'function' || typeof host.backupCommitGeneration === 'function')
+  ) {
     return host;
   }
   return null;
@@ -352,85 +365,256 @@ function createAndroidCapacitorBridge(): NativeBackupBridge {
   const holder = {
     plugin: registerPlugin<CapacitorNativeBackupPlugin>('NativeBackup'),
   };
+  const timed = async <T>(method: string, fn: () => Promise<T>): Promise<T> => {
+    const t0 = nowMs();
+    try {
+      return await fn();
+    } finally {
+      recordPerfSpan('native_bridge', `NativeBackup.${method}`, nowMs() - t0);
+    }
+  };
   return {
-    getStatus: () => holder.plugin.getStatus(),
-    putChunk: (options) => holder.plugin.putChunk(options),
-    hasChunks: async (category, keys, expectedHashes) => {
-      if (keys.length === 0) return new Set();
-      const res = await holder.plugin.hasChunks({ category, keys, expectedHashes });
-      return new Set(Array.isArray(res?.existingKeys) ? res.existingKeys : []);
-    },
-    readChunk: async (category, key) => {
-      const res = await holder.plugin.readChunk({ category, key, encoding: 'utf8' });
-      return { text: res.text ?? '', sha256: res.sha256, sizeBytes: res.sizeBytes };
-    },
-    commitGeneration: async (manifest, retainCount = 2, expectedOrOptions) => {
-      const opts = normalizeCommitOptions(expectedOrOptions);
-      try {
-        return await holder.plugin.commitGeneration({
-          manifest,
-          retainCount,
-          ...(opts.expectedLatestGeneration !== undefined
-            ? { expectedLatestGeneration: opts.expectedLatestGeneration }
-            : {}),
-          ...(opts.expectedRestoreEpoch !== undefined
-            ? { expectedRestoreEpoch: opts.expectedRestoreEpoch }
-            : {}),
-          ...(opts.allowMissingOverride ? { allowMissingOverride: true } : {}),
-        });
-      } catch (err) {
-        const code = (err as { code?: string })?.code;
-        if (code === 'STALE_GENERATION') {
-          throw new StaleGenerationError(err instanceof Error ? err.message : undefined);
-        }
-        if (code === 'RESTORE_BARRIER') {
-          throw new RestoreBarrierError(err instanceof Error ? err.message : undefined);
-        }
-        if (code === 'UNEXPECTED_DATA_LOSS') {
-          throw new UnexpectedDataLossError(err instanceof Error ? err.message : undefined);
-        }
-        throw err;
-      }
-    },
-    listGenerations: () => holder.plugin.listGenerations(),
-    readGenerationManifest: (generation) => holder.plugin.readGenerationManifest({ generation }),
-    verifyGeneration: (generation) => holder.plugin.verifyGeneration({ generation }),
-    savePreRestoreSnapshot: async (manifest) => {
-      await holder.plugin.savePreRestoreSnapshot({ manifest });
-    },
-    readPreRestoreSnapshot: async () => {
-      const res = await holder.plugin.readPreRestoreSnapshot();
-      return res?.manifest ?? null;
-    },
-    clearPreRestoreSnapshot: () => holder.plugin.clearPreRestoreSnapshot(),
-    recordOperation: (opId, type, targetId, extra) =>
-      holder.plugin.recordOperation({ opId, type, targetId, ...(extra ? { extra } : {}) }),
-    updateOperationStatus: (opId, status, emptyLibraryIntent, phase) =>
-      holder.plugin.updateOperationStatus({
-        opId,
-        status,
-        ...(emptyLibraryIntent !== undefined ? { emptyLibraryIntent } : {}),
-        ...(phase !== undefined ? { phase } : {}),
+    getStatus: () => timed('getStatus', () => holder.plugin.getStatus()),
+    putChunk: (options) => timed('putChunk', () => holder.plugin.putChunk(options)),
+    hasChunks: (category, keys, expectedHashes) =>
+      timed('hasChunks', async () => {
+        if (keys.length === 0) return new Set();
+        const res = await holder.plugin.hasChunks({ category, keys, expectedHashes });
+        return new Set(Array.isArray(res?.existingKeys) ? res.existingKeys : []);
       }),
+    readChunk: (category, key) =>
+      timed('readChunk', async () => {
+        const res = await holder.plugin.readChunk({ category, key, encoding: 'utf8' });
+        return { text: res.text ?? '', sha256: res.sha256, sizeBytes: res.sizeBytes };
+      }),
+    commitGeneration: (manifest, retainCount = 2, expectedOrOptions) =>
+      timed('commitGeneration', async () => {
+        const opts = normalizeCommitOptions(expectedOrOptions);
+        try {
+          return await holder.plugin.commitGeneration({
+            manifest,
+            retainCount,
+            ...(opts.expectedLatestGeneration !== undefined
+              ? { expectedLatestGeneration: opts.expectedLatestGeneration }
+              : {}),
+            ...(opts.expectedRestoreEpoch !== undefined
+              ? { expectedRestoreEpoch: opts.expectedRestoreEpoch }
+              : {}),
+            ...(opts.allowMissingOverride ? { allowMissingOverride: true } : {}),
+          });
+        } catch (err) {
+          const code = (err as { code?: string })?.code;
+          if (code === 'STALE_GENERATION') {
+            throw new StaleGenerationError(err instanceof Error ? err.message : undefined);
+          }
+          if (code === 'RESTORE_BARRIER') {
+            throw new RestoreBarrierError(err instanceof Error ? err.message : undefined);
+          }
+          if (code === 'UNEXPECTED_DATA_LOSS') {
+            throw new UnexpectedDataLossError(err instanceof Error ? err.message : undefined);
+          }
+          throw err;
+        }
+      }),
+    listGenerations: () => timed('listGenerations', () => holder.plugin.listGenerations()),
+    readGenerationManifest: (generation) =>
+      timed('readGenerationManifest', () => holder.plugin.readGenerationManifest({ generation })),
+    verifyGeneration: (generation) =>
+      timed('verifyGeneration', () => holder.plugin.verifyGeneration({ generation })),
+    savePreRestoreSnapshot: (manifest) =>
+      timed('savePreRestoreSnapshot', async () => {
+        await holder.plugin.savePreRestoreSnapshot({ manifest });
+      }),
+    readPreRestoreSnapshot: () =>
+      timed('readPreRestoreSnapshot', async () => {
+        const res = await holder.plugin.readPreRestoreSnapshot();
+        return res?.manifest ?? null;
+      }),
+    clearPreRestoreSnapshot: () => timed('clearPreRestoreSnapshot', () => holder.plugin.clearPreRestoreSnapshot()),
+    recordOperation: (opId, type, targetId, extra) =>
+      timed('recordOperation', () =>
+        holder.plugin.recordOperation({ opId, type, targetId, ...(extra ? { extra } : {}) }),
+      ),
+    updateOperationStatus: (opId, status, emptyLibraryIntent, phase) =>
+      timed('updateOperationStatus', () =>
+        holder.plugin.updateOperationStatus({
+          opId,
+          status,
+          ...(emptyLibraryIntent !== undefined ? { emptyLibraryIntent } : {}),
+          ...(phase !== undefined ? { phase } : {}),
+        }),
+      ),
     setEmptyLibraryIntent: (emptyLibraryIntent) =>
-      holder.plugin.setEmptyLibraryIntent({ emptyLibraryIntent }),
-    getOperationLog: () => holder.plugin.getOperationLog(),
-    reportBackgroundFailure: (detail) => holder.plugin.reportBackgroundFailure({ detail }),
-    beginRestore: () => holder.plugin.beginRestore(),
-    endRestore: () => holder.plugin.endRestore(),
+      timed('setEmptyLibraryIntent', () => holder.plugin.setEmptyLibraryIntent({ emptyLibraryIntent })),
+    getOperationLog: () => timed('getOperationLog', () => holder.plugin.getOperationLog()),
+    reportBackgroundFailure: (detail) =>
+      timed('reportBackgroundFailure', () => holder.plugin.reportBackgroundFailure({ detail })),
+    beginRestore: () => timed('beginRestore', () => holder.plugin.beginRestore()),
+    endRestore: () => timed('endRestore', () => holder.plugin.endRestore()),
     getRestoreState: () => holder.plugin.getRestoreState(),
     getDiagnostics: () => holder.plugin.getDiagnostics(),
+    getPerfMetrics: () => holder.plugin.getPerfMetrics(),
   };
 }
 
-/** 后台 AI 解析 WebView 专用适配器（显式导出供 D08-15 真实桥接契约测试） */
-export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): NativeBackupBridge {
+interface AsyncBackupEnvelope {
+  requestId?: string;
+  ok?: boolean;
+  code?: string;
+  data?: unknown;
+  error?: string;
+}
+
+interface PendingAsyncBackupCall {
+  method: string;
+  startedAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (data: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+export interface CreateAnnotationHostBridgeOptions {
+  /** 默认单次异步调用超时（ms），便于测试注入短超时验证 */
+  timeoutMs?: number;
+}
+
+function mapAsyncBridgeError(code: string | undefined, message: string | undefined, fallback: string): Error {
+  const msg = message || fallback;
+  if (code === 'STALE_GENERATION') return new StaleGenerationError(msg);
+  if (code === 'RESTORE_BARRIER') return new RestoreBarrierError(msg);
+  if (code === 'UNEXPECTED_DATA_LOSS') return new UnexpectedDataLossError(msg);
+  const err = new Error(msg) as Error & { code?: string };
+  if (code) err.code = code;
+  return err;
+}
+
+/**
+ * 后台 AI 解析 WebView 专用适配器（RC2 真异步升级）：
+ * - 当原生注入 `backupInvokeAsync` 时，走 requestId + 异步回调（`window.__qgBackupAsyncResult`），
+ *   JS 线程零阻塞等待，并带防重复回调、防过期串扰、超时、页面卸载清理；
+ * - 兼容仅注入旧同步方法的历史单测夹具。
+ */
+export function createAnnotationHostBridge(
+  host: AnnotationHostBackupSurface,
+  options: CreateAnnotationHostBridgeOptions = {},
+): NativeBackupBridge {
   const unsupported = (): Promise<never> =>
     Promise.reject(new Error('后台解析 WebView 仅支持增量备份写入、空库意图同步与恢复状态查询'));
+
+  const useAsyncProtocol = typeof host.backupInvokeAsync === 'function';
+  let seq = 0;
+  let disposed = false;
+  const pending = new Map<string, PendingAsyncBackupCall>();
+  const globalTarget = globalThis as unknown as {
+    __qgBackupAsyncResult?: (rawJson: string) => void;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  };
+
+  const handleAsyncResult = (rawJson: string): void => {
+    let parsed: AsyncBackupEnvelope;
+    try {
+      parsed = JSON.parse(rawJson) as AsyncBackupEnvelope;
+    } catch {
+      return;
+    }
+    const reqId = parsed.requestId;
+    if (!reqId) return;
+    const entry = pending.get(reqId);
+    // 忽略重复回调或已超时/已释放的旧任务回传，防止污染新任务
+    if (!entry) return;
+    pending.delete(reqId);
+    clearTimeout(entry.timer);
+    recordPerfSpan('native_bridge', `AnnotationHost.${entry.method}`, nowMs() - entry.startedAt);
+    if (parsed.ok) {
+      entry.resolve(parsed.data);
+    } else {
+      entry.reject(mapAsyncBridgeError(parsed.code, parsed.error, `后台备份操作失败(${entry.method})`));
+    }
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('后台解析上下文已销毁，已取消未完成的备份调用'));
+      pending.delete(id);
+    }
+    if (globalTarget.__qgBackupAsyncResult === handleAsyncResult) {
+      delete globalTarget.__qgBackupAsyncResult;
+    }
+    if (typeof globalTarget.removeEventListener === 'function') {
+      globalTarget.removeEventListener('pagehide', dispose);
+      globalTarget.removeEventListener('beforeunload', dispose);
+    }
+  };
+
+  if (useAsyncProtocol) {
+    globalTarget.__qgBackupAsyncResult = handleAsyncResult;
+    if (typeof globalTarget.addEventListener === 'function') {
+      globalTarget.addEventListener('pagehide', dispose);
+      globalTarget.addEventListener('beforeunload', dispose);
+    }
+  }
+
+  const invokeAsync = <T>(
+    method: string,
+    payload: Record<string, unknown>,
+    defaultTimeoutMs: number,
+  ): Promise<T> => {
+    if (disposed) {
+      return Promise.reject(new Error('后台备份桥已释放'));
+    }
+    const fn = host.backupInvokeAsync;
+    if (typeof fn !== 'function') {
+      return Promise.reject(new Error('后台异步备份桥不可用'));
+    }
+    const requestId = `bgbk-${++seq}-${Math.random().toString(16).slice(2, 8)}`;
+    const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+    const startedAt = nowMs();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!pending.has(requestId)) return;
+        pending.delete(requestId);
+        recordPerfSpan('native_bridge', `AnnotationHost.${method}.timeout`, nowMs() - startedAt);
+        reject(new Error(`后台备份异步调用超时（${method}，${timeoutMs}ms）`));
+      }, timeoutMs);
+      pending.set(requestId, {
+        method,
+        startedAt,
+        timer,
+        resolve: resolve as (data: unknown) => void,
+        reject,
+      });
+      try {
+        fn.call(host, requestId, method, JSON.stringify(payload));
+      } catch (err) {
+        if (pending.delete(requestId)) {
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    });
+  };
+
   return {
-    getStatus: async () =>
-      JSON.parse(host.backupGetStatus?.() ?? '{"available":false}') as NativeBackupStatus,
+    getStatus: async () => {
+      if (useAsyncProtocol) {
+        return invokeAsync<NativeBackupStatus>('getStatus', {}, 30_000);
+      }
+      return JSON.parse(host.backupGetStatus?.() ?? '{"available":false}') as NativeBackupStatus;
+    },
     putChunk: async ({ category, key, text, sha256 }) => {
+      if (useAsyncProtocol) {
+        const res = await invokeAsync<{ sha256?: string; sizeBytes?: number }>(
+          'putChunk',
+          { category, key, text, sha256: sha256 ?? '' },
+          30_000,
+        );
+        if (!res?.sha256) throw new Error('后台备份分片写入失败');
+        return { sha256: res.sha256, sizeBytes: res.sizeBytes ?? text.length };
+      }
       const res = JSON.parse(host.backupPutChunk?.(category, key, text, sha256 ?? '') ?? '{}') as {
         ok?: boolean;
         sha256?: string;
@@ -442,6 +626,14 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
     },
     hasChunks: async (category, keys, expectedHashes) => {
       if (keys.length === 0) return new Set();
+      if (useAsyncProtocol) {
+        const res = await invokeAsync<{ existingKeys?: string[] }>(
+          'hasChunks',
+          { category, keys, ...(expectedHashes ? { expectedHashes } : {}) },
+          60_000,
+        );
+        return new Set(Array.isArray(res?.existingKeys) ? res.existingKeys : []);
+      }
       const res = JSON.parse(
         host.backupHasChunks?.(
           category,
@@ -459,6 +651,20 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
     readChunk: unsupported,
     commitGeneration: async (manifest, retainCount = 2, expectedOrOptions) => {
       const opts = normalizeCommitOptions(expectedOrOptions);
+      if (useAsyncProtocol) {
+        return invokeAsync<BackupGenerationMeta>(
+          'commitGeneration',
+          {
+            manifest,
+            retainCount,
+            expectedLatestGeneration:
+              opts.expectedLatestGeneration !== undefined ? opts.expectedLatestGeneration : -1,
+            expectedRestoreEpoch:
+              opts.expectedRestoreEpoch !== undefined ? opts.expectedRestoreEpoch : -1,
+          },
+          60_000,
+        );
+      }
       const res = JSON.parse(
         host.backupCommitGeneration?.(
           JSON.stringify(manifest),
@@ -468,16 +674,7 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
         ) ?? '{}',
       ) as { ok?: boolean; code?: string; generation?: BackupGenerationMeta; error?: string };
       if (!res.ok || !res.generation) {
-        if (res.code === 'STALE_GENERATION') {
-          throw new StaleGenerationError(res.error || '后台备份检测到并发新世代');
-        }
-        if (res.code === 'RESTORE_BARRIER') {
-          throw new RestoreBarrierError(res.error || '后台备份被恢复屏障拦截');
-        }
-        if (res.code === 'UNEXPECTED_DATA_LOSS') {
-          throw new UnexpectedDataLossError(res.error || '后台备份触发原生防覆盖保护');
-        }
-        throw new Error(res.error || '后台备份提交世代失败');
+        throw mapAsyncBridgeError(res.code, res.error, '后台备份提交世代失败');
       }
       return res.generation;
     },
@@ -490,6 +687,10 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
     recordOperation: unsupported,
     updateOperationStatus: unsupported,
     setEmptyLibraryIntent: async (emptyLibraryIntent) => {
+      if (useAsyncProtocol) {
+        await invokeAsync('setEmptyLibraryIntent', { emptyLibraryIntent }, 20_000);
+        return;
+      }
       const res = JSON.parse(host.backupSetEmptyLibraryIntent?.(emptyLibraryIntent) ?? '{"ok":true}') as {
         ok?: boolean;
         error?: string;
@@ -498,7 +699,13 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
     },
     getOperationLog: unsupported,
     reportBackgroundFailure: async (detail) => {
-      host.backupReportFailure?.(detail);
+      if (typeof host.backupReportFailure === 'function') {
+        host.backupReportFailure(detail);
+        return;
+      }
+      if (useAsyncProtocol) {
+        await invokeAsync('reportFailure', { detail }, 10_000).catch(() => {});
+      }
     },
     beginRestore: unsupported,
     endRestore: unsupported,
@@ -507,6 +714,7 @@ export function createAnnotationHostBridge(host: AnnotationHostBackupSurface): N
       restoreEpoch: Number(host.getRestoreEpoch?.() ?? 0),
     }),
     getDiagnostics: async () => ({ events: [] }),
+    dispose,
   };
 }
 
@@ -517,7 +725,14 @@ export function getNativeBackupBridge(): NativeBackupBridge | null {
     return cachedAndroidBridge;
   }
   const host = getAnnotationHostBackupSurface();
-  if (host) return createAnnotationHostBridge(host);
+  if (host) {
+    if (cachedAnnotationHostSurface !== host || !cachedAnnotationHostBridge) {
+      cachedAnnotationHostBridge?.dispose?.();
+      cachedAnnotationHostSurface = host;
+      cachedAnnotationHostBridge = createAnnotationHostBridge(host);
+    }
+    return cachedAnnotationHostBridge;
+  }
   return null;
 }
 

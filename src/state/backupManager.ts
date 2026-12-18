@@ -15,14 +15,18 @@ import type { AiHistoryRecord, BackupDbSnapshot } from '../storage/db';
 import {
   exportBackupDbSnapshot,
   inspectDatabaseIntegrity,
+  inspectDatabaseIntegrityFast,
   listBooks,
   listClonedVoices,
   readBookBackupBundle,
+  readBookMetaAndCharacters,
+  readBookPartialChapters,
   restoreExactSnapshot,
   setDbWritesBlocked,
   waitForInFlightDbWrites,
   type DbIntegrityReport,
 } from '../storage/db';
+import { nowMs, recordPerfSpan } from '../core/perfMonitor';
 import type { Book, Chapter, CharacterProfile, ClonedVoice } from '../types/models';
 import {
   buildBackupSummary,
@@ -164,14 +168,52 @@ let autoBackupFrozen = false;
 let freezeReason: string | null = null;
 let backupChain: Promise<unknown> = Promise.resolve();
 
-// 事务性脏标记：每个变更带单调序号，仅在提交成功后清除本次已处理的变更
+// 事务性脏标记：每个变更带单调序号与受影响粒度（meta_chars / chapters / full），仅在提交成功后清除本次已处理的变更
+type BookDirtyScope = 'meta_chars' | 'chapters' | 'full';
+type BackupExecutionContext = 'main' | 'background_worker';
+let backupExecutionContext: BackupExecutionContext = 'main';
 let mutationSeq = 0;
 const dirtyBookSeq = new Map<string, number>();
+const dirtyBookScope = new Map<string, BookDirtyScope>();
+const dirtyBookChapterIds = new Map<string, Set<string>>();
 const deletedBookSeq = new Map<string, number>();
 let dirtyVoicesSeq = 0;
 let dirtyProgressSeq = 0;
 let dirtyAll = true;
 let hasPendingDirty = false;
+
+/** 区分主 WebView 与后台 AI 解析 Worker 的自动备份调度策略（避免双 WebView 高频抢锁） */
+export function setBackupExecutionContext(context: BackupExecutionContext): void {
+  backupExecutionContext = context;
+}
+
+function markBookDirty(bookId: string, scope: BookDirtyScope, chapterIds?: readonly string[]): void {
+  mutationSeq += 1;
+  dirtyBookSeq.set(bookId, mutationSeq);
+  const existingScope = dirtyBookScope.get(bookId);
+  if (scope === 'full' || existingScope === 'full') {
+    dirtyBookScope.set(bookId, 'full');
+    dirtyBookChapterIds.delete(bookId);
+  } else if (scope === 'chapters' || existingScope === 'chapters') {
+    dirtyBookScope.set(bookId, 'chapters');
+    if (chapterIds && chapterIds.length > 0) {
+      let set = dirtyBookChapterIds.get(bookId);
+      if (!set) {
+        set = new Set<string>();
+        dirtyBookChapterIds.set(bookId, set);
+      }
+      for (const cid of chapterIds) {
+        if (cid) set.add(cid);
+      }
+    } else if (scope === 'chapters') {
+      // 未指定具体章节时升级为整书刷新
+      dirtyBookScope.set(bookId, 'full');
+      dirtyBookChapterIds.delete(bookId);
+    }
+  } else {
+    dirtyBookScope.set(bookId, 'meta_chars');
+  }
+}
 
 type BackupPriority = 'high' | 'low';
 let pendingReason = 'auto';
@@ -607,20 +649,183 @@ function buildSnapshotFromMap(
   };
 }
 
+/** 轻量分片更新：仅重算/上传 meta、characters、aiHistory，完全复用既有章节分片与哈希（不重读全书章节） */
+async function uploadBookMetaAndCharactersChunks(
+  bridge: NativeBackupBridge,
+  partial: { book: Book; characters: CharacterProfile[]; aiHistory?: AiHistoryRecord },
+  prevCached: CachedBookBackupState,
+): Promise<CachedBookBackupState> {
+  const safeBookDir = toSafePathSegment(partial.book.id);
+
+  const metaJson = JSON.stringify(partial.book);
+  const metaSha = await sha256Hex(metaJson);
+  const metaKey = `${safeBookDir}/meta-${metaSha.slice(0, 16)}`;
+
+  const charsJson = JSON.stringify(partial.characters);
+  const charsSha = await sha256Hex(charsJson);
+  const charsKey = `${safeBookDir}/chars-${charsSha.slice(0, 16)}`;
+
+  let histRef: BackupChunkRef | undefined;
+  let histJson: string | undefined;
+  if (partial.aiHistory) {
+    histJson = JSON.stringify(partial.aiHistory);
+    const histSha = await sha256Hex(histJson);
+    histRef = { key: `${safeBookDir}/hist-${histSha.slice(0, 16)}`, sha256: histSha };
+  }
+
+  const expectedHashes: Record<string, string> = {
+    [metaKey]: metaSha,
+    [charsKey]: charsSha,
+    ...(histRef ? { [histRef.key]: histRef.sha256 } : {}),
+  };
+  const existing = await bridge.hasChunks('books', Object.keys(expectedHashes), expectedHashes);
+  if (!existing.has(metaKey)) {
+    await bridge.putChunk({ category: 'books', key: metaKey, text: metaJson, sha256: metaSha });
+  }
+  if (!existing.has(charsKey)) {
+    await bridge.putChunk({ category: 'books', key: charsKey, text: charsJson, sha256: charsSha });
+  }
+  if (histRef && histJson && !existing.has(histRef.key)) {
+    await bridge.putChunk({ category: 'books', key: histRef.key, text: histJson, sha256: histRef.sha256 });
+  }
+
+  return {
+    book: partial.book,
+    chapters: prevCached.chapters,
+    characters: partial.characters,
+    aiHistory: partial.aiHistory,
+    manifestRef: {
+      bookId: partial.book.id,
+      meta: { key: metaKey, sha256: metaSha },
+      characters: { key: charsKey, sha256: charsSha },
+      ...(histRef ? { aiHistory: histRef } : {}),
+      chapters: prevCached.manifestRef.chapters,
+    },
+    chapterHashes: prevCached.chapterHashes,
+  };
+}
+
+/** 轻量单章/多章增量分片更新：仅序列化并上传发生变化的章节，其余数百未变章节直接复用缓存引用 */
+async function uploadBookPartialChaptersChunks(
+  bridge: NativeBackupBridge,
+  partial: { book: Book; chapters: Chapter[]; characters: CharacterProfile[]; aiHistory?: AiHistoryRecord },
+  prevCached: CachedBookBackupState,
+): Promise<CachedBookBackupState> {
+  const safeBookDir = toSafePathSegment(partial.book.id);
+
+  const metaJson = JSON.stringify(partial.book);
+  const metaSha = await sha256Hex(metaJson);
+  const metaKey = `${safeBookDir}/meta-${metaSha.slice(0, 16)}`;
+
+  const charsJson = JSON.stringify(partial.characters);
+  const charsSha = await sha256Hex(charsJson);
+  const charsKey = `${safeBookDir}/chars-${charsSha.slice(0, 16)}`;
+
+  let histRef: BackupChunkRef | undefined;
+  let histJson: string | undefined;
+  if (partial.aiHistory) {
+    histJson = JSON.stringify(partial.aiHistory);
+    const histSha = await sha256Hex(histJson);
+    histRef = { key: `${safeBookDir}/hist-${histSha.slice(0, 16)}`, sha256: histSha };
+  }
+
+  const nextChapters = [...prevCached.chapters];
+  const nextChapterHashes = new Map(prevCached.chapterHashes);
+  const nextChapterRefs = [...prevCached.manifestRef.chapters];
+  const changedUploads: Array<{ key: string; sha256: string; serialized: string }> = [];
+
+  for (const ch of partial.chapters) {
+    const idx = nextChapters.findIndex((c) => c.id === ch.id);
+    if (idx < 0) continue;
+    nextChapters[idx] = ch;
+    const serialized = JSON.stringify(ch);
+    const prev = nextChapterHashes.get(ch.id);
+    if (prev && prev.serialized === serialized) {
+      nextChapterRefs[idx] = prev.ref;
+    } else {
+      const sha = await sha256Hex(serialized);
+      const safeCh = toSafePathSegment(ch.id);
+      const key = `${safeBookDir}/ch-${safeCh}-${sha.slice(0, 16)}`;
+      const ref: BackupChunkRef = { key, sha256: sha };
+      nextChapterHashes.set(ch.id, { ref, serialized });
+      nextChapterRefs[idx] = ref;
+      changedUploads.push({ key, sha256: sha, serialized });
+    }
+  }
+
+  const expectedHashes: Record<string, string> = {
+    [metaKey]: metaSha,
+    [charsKey]: charsSha,
+    ...(histRef ? { [histRef.key]: histRef.sha256 } : {}),
+  };
+  for (const item of changedUploads) {
+    expectedHashes[item.key] = item.sha256;
+  }
+
+  const existing = await bridge.hasChunks('books', Object.keys(expectedHashes), expectedHashes);
+  if (!existing.has(metaKey)) {
+    await bridge.putChunk({ category: 'books', key: metaKey, text: metaJson, sha256: metaSha });
+  }
+  if (!existing.has(charsKey)) {
+    await bridge.putChunk({ category: 'books', key: charsKey, text: charsJson, sha256: charsSha });
+  }
+  if (histRef && histJson && !existing.has(histRef.key)) {
+    await bridge.putChunk({ category: 'books', key: histRef.key, text: histJson, sha256: histRef.sha256 });
+  }
+  for (const item of changedUploads) {
+    if (!existing.has(item.key)) {
+      await bridge.putChunk({
+        category: 'books',
+        key: item.key,
+        text: item.serialized,
+        sha256: item.sha256,
+      });
+    }
+  }
+
+  return {
+    book: partial.book,
+    chapters: nextChapters,
+    characters: partial.characters,
+    aiHistory: partial.aiHistory,
+    manifestRef: {
+      bookId: partial.book.id,
+      meta: { key: metaKey, sha256: metaSha },
+      characters: { key: charsKey, sha256: charsSha },
+      ...(histRef ? { aiHistory: histRef } : {}),
+      chapters: nextChapterRefs,
+    },
+    chapterHashes: nextChapterHashes,
+  };
+}
+
 interface CapturedDirtyBatch {
   capturedSeq: number;
   fullRefresh: boolean;
   books: string[];
+  bookScopes: Map<string, BookDirtyScope>;
+  bookChapterIds: Map<string, string[]>;
   deletedBooks: string[];
   voicesDirty: boolean;
   progressDirty: boolean;
 }
 
 function captureDirtyBatch(forceFull: boolean): CapturedDirtyBatch {
+  const bookScopes = new Map<string, BookDirtyScope>();
+  const bookChapterIds = new Map<string, string[]>();
+  for (const id of dirtyBookSeq.keys()) {
+    bookScopes.set(id, dirtyBookScope.get(id) ?? 'full');
+    const cids = dirtyBookChapterIds.get(id);
+    if (cids && cids.size > 0) {
+      bookChapterIds.set(id, [...cids]);
+    }
+  }
   return {
     capturedSeq: mutationSeq,
     fullRefresh: forceFull || !cacheInitialized || dirtyAll,
     books: [...dirtyBookSeq.keys()],
+    bookScopes,
+    bookChapterIds,
     deletedBooks: [...deletedBookSeq.keys()],
     voicesDirty: dirtyVoicesSeq > 0 || !voicesCache,
     progressDirty: dirtyProgressSeq > 0,
@@ -628,14 +833,16 @@ function captureDirtyBatch(forceFull: boolean): CapturedDirtyBatch {
 }
 
 function clearCommittedDirtyBatch(batch: CapturedDirtyBatch): void {
-  if (batch.fullRefresh && mutationSeq === batch.capturedSeq) {
-    dirtyAll = false;
-  } else if (batch.fullRefresh) {
+  if (batch.fullRefresh) {
     dirtyAll = false;
   }
   for (const id of batch.books) {
     const seq = dirtyBookSeq.get(id);
-    if (seq !== undefined && seq <= batch.capturedSeq) dirtyBookSeq.delete(id);
+    if (seq !== undefined && seq <= batch.capturedSeq) {
+      dirtyBookSeq.delete(id);
+      dirtyBookScope.delete(id);
+      dirtyBookChapterIds.delete(id);
+    }
   }
   for (const id of batch.deletedBooks) {
     const seq = deletedBookSeq.get(id);
@@ -660,6 +867,7 @@ async function buildManifestFromCurrentDb(
     allowPartialRescue?: boolean;
     liveBookIds?: Set<string>;
     liveVoiceIds?: Set<string>;
+    preloadedSnapshot?: BackupDbSnapshot;
   } = {},
 ): Promise<{
   manifest: BackupGenerationManifest;
@@ -680,14 +888,41 @@ async function buildManifestFromCurrentDb(
   let nextVoicesCache: CachedVoicesBackupState | null = batch.fullRefresh ? null : voicesCache;
 
   if (batch.fullRefresh) {
-    const [allBooks, allVoices] = await Promise.all([listBooks(), listClonedVoices()]);
-    for (const b of allBooks) {
-      const bundle = await readBookBackupBundle(b.id);
-      if (bundle) {
-        nextBookCache.set(b.id, await uploadBookBundleChunks(bridge, bundle));
+    if (options.preloadedSnapshot) {
+      const snap = options.preloadedSnapshot;
+      const chaptersByBook = new Map<string, Chapter[]>();
+      for (const ch of snap.chapters) {
+        const list = chaptersByBook.get(ch.bookId) ?? [];
+        list.push(ch);
+        chaptersByBook.set(ch.bookId, list);
       }
+      const charsByBook = new Map<string, CharacterProfile[]>();
+      for (const c of snap.characters) {
+        const list = charsByBook.get(c.bookId) ?? [];
+        list.push(c);
+        charsByBook.set(c.bookId, list);
+      }
+      const histByBook = new Map(snap.aiHistory.map((h) => [h.bookId, h]));
+      for (const b of snap.books) {
+        const bundle = {
+          book: b,
+          chapters: (chaptersByBook.get(b.id) ?? []).sort((x, y) => x.index - y.index),
+          characters: (charsByBook.get(b.id) ?? []).sort((x, y) => x.colorIndex - y.colorIndex),
+          aiHistory: histByBook.get(b.id),
+        };
+        nextBookCache.set(b.id, await uploadBookBundleChunks(bridge, bundle, bookCache.get(b.id)));
+      }
+      nextVoicesCache = await uploadVoicesChunks(bridge, snap.clonedVoices);
+    } else {
+      const [allBooks, allVoices] = await Promise.all([listBooks(), listClonedVoices()]);
+      for (const b of allBooks) {
+        const bundle = await readBookBackupBundle(b.id);
+        if (bundle) {
+          nextBookCache.set(b.id, await uploadBookBundleChunks(bridge, bundle, bookCache.get(b.id)));
+        }
+      }
+      nextVoicesCache = await uploadVoicesChunks(bridge, allVoices);
     }
-    nextVoicesCache = await uploadVoicesChunks(bridge, allVoices);
   } else {
     for (const delId of batch.deletedBooks) {
       nextBookCache.delete(delId);
@@ -705,14 +940,44 @@ async function buildManifestFromCurrentDb(
 
     if (booksToRefresh.size > 0) {
       for (const bookId of booksToRefresh) {
-        const bundle = await readBookBackupBundle(bookId);
-        if (!bundle) {
-          nextBookCache.delete(bookId);
+        const prev = nextBookCache.get(bookId);
+        const scope = batch.bookScopes.get(bookId) ?? 'full';
+        const dirtyChapters = batch.bookChapterIds.get(bookId) ?? [];
+        if (prev && scope === 'meta_chars') {
+          const partial = await readBookMetaAndCharacters(bookId);
+          if (!partial) {
+            nextBookCache.delete(bookId);
+          } else if (partial.book.chapterCount === prev.chapters.length) {
+            nextBookCache.set(bookId, await uploadBookMetaAndCharactersChunks(bridge, partial, prev));
+          } else {
+            const bundle = await readBookBackupBundle(bookId);
+            if (bundle) nextBookCache.set(bookId, await uploadBookBundleChunks(bridge, bundle, prev));
+          }
+        } else if (
+          prev &&
+          scope === 'chapters' &&
+          dirtyChapters.length > 0 &&
+          dirtyChapters.length < prev.chapters.length
+        ) {
+          const partial = await readBookPartialChapters(bookId, dirtyChapters);
+          if (!partial) {
+            nextBookCache.delete(bookId);
+          } else if (
+            partial.book.chapterCount === prev.chapters.length &&
+            partial.chapters.length === dirtyChapters.length
+          ) {
+            nextBookCache.set(bookId, await uploadBookPartialChaptersChunks(bridge, partial, prev));
+          } else {
+            const bundle = await readBookBackupBundle(bookId);
+            if (bundle) nextBookCache.set(bookId, await uploadBookBundleChunks(bridge, bundle, prev));
+          }
         } else {
-          nextBookCache.set(
-            bookId,
-            await uploadBookBundleChunks(bridge, bundle, nextBookCache.get(bookId)),
-          );
+          const bundle = await readBookBackupBundle(bookId);
+          if (!bundle) {
+            nextBookCache.delete(bookId);
+          } else {
+            nextBookCache.set(bookId, await uploadBookBundleChunks(bridge, bundle, prev));
+          }
         }
       }
     } else if (batch.progressDirty) {
@@ -974,8 +1239,17 @@ export async function runEncryptedBackupNow(
     }
 
     backupStatusStore.set((prev) => ({ ...prev, busy: true }));
+    const backupStartMs = nowMs();
     try {
-      const integrity = await inspectDatabaseIntegrity();
+      const canUseFastIntegrity =
+        cacheInitialized &&
+        !options.fullRefresh &&
+        !dirtyAll &&
+        !options.acknowledgeFreezeOverride &&
+        reason !== 'manual';
+      const integrity = canUseFastIntegrity
+        ? await inspectDatabaseIntegrityFast()
+        : await inspectDatabaseIntegrity();
       if (integrity.status === 'read_error' || integrity.status === 'partial_missing') {
         autoBackupFrozen = true;
         freezeReason = integrity.issues[0] ?? '数据库完整性异常，已冻结自动备份';
@@ -1029,13 +1303,41 @@ export async function runEncryptedBackupNow(
       const liveBookIds = new Set(integrity.bookIds);
       const liveVoiceIds = new Set(integrity.clonedVoiceIds);
       let committed: BackupGenerationMeta | null = null;
+      let latestDigestOnDisk = status.generations[0]?.contentDigest ?? null;
+      let latestEmptyIntentOnDisk = status.generations[0]?.emptyLibraryIntent ?? false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const batch = captureDirtyBatch(forceFull);
         const built = await buildManifestFromCurrentDb(bridge, reason, batch, {
           emptyLibraryIntent: isEmpty && Boolean(options.allowWhenEmptyIntent),
           liveBookIds,
           liveVoiceIds,
+          ...(attempt === 0 && integrity.snapshot ? { preloadedSnapshot: integrity.snapshot } : {}),
         });
+        // 后台批次/应用切后台等自动触发若与磁盘最新世代内容完全一致，免去重复提交与轮转
+        const dedupAllowed =
+          reason === 'ai_background_batch' ||
+          reason === 'ai_background_finish' ||
+          reason === 'app_background' ||
+          reason === 'concurrent_change';
+        if (
+          attempt === 0 &&
+          dedupAllowed &&
+          !options.acknowledgeFreezeOverride &&
+          !options.fullRefresh &&
+          latestDigestOnDisk &&
+          latestDigestOnDisk === built.manifest.contentDigest &&
+          latestEmptyIntentOnDisk === built.manifest.emptyLibraryIntent
+        ) {
+          bookCache.clear();
+          for (const [k, v] of built.nextBookCache.entries()) bookCache.set(k, v);
+          voicesCache = built.nextVoicesCache;
+          cacheInitialized = true;
+          lastSyncedGeneration = diskLatestGen;
+          clearCommittedDirtyBatch(batch);
+          if (!hasPendingBackupMutations()) resetScheduleTracking();
+          recordPerfSpan('backup', `${reason}.noop`, nowMs() - backupStartMs);
+          return { committed: false, skippedReason: 'no_changes' };
+        }
         if (testBeforeCommitHook) {
           const hook = testBeforeCommitHook;
           testBeforeCommitHook = null;
@@ -1106,6 +1408,8 @@ export async function runEncryptedBackupNow(
               freshStatus.latestAllocatedGeneration ??
               freshStatus.generations[0]?.generation ??
               diskLatestGen + 1;
+            latestDigestOnDisk = freshStatus.generations[0]?.contentDigest ?? null;
+            latestEmptyIntentOnDisk = freshStatus.generations[0]?.emptyLibraryIntent ?? false;
             forceFull = true;
             continue;
           }
@@ -1124,6 +1428,11 @@ export async function runEncryptedBackupNow(
         scheduleAutoBackup('concurrent_change', 1000, 'high', 5000);
       }
 
+      recordPerfSpan('backup', reason, nowMs() - backupStartMs, {
+        gen: committed.generation,
+        books: committed.summary.bookCount,
+        chapters: committed.summary.chapterCount,
+      });
       logDiag('info', 'backup.generation.committed', {
         generation: committed.generation,
         reason,
@@ -1932,8 +2241,7 @@ export async function flushAutoBackupOnBackground(): Promise<BackupTriggerResult
 }
 
 export function notifyBookImported(bookId: string): void {
-  mutationSeq += 1;
-  dirtyBookSeq.set(bookId, mutationSeq);
+  markBookDirty(bookId, 'full');
   deletedBookSeq.delete(bookId);
   if (autoBackupFrozen) return;
   scheduleAutoBackup('import_book', 500, 'high', 2000);
@@ -1946,14 +2254,28 @@ export function notifyVoiceChanged(): void {
 }
 
 export function notifyBookMetadataOrCharactersChanged(bookId: string): void {
-  mutationSeq += 1;
-  dirtyBookSeq.set(bookId, mutationSeq);
+  markBookDirty(bookId, 'full');
   scheduleAutoBackup('character_binding', 2000, 'high', 8000);
 }
 
-export function notifyAiChapterAnnotated(bookId: string): void {
-  mutationSeq += 1;
-  dirtyBookSeq.set(bookId, mutationSeq);
+/** 轻量变更通知：仅书籍元数据/角色音色/配音模式变更，不重读全书章节 */
+export function notifyBookMetaOrCharsOnly(bookId: string): void {
+  markBookDirty(bookId, 'meta_chars');
+  scheduleAutoBackup('character_binding', 2000, 'high', 8000);
+}
+
+export function notifyBookChaptersChanged(bookId: string, chapterIds: readonly string[]): void {
+  markBookDirty(bookId, chapterIds.length > 0 ? 'chapters' : 'full', chapterIds);
+  scheduleAutoBackup('chapter_edit', 2000, 'high', 8000);
+}
+
+export function notifyAiChapterAnnotated(bookId: string, chapterId?: string): void {
+  markBookDirty(bookId, chapterId ? 'chapters' : 'full', chapterId ? [chapterId] : undefined);
+  // 后台 AI 解析 Worker 由 5 章批次/结束刷新统一调度，不每章再触发 3 秒防抖抢锁
+  if (backupExecutionContext === 'background_worker') {
+    hasPendingDirty = true;
+    return;
+  }
   scheduleAutoBackup('ai_annotation', 3000, 'high', 12000);
 }
 
@@ -2092,12 +2414,15 @@ export async function runTrackedVoiceDeletion(
 /** 仅用于测试：重置管理器全部内存态（含可选保留 lastSyncedGeneration 以模拟双 WebView） */
 export function resetBackupManagerForTest(): void {
   resetScheduleTracking();
+  backupExecutionContext = 'main';
   bookCache.clear();
   voicesCache = null;
   cacheInitialized = false;
   lastSyncedGeneration = 0;
   mutationSeq = 0;
   dirtyBookSeq.clear();
+  dirtyBookScope.clear();
+  dirtyBookChapterIds.clear();
   deletedBookSeq.clear();
   dirtyVoicesSeq = 0;
   dirtyProgressSeq = 0;

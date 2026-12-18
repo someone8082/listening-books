@@ -76,31 +76,51 @@ export function buildBackupSummary(snapshot: BackupDbSnapshot): BackupSummary {
   };
 }
 
+const stableChapterCache = new WeakMap<object, string>();
+
 /** 递归按键名排序序列化，确保同内容快照得到确定性 SHA-256 摘要 */
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+    const parts = new Array<string>(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      parts[i] = stableStringify(value[i]);
+    }
+    return `[${parts.join(',')}]`;
   }
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj)
     .filter((k) => obj[k] !== undefined)
     .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+  const parts = new Array<string>(keys.length);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    parts[i] = `${JSON.stringify(k)}:${stableStringify(obj[k])}`;
+  }
+  return `{${parts.join(',')}}`;
 }
 
-/** 对完整受保护快照计算确定性 SHA-256 内容摘要 */
+function stableStringifyCachedChapter(chapter: Chapter): string {
+  const cached = stableChapterCache.get(chapter);
+  if (cached !== undefined) return cached;
+  const serialized = stableStringify(chapter);
+  stableChapterCache.set(chapter, serialized);
+  return serialized;
+}
+
+/** 对完整受保护快照计算确定性 SHA-256 内容摘要（未变 Chapter 复用 WeakMap 序列化结果，100% 保持原摘要兼容） */
 export async function computeSnapshotContentDigest(snapshot: BackupDbSnapshot): Promise<string> {
-  const canonical = {
-    books: [...snapshot.books].sort((a, b) => a.id.localeCompare(b.id)),
-    chapters: [...snapshot.chapters].sort((a, b) => a.id.localeCompare(b.id)),
-    characters: [...snapshot.characters].sort((a, b) => a.id.localeCompare(b.id)),
-    clonedVoices: [...snapshot.clonedVoices].sort((a, b) => a.id.localeCompare(b.id)),
-    aiHistory: [...snapshot.aiHistory].sort((a, b) => a.bookId.localeCompare(b.bookId)),
-  };
-  return sha256Hex(stableStringify(canonical));
+  const booksStr = stableStringify([...snapshot.books].sort((a, b) => a.id.localeCompare(b.id)));
+  const sortedChapters = [...snapshot.chapters].sort((a, b) => a.id.localeCompare(b.id));
+  const chaptersStr = `[${sortedChapters.map((c) => stableStringifyCachedChapter(c)).join(',')}]`;
+  const charactersStr = stableStringify([...snapshot.characters].sort((a, b) => a.id.localeCompare(b.id)));
+  const voicesStr = stableStringify([...snapshot.clonedVoices].sort((a, b) => a.id.localeCompare(b.id)));
+  const historyStr = stableStringify([...snapshot.aiHistory].sort((a, b) => a.bookId.localeCompare(b.bookId)));
+  // 与原 canonical 对象键字母序完全一致：aiHistory, books, chapters, characters, clonedVoices
+  const payload = `{"aiHistory":${historyStr},"books":${booksStr},"chapters":${chaptersStr},"characters":${charactersStr},"clonedVoices":${voicesStr}}`;
+  return sha256Hex(payload);
 }
 
 export interface SnapshotValidationResult {

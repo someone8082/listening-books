@@ -79,8 +79,9 @@ import {
   checkStartupRecovery,
   getRestoreEpoch,
   notifyAiChapterAnnotated,
+  notifyBookChaptersChanged,
   notifyBookImported,
-  notifyBookMetadataOrCharactersChanged,
+  notifyBookMetaOrCharsOnly,
   notifyReadingProgressChanged,
   notifyVoiceChanged,
   registerBackupRuntimeHooks,
@@ -438,7 +439,7 @@ export async function saveCharacterProfile(profile: CharacterProfile): Promise<v
   await putCharacter(profile);
   await refreshCharacters();
   await recalcSentenceCounts();
-  notifyBookMetadataOrCharactersChanged(profile.bookId);
+  notifyBookMetaOrCharsOnly(profile.bookId);
 }
 
 export async function addCharacter(name: string): Promise<CharacterProfile | null> {
@@ -452,7 +453,7 @@ export async function addCharacter(name: string): Promise<CharacterProfile | nul
   const profile = makeCharacterProfile(activeBookId, trimmed, characters.length);
   await putCharacter(profile);
   await refreshCharacters();
-  notifyBookMetadataOrCharactersChanged(activeBookId);
+  notifyBookMetaOrCharsOnly(activeBookId);
   return profile;
 }
 
@@ -513,7 +514,11 @@ export async function deleteCharacterProfile(
       if (wasPlaying) play();
     }
   }
-  notifyBookMetadataOrCharactersChanged(activeBookId);
+  if (changedChapters.length > 0) {
+    notifyBookChaptersChanged(activeBookId, changedChapters.map((c) => c.id));
+  } else {
+    notifyBookMetaOrCharsOnly(activeBookId);
+  }
   return moved;
 }
 
@@ -553,7 +558,7 @@ export async function confirmCharacterIndependent(
 
   await Promise.all(updates.map((u) => putCharacter(u)));
   await refreshCharacters();
-  notifyBookMetadataOrCharactersChanged(activeBookId);
+  notifyBookMetaOrCharsOnly(activeBookId);
 }
 
 /** 合并角色：sourceIds 的台词跨章改派到 targetId（锁定 manualSpeaker）、并入别名、保留目标音色绑定并删除源角色 */
@@ -619,7 +624,13 @@ export async function mergeCharacters(targetId: string, sourceIds: readonly stri
       if (wasPlaying) play();
     }
   }
-  if (activeBookId) notifyBookMetadataOrCharactersChanged(activeBookId);
+  if (activeBookId) {
+    if (changedChapters.length > 0) {
+      notifyBookChaptersChanged(activeBookId, changedChapters.map((c) => c.id));
+    } else {
+      notifyBookMetaOrCharsOnly(activeBookId);
+    }
+  }
   return moved;
 }
 
@@ -952,7 +963,7 @@ export async function applyAnnotation(
   if (!committedBook) {
     return { partial: false, omittedDialogueCount: 0, omittedDetailedCount: 0, bookDeleted: true };
   }
-  notifyAiChapterAnnotated(bookId);
+  notifyAiChapterAnnotated(bookId, chapterId);
 
   if (appStore.get().activeBookId === bookId) {
     appStore.set((prev) => {
@@ -1011,7 +1022,7 @@ export async function applyVoiceMatches(matches: readonly CharacterVoiceMatch[])
   if (changed === 0) return 0;
   appStore.set((prev) => ({ ...prev, characters: next }));
   await Promise.all(next.map((c) => putCharacter(c)));
-  if (state.activeBookId) notifyBookMetadataOrCharactersChanged(state.activeBookId);
+  if (state.activeBookId) notifyBookMetaOrCharsOnly(state.activeBookId);
   return changed;
 }
 
@@ -1041,7 +1052,7 @@ export async function assignLineSpeaker(
 
   await putChapter(next);
   await recalcSentenceCounts();
-  notifyBookMetadataOrCharactersChanged(chapter.bookId);
+  notifyBookChaptersChanged(chapter.bookId, [chapterId]);
   return next;
 }
 
@@ -1100,7 +1111,7 @@ export async function saveLineCorrection(
       ),
     }));
     if (hasSpeakerChange) await recalcSentenceCounts();
-    notifyBookMetadataOrCharactersChanged(updatedChapter.bookId);
+    notifyBookChaptersChanged(updatedChapter.bookId, [updatedChapter.id]);
   }
   return updatedChapter;
 }
@@ -1118,7 +1129,7 @@ export async function setCastMode(mode: 'multi' | 'single'): Promise<void> {
       : prev,
   );
   await refreshBooks();
-  notifyBookMetadataOrCharactersChanged(activeBookId);
+  notifyBookMetaOrCharsOnly(activeBookId);
 }
 
 /** 设置本书级默认克隆音色（不修改全局设置或其他书籍）。 */
@@ -1131,7 +1142,7 @@ export async function setBookDefaultClonedVoice(voiceId: string | undefined): Pr
     prev.activeBook?.id === activeBookId ? { ...prev, activeBook: updated } : prev,
   );
   await refreshBooks();
-  notifyBookMetadataOrCharactersChanged(activeBookId);
+  notifyBookMetaOrCharsOnly(activeBookId);
 }
 
 /** 播放器回调：把「当前章节 + 句号」落盘，并同步内存中的 Book 进度 */

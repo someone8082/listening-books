@@ -8,8 +8,13 @@
  */
 
 import { formatAppBuildLabel } from './buildInfo';
+import { getNativeAnnotationStats } from './nativeAnnotationPlugin';
 import { getNativeBackupBridge } from './nativeBackup';
 import { getNativeIdleCacheBridge } from './nativeIdleCache';
+import { getPerfSummary, startPerfMonitor } from './perfMonitor';
+
+export type { NativeAnnotationHttpStats } from './nativeAnnotationPlugin';
+export { getNativeAnnotationStats } from './nativeAnnotationPlugin';
 
 export type DiagLevel = 'info' | 'warn' | 'error';
 
@@ -200,6 +205,7 @@ export function formatDiagnostics(): string {
     `平台：${typeof navigator === 'undefined' ? 'unknown' : maskPatterns(navigator.userAgent)}`,
     `条目数：${entries.length}`,
     `统计摘要：${JSON.stringify(getTelemetrySnapshot())}`,
+    `性能摘要：${JSON.stringify(getPerfSummary())}`,
     '',
   ];
   for (const entry of entries) {
@@ -240,17 +246,29 @@ export async function formatDiagnosticsAsync(): Promise<string> {
     // 忽略闲时缓存原生诊断读取失败
   }
   try {
+    const annStats = await getNativeAnnotationStats();
+    if (annStats) {
+      extraLines.push('', '# 后台 AI 解析请求统计（已脱敏）', JSON.stringify(annStats));
+    }
+  } catch {
+    // 忽略后台解析统计读取失败
+  }
+  try {
     const backupBridge = getNativeBackupBridge();
     if (backupBridge) {
-      const [backupStatus, backupDiag] = await Promise.all([
+      const [backupStatus, backupDiag, backupPerf] = await Promise.all([
         backupBridge.getStatus(),
         backupBridge.getDiagnostics(),
+        backupBridge.getPerfMetrics ? backupBridge.getPerfMetrics().catch(() => null) : Promise.resolve(null),
       ]);
       extraLines.push(
         '',
         '# 原生自动备份诊断（已脱敏）',
         `加密状态：${backupStatus.encrypted ? 'AES-GCM-Keystore' : '否'} | 密钥健康：${backupStatus.keystoreHealthy ? '是' : '否'} | 有效版本数：${backupStatus.generations.length} | 占用：${backupStatus.storageBytes}B`,
       );
+      if (backupPerf) {
+        extraLines.push(`原生备份性能：${JSON.stringify(backupPerf)}`);
+      }
       for (const ev of backupDiag.events ?? []) {
         extraLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
       }
@@ -268,9 +286,13 @@ let installed = false;
 export function installGlobalDiagnostics(target: Window | undefined = typeof window === 'undefined' ? undefined : window): void {
   if (installed || !target) return;
   installed = true;
-  // 只读脱敏诊断直读入口（供测试工具直接读取内存日志与单调计数器，无需导航设置页）
+  startPerfMonitor('main');
+  // 只读脱敏诊断直读入口（供测试工具直接读取内存日志、性能摘要与单调计数器，无需导航设置页）
   (target as unknown as Record<string, unknown>).__qingguReadDiagnostics = () => formatDiagnosticsAsync();
   (target as unknown as Record<string, unknown>).__qingguReadTelemetry = () => getTelemetrySnapshot();
+  (target as unknown as Record<string, unknown>).__qingguReadPerfSummary = () => getPerfSummary();
+  (target as unknown as Record<string, unknown>).__qingguReadNativeAnnotationStats = () =>
+    getNativeAnnotationStats();
   target.addEventListener('error', (event) => {
     const err = (event as ErrorEvent).error;
     logDiag('error', 'window.error', {

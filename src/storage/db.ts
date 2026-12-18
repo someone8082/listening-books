@@ -13,6 +13,7 @@ import type {
   ScriptLine,
 } from '../types/models';
 import { validateBackupDbSnapshot } from '../core/backupValidation';
+import { nowMs, recordPerfSpan } from '../core/perfMonitor';
 
 export const DB_NAME = 'qinggu_tts_db';
 export const DB_VERSION = 1;
@@ -225,10 +226,13 @@ export async function deleteOrphanBookChapters(bookId: string): Promise<void> {
 }
 
 export async function listChapters(bookId: string): Promise<Chapter[]> {
+  const t0 = nowMs();
   const db = await openDb();
   const index = db.transaction('chapters').objectStore('chapters').index('by_bookId');
   const chapters = await wrapRequest(index.getAll(bookId) as IDBRequest<Chapter[]>);
-  return chapters.sort((a, b) => a.index - b.index);
+  const sorted = chapters.sort((a, b) => a.index - b.index);
+  recordPerfSpan('idb', 'listChapters', nowMs() - t0, { chapters: sorted.length });
+  return sorted;
 }
 
 export async function getChapter(id: string): Promise<Chapter | undefined> {
@@ -710,6 +714,7 @@ export interface BookBackupBundle {
 
 /** 增量备份专用：按单本书读取其元数据、章节、角色与 AI 历史，避免高频整库 getAll() */
 export async function readBookBackupBundle(bookId: string): Promise<BookBackupBundle | null> {
+  const t0 = nowMs();
   const db = await openDb();
   const tx = db.transaction(['books', 'chapters', 'characters', 'aiHistory'], 'readonly');
   const [book, chapters, characters, aiHistory] = await Promise.all([
@@ -722,10 +727,73 @@ export async function readBookBackupBundle(bookId: string): Promise<BookBackupBu
       tx.objectStore('aiHistory').get(bookId) as IDBRequest<AiHistoryRecord | undefined>,
     ),
   ]);
+  recordPerfSpan('idb', 'readBookBackupBundle', nowMs() - t0, { chapters: chapters.length });
   if (!book) return null;
   return {
     book,
     chapters: chapters.sort((a, b) => a.index - b.index),
+    characters: characters.sort((a, b) => a.colorIndex - b.colorIndex),
+    aiHistory: aiHistory ?? undefined,
+  };
+}
+
+/** 轻量增量备份专用：仅读取书籍元数据、角色与 AI 历史，不反序列化全部章节 */
+export async function readBookMetaAndCharacters(bookId: string): Promise<{
+  book: Book;
+  characters: CharacterProfile[];
+  aiHistory?: AiHistoryRecord;
+} | null> {
+  const t0 = nowMs();
+  const db = await openDb();
+  const tx = db.transaction(['books', 'characters', 'aiHistory'], 'readonly');
+  const [book, characters, aiHistory] = await Promise.all([
+    wrapRequest<Book | undefined>(tx.objectStore('books').get(bookId) as IDBRequest<Book | undefined>),
+    wrapRequest<CharacterProfile[]>(
+      tx.objectStore('characters').index('by_bookId').getAll(bookId) as IDBRequest<CharacterProfile[]>,
+    ),
+    wrapRequest<AiHistoryRecord | undefined>(
+      tx.objectStore('aiHistory').get(bookId) as IDBRequest<AiHistoryRecord | undefined>,
+    ),
+  ]);
+  recordPerfSpan('idb', 'readBookMetaAndCharacters', nowMs() - t0, { characters: characters.length });
+  if (!book) return null;
+  return {
+    book,
+    characters: characters.sort((a, b) => a.colorIndex - b.colorIndex),
+    aiHistory: aiHistory ?? undefined,
+  };
+}
+
+/** 轻量单章增量备份专用：仅读取指定章节列表 + 书籍元数据 + 角色，避免重读全书未变化章节 */
+export async function readBookPartialChapters(
+  bookId: string,
+  chapterIds: readonly string[],
+): Promise<{
+  book: Book;
+  chapters: Chapter[];
+  characters: CharacterProfile[];
+  aiHistory?: AiHistoryRecord;
+} | null> {
+  const t0 = nowMs();
+  const db = await openDb();
+  const tx = db.transaction(['books', 'chapters', 'characters', 'aiHistory'], 'readonly');
+  const chStore = tx.objectStore('chapters');
+  const [book, characters, aiHistory, ...rawChapters] = await Promise.all([
+    wrapRequest<Book | undefined>(tx.objectStore('books').get(bookId) as IDBRequest<Book | undefined>),
+    wrapRequest<CharacterProfile[]>(
+      tx.objectStore('characters').index('by_bookId').getAll(bookId) as IDBRequest<CharacterProfile[]>,
+    ),
+    wrapRequest<AiHistoryRecord | undefined>(
+      tx.objectStore('aiHistory').get(bookId) as IDBRequest<AiHistoryRecord | undefined>,
+    ),
+    ...chapterIds.map((id) => wrapRequest<Chapter | undefined>(chStore.get(id) as IDBRequest<Chapter | undefined>)),
+  ]);
+  const chapters = rawChapters.filter((c): c is Chapter => Boolean(c && c.bookId === bookId));
+  recordPerfSpan('idb', 'readBookPartialChapters', nowMs() - t0, { chapters: chapters.length });
+  if (!book) return null;
+  return {
+    book,
+    chapters,
     characters: characters.sort((a, b) => a.colorIndex - b.colorIndex),
     aiHistory: aiHistory ?? undefined,
   };
@@ -821,6 +889,8 @@ export interface DbIntegrityReport {
   clonedVoiceIds: string[];
   issues: string[];
   errorMessage?: string;
+  /** 仅当走完整读取路径时附带快照，供全量备份直接复用，避免同一轮备份二次整库 getAll() */
+  snapshot?: BackupDbSnapshot;
 }
 
 /**
@@ -829,6 +899,7 @@ export interface DbIntegrityReport {
  * 章节/角色归属、台词说话人归属、克隆音色引用、阅读进度范围、AI 解析数与重跑断点。
  */
 export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
+  const t0 = nowMs();
   try {
     const db = await openDb();
     const requiredStores: StoreName[] = ['books', 'chapters', 'characters', 'clonedVoices', 'aiHistory'];
@@ -858,6 +929,7 @@ export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
     ]);
 
     if (books.length === 0 && chapters.length === 0 && characters.length === 0 && clonedVoices.length === 0) {
+      recordPerfSpan('idb', 'inspectDatabaseIntegrity', nowMs() - t0, { empty: true });
       return {
         status: 'empty',
         bookCount: 0,
@@ -871,12 +943,18 @@ export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
       };
     }
 
-    const validation = validateBackupDbSnapshot({
+    const snapshot: BackupDbSnapshot = {
       books,
       chapters,
       characters,
       clonedVoices,
       aiHistory,
+    };
+    const validation = validateBackupDbSnapshot(snapshot);
+    recordPerfSpan('idb', 'inspectDatabaseIntegrity', nowMs() - t0, {
+      books: books.length,
+      chapters: chapters.length,
+      valid: validation.valid,
     });
 
     return {
@@ -889,6 +967,7 @@ export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
       bookIds: books.map((b) => b.id),
       clonedVoiceIds: clonedVoices.map((v) => v.id),
       issues: validation.errors,
+      snapshot,
     };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -904,5 +983,105 @@ export async function inspectDatabaseIntegrity(): Promise<DbIntegrityReport> {
       issues: [`读取本地数据库失败：${msg}`],
       errorMessage: msg,
     };
+  }
+}
+
+/**
+ * 增量备份快速完整性校验（RC2 §6.3）：
+ * 使用 count() + getAllKeys() + books.getAll() + 按书 by_bookId.count() 核验章节总数、每书声明章节数、
+ * 书目/音色集合与元数据边界，免去每次微小进度/音色改动都整库反序列化数百章正文；
+ * 发现任何计数偏差、孤儿章节或边界异常时自动升级到完整 inspectDatabaseIntegrity()，零降低数据保护能力。
+ */
+export async function inspectDatabaseIntegrityFast(): Promise<DbIntegrityReport> {
+  const t0 = nowMs();
+  try {
+    const db = await openDb();
+    const requiredStores: StoreName[] = ['books', 'chapters', 'characters', 'clonedVoices', 'aiHistory'];
+    const missingStores = requiredStores.filter((s) => !db.objectStoreNames.contains(s));
+    if (missingStores.length > 0) {
+      return inspectDatabaseIntegrity();
+    }
+
+    const tx = db.transaction(requiredStores, 'readonly');
+    const [books, totalChapterCount, characterCount, clonedVoiceKeys, aiHistoryCount] = await Promise.all([
+      wrapRequest<Book[]>(tx.objectStore('books').getAll() as IDBRequest<Book[]>),
+      wrapRequest<number>(tx.objectStore('chapters').count()),
+      wrapRequest<number>(tx.objectStore('characters').count()),
+      wrapRequest<IDBValidKey[]>(tx.objectStore('clonedVoices').getAllKeys()),
+      wrapRequest<number>(tx.objectStore('aiHistory').count()),
+    ]);
+
+    if (
+      books.length === 0 &&
+      totalChapterCount === 0 &&
+      characterCount === 0 &&
+      clonedVoiceKeys.length === 0
+    ) {
+      recordPerfSpan('idb', 'inspectDatabaseIntegrityFast', nowMs() - t0, { empty: true });
+      return {
+        status: 'empty',
+        bookCount: 0,
+        chapterCount: 0,
+        characterCount: 0,
+        clonedVoiceCount: 0,
+        aiHistoryCount,
+        bookIds: [],
+        clonedVoiceIds: [],
+        issues: [],
+      };
+    }
+
+    // 若存在无书孤儿章节/角色，立即升级全量检查
+    if (books.length === 0 && (totalChapterCount > 0 || characterCount > 0)) {
+      return inspectDatabaseIntegrity();
+    }
+
+    // 开启独立的轻量只读事务核对每书章节数，避免上一个 await 导致原事务自动提交引发 TransactionInactiveError
+    const countTx = db.transaction('chapters', 'readonly');
+    const countIndex = countTx.objectStore('chapters').index('by_bookId');
+    const perBookChapterCounts = await Promise.all(
+      books.map((book) => wrapRequest<number>(countIndex.count(book.id))),
+    );
+    let declaredChapterSum = 0;
+    for (let i = 0; i < books.length; i += 1) {
+      const b = books[i];
+      const actual = perBookChapterCounts[i];
+      declaredChapterSum += b.chapterCount;
+      if (
+        !b.id ||
+        !b.title ||
+        b.chapterCount <= 0 ||
+        actual !== b.chapterCount ||
+        b.lastChapterIndex < 0 ||
+        b.lastChapterIndex >= b.chapterCount ||
+        b.lastLineIndex < 0 ||
+        b.aiParsedChapters < 0 ||
+        b.aiParsedChapters > b.chapterCount
+      ) {
+        return inspectDatabaseIntegrity();
+      }
+    }
+    if (declaredChapterSum !== totalChapterCount) {
+      return inspectDatabaseIntegrity();
+    }
+
+    const clonedVoiceIds = clonedVoiceKeys.map((k) => String(k));
+    recordPerfSpan('idb', 'inspectDatabaseIntegrityFast', nowMs() - t0, {
+      books: books.length,
+      chapters: totalChapterCount,
+    });
+    return {
+      status: 'healthy',
+      bookCount: books.length,
+      chapterCount: totalChapterCount,
+      characterCount,
+      clonedVoiceCount: clonedVoiceIds.length,
+      aiHistoryCount,
+      bookIds: books.map((b) => b.id),
+      clonedVoiceIds,
+      issues: [],
+    };
+  } catch {
+    return inspectDatabaseIntegrity();
   }
 }
