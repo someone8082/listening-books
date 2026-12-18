@@ -8,7 +8,11 @@ import type { Chapter } from '../types/models';
 import { describeError, logDiag } from '../core/diagnostics';
 import { findSpeakerCharacter } from '../core/characterBinding';
 import { buildExportAudioUnified, buildExportFileName } from '../core/mp3Exporter';
-import { shareAudioFile } from '../core/nativeExport';
+import {
+  sha256Hex,
+  shareWrittenNativeFile,
+  writeNativeAudioFile,
+} from '../core/nativeExport';
 import {
   inspectChapterExportability,
   planChapterExportSegments,
@@ -24,7 +28,21 @@ interface ExportDialogProps {
   onClose: () => void;
 }
 
-type ExportStatus = 'idle' | 'confirm' | 'running' | 'done' | 'error';
+type ExportStatus = 'idle' | 'confirm' | 'running' | 'sharing' | 'done' | 'error';
+
+interface ExportedArtifact {
+  fileName: string;
+  uri?: string;
+  path?: string;
+  bytesLength: number;
+  sha256: string;
+  mimeType: string;
+  extension: string;
+  exportedLines: number;
+  cachedCount: number;
+  skippedOfflineCount: number;
+  unifiedToWav: boolean;
+}
 
 export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialogProps) {
   const characters = useAppStore((state) => state.characters);
@@ -34,6 +52,7 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
   const [message, setMessage] = useState('');
   const [cooldownSec, setCooldownSec] = useState(0);
   const [precheck, setPrecheck] = useState<ChapterExportabilityReport | null>(null);
+  const [artifact, setArtifact] = useState<ExportedArtifact | null>(null);
   const aborterRef = useRef<AbortController | null>(null);
 
   const total = chapter?.lines.length ?? 0;
@@ -44,6 +63,66 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
     return () => clearInterval(timer);
   }, [cooldownSec > 0]);
 
+  const formatDoneSummary = (
+    art: ExportedArtifact,
+    shareNote?: string,
+  ): string => {
+    const notes: string[] = [];
+    if (art.unifiedToWav) notes.push('混合格式已统一解码为 WAV');
+    if (art.skippedOfflineCount > 0) notes.push(`已跳过 ${art.skippedOfflineCount} 句离线语音`);
+    if (shareNote) notes.push(shareNote);
+    const sizeText =
+      art.bytesLength >= 1024 * 1024
+        ? `${(art.bytesLength / 1024 / 1024).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(art.bytesLength / 1024))} KB`;
+    return `已导出 ${art.exportedLines} 句 · ${sizeText}（命中缓存 ${art.cachedCount} 句${
+      notes.length > 0 ? `；${notes.join('，')}` : ''
+    }）`;
+  };
+
+  const invokeNativeShare = async (art: ExportedArtifact): Promise<void> => {
+    if (!art.uri) return;
+    setStatus('sharing');
+    setMessage(`音频文件已生成（${art.fileName}），正在打开系统分享面板…`);
+    logDiag('info', 'export.share_opened', {
+      fileName: art.fileName,
+      path: art.path,
+      bytes: art.bytesLength,
+    });
+    try {
+      const res = await shareWrittenNativeFile(art.fileName, art.uri, '导出音频');
+      if (res.canceled) {
+        logDiag('info', 'export.share_canceled', {
+          fileName: art.fileName,
+          path: art.path,
+          bytes: art.bytesLength,
+        });
+        setStatus('done');
+        setMessage(formatDoneSummary(art, '已取消系统分享，文件已保留，可点「重新分享」'));
+      } else {
+        logDiag('info', 'export.share_completed', {
+          fileName: art.fileName,
+          path: art.path,
+          activityType: res.activityType ?? '',
+        });
+        setStatus('done');
+        setMessage(formatDoneSummary(art, '已交给系统分享'));
+      }
+    } catch (shareErr) {
+      logDiag('warn', 'export.share_failed', {
+        ...describeError(shareErr),
+        fileName: art.fileName,
+      });
+      setStatus('done');
+      setMessage(
+        formatDoneSummary(
+          art,
+          `系统分享未能拉起（${shareErr instanceof Error ? shareErr.message : '未知错误'}），可点「重新分享」重试`,
+        ),
+      );
+    }
+  };
+
   const startExportTask = (targetChapter: Chapter, skipOfflineLines: boolean): void => {
     aborterRef.current?.abort();
     const aborter = new AbortController();
@@ -53,6 +132,13 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
     setCached(0);
     setMessage('');
     setCooldownSec(0);
+    setArtifact(null);
+
+    logDiag('info', 'export.started', {
+      chapter: targetChapter.title,
+      totalLines: targetChapter.lines.length,
+      skipOfflineLines,
+    });
 
     void (async () => {
       try {
@@ -98,10 +184,54 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
         if (aborter.signal.aborted) return;
 
         const result = await buildExportAudioUnified(chunks);
+        if (aborter.signal.aborted) return;
         const fileName = buildExportFileName(bookTitle, targetChapter.title, result.extension);
+        const exportedLines = targetChapter.lines.length - skippedOfflineCount;
 
-        const shared = await shareAudioFile(fileName, result.bytes);
-        if (!shared) {
+        const nativeWritten = await writeNativeAudioFile(fileName, result.bytes);
+        if (aborter.signal.aborted) return;
+
+        if (nativeWritten) {
+          const art: ExportedArtifact = {
+            fileName: nativeWritten.fileName,
+            uri: nativeWritten.uri,
+            path: nativeWritten.path,
+            bytesLength: nativeWritten.bytesLength,
+            sha256: nativeWritten.sha256,
+            mimeType: result.mimeType,
+            extension: result.extension,
+            exportedLines,
+            cachedCount,
+            skippedOfflineCount,
+            unifiedToWav: Boolean(result.unifiedToWav),
+          };
+          setArtifact(art);
+          logDiag('info', 'export.file_written', {
+            fileName: art.fileName,
+            path: art.path,
+            bytes: art.bytesLength,
+            mimeType: art.mimeType,
+            extension: art.extension,
+            unifiedToWav: art.unifiedToWav,
+            exportedLines: art.exportedLines,
+            cachedLines: art.cachedCount,
+            sha256: art.sha256.slice(0, 16),
+          });
+          await invokeNativeShare(art);
+        } else {
+          const digest = await sha256Hex(result.bytes);
+          const art: ExportedArtifact = {
+            fileName,
+            bytesLength: result.bytes.byteLength,
+            sha256: digest,
+            mimeType: result.mimeType,
+            extension: result.extension,
+            exportedLines,
+            cachedCount,
+            skippedOfflineCount,
+            unifiedToWav: Boolean(result.unifiedToWav),
+          };
+          setArtifact(art);
           const blob = new Blob([new Uint8Array(result.bytes)], { type: result.mimeType });
           const url = URL.createObjectURL(blob);
           const anchor = document.createElement('a');
@@ -111,19 +241,18 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
           anchor.click();
           anchor.remove();
           setTimeout(() => URL.revokeObjectURL(url), 10_000);
+          logDiag('info', 'export.web_downloaded', {
+            fileName: art.fileName,
+            bytes: art.bytesLength,
+            mimeType: art.mimeType,
+            unifiedToWav: art.unifiedToWav,
+            exportedLines: art.exportedLines,
+            cachedLines: art.cachedCount,
+            sha256: art.sha256.slice(0, 16),
+          });
+          setStatus('done');
+          setMessage(formatDoneSummary(art));
         }
-
-        setStatus('done');
-        const notes: string[] = [];
-        if (result.unifiedToWav) notes.push('混合格式已统一解码为 WAV');
-        if (skippedOfflineCount > 0) notes.push(`已跳过 ${skippedOfflineCount} 句离线语音`);
-        setMessage(
-          `已导出 ${targetChapter.lines.length - skippedOfflineCount} 句 · ${(
-            result.bytes.byteLength /
-            1024 /
-            1024
-          ).toFixed(2)} MB（命中缓存 ${cachedCount} 句${notes.length > 0 ? `；${notes.join('，')}` : ''}）`,
-        );
       } catch (error) {
         if (aborter.signal.aborted) return;
         const msg = error instanceof Error ? error.message : '导出失败';
@@ -171,12 +300,17 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
   const percent = total === 0 ? 0 : Math.round((done / total) * 100);
 
   return (
-    <div class="scrim" role="presentation" onClick={status === 'running' ? undefined : onClose}>
+    <div
+      class="scrim"
+      role="presentation"
+      onClick={status === 'running' || status === 'sharing' ? undefined : onClose}
+    >
       <div
         class="modal"
         role="dialog"
         aria-modal="true"
         aria-label="导出本章音频"
+        data-export-status={status}
         onClick={(event) => event.stopPropagation()}
       >
         <h2 class="modal__title">
@@ -184,9 +318,11 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
             ? '导出前音色核对'
             : status === 'running'
               ? '正在导出本章'
-              : status === 'done'
-                ? '导出完成'
-                : '导出失败'}
+              : status === 'sharing'
+                ? '正在打开系统分享'
+                : status === 'done'
+                  ? '导出完成'
+                  : '导出失败'}
         </h2>
 
         {status === 'confirm' && precheck ? (
@@ -242,16 +378,32 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
               class="btn btn--ghost btn--sm"
               onClick={() => {
                 aborterRef.current?.abort();
+                logDiag('info', 'export.canceled_by_user', { chapter: chapter.title, done, total });
                 setStatus('error');
                 setMessage('已取消导出');
               }}
             >
               取消
             </button>
-          ) : (
-            <button type="button" class="btn btn--primary btn--sm" onClick={onClose}>
-              关闭
+          ) : status === 'sharing' ? (
+            <button type="button" class="btn btn--ghost btn--sm" disabled>
+              等待系统分享…
             </button>
+          ) : (
+            <>
+              {status === 'done' && artifact?.uri ? (
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  onClick={() => void invokeNativeShare(artifact)}
+                >
+                  重新分享
+                </button>
+              ) : null}
+              <button type="button" class="btn btn--primary btn--sm" onClick={onClose}>
+                关闭
+              </button>
+            </>
           )}
         </div>
       </div>

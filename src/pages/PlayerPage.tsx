@@ -608,7 +608,13 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
           <button type="button" class="btn btn--ghost btn--sm" onClick={() => setReaderOpen(true)}>
             AI 阅读
           </button>
-          <button type="button" class="btn btn--ghost btn--sm" onClick={() => setExportOpen(true)}>
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm"
+            aria-label="导出本章音频"
+            data-testid="export-chapter-btn"
+            onClick={() => setExportOpen(true)}
+          >
             导出本章音频
           </button>
         </div>
