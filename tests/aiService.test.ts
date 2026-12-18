@@ -148,7 +148,8 @@ describe('buildAnnotationMessages 保护旁白合并', () => {
     expect(isUnknownSpeakerLabel('喊声')).toBe(true);
     expect(isUnknownSpeakerLabel('声音')).toBe(true);
     expect(isUnknownSpeakerLabel('神秘喊声')).toBe(true);
-    expect(isUnknownSpeakerLabel('雾中人')).toBe(true);
+    expect(isUnknownSpeakerLabel('未知船工')).toBe(true);
+    expect(isUnknownSpeakerLabel('雾中人')).toBe(false);
     expect(isUnknownSpeakerLabel('未知人物')).toBe(true);
     expect(isUnknownSpeakerLabel('顾沉')).toBe(false);
     const res = normalizeAnnotation({ characters: [{ name: '喊声' }], lines: [{ i: 0, speaker: '喊声' }] }, 1, []);

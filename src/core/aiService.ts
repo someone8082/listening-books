@@ -26,6 +26,11 @@ import {
 } from './httpClient';
 import { logDiag } from './diagnostics';
 import { supportsTemperature } from './llmProviders';
+import {
+  guardChapterLineSpeakers,
+  isHardUnknownSpeakerLabel,
+  type SpeakerGuardDecision,
+} from './speakerGuard';
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -165,6 +170,8 @@ export interface AnnotationResult {
   incompleteDetailed?: boolean;
   /** 是否存在漏标对白或精标漏行（true 时调用方应标为未完成/部分解析而非整章已完成） */
   partial?: boolean;
+  /** 本地说话人归属校验逐行决策（仅内存诊断/证据链追溯，不落库） */
+  guardDecisions?: ReadonlyMap<number, SpeakerGuardDecision>;
 }
 
 export interface LlmDeps {
@@ -412,26 +419,9 @@ function parseLineIndex(raw: unknown): number {
   return Number.NaN;
 }
 
-/** 归属不明或占位说话人标签，统一规整回「旁白」，禁止生成伪角色 */
-const UNKNOWN_SPEAKER_LABELS = new Set([
-  'unknown',
-  '未知',
-  '未知角色',
-  '未知人物',
-  '未知说话人',
-  '不明',
-  '不详',
-  '无法确认',
-  '无明确说话人',
-]);
-
-/** 非具体人物的拟声/群体标签：同样按「未知」处理，禁止生成伪角色 */
-const UNKNOWN_SPEAKER_PATTERN = /^(?:未知.*|.*(?:喊声|叫声|笑声|哭声|低语|耳语|声音|回响|回声|脚步声|画外音)|.*(?:神秘|雾中|远处|模糊).*(?:人|船工|声音|喊声|低语|回声)|众人|人群|旁人|围观者|路人[甲乙丙丁\d]*|某人|黑影|人影|广播声?|喇叭|系统音|机械音|电话|众|人|声|他|她|它|谁)$/;
-
-/** 占位标签不能进入角色库，也不能作为模型新角色的身份依据。 */
-export function isUnknownSpeakerLabel(name: string): boolean {
-  const trimmed = name.trim();
-  return UNKNOWN_SPEAKER_LABELS.has(trimmed.toLowerCase()) || UNKNOWN_SPEAKER_PATTERN.test(trimmed);
+/** 占位标签不能进入角色库，也不能作为模型新角色的身份依据（已在 knownNames 中的角色始终保留）。 */
+export function isUnknownSpeakerLabel(name: string, knownNames?: readonly string[]): boolean {
+  return isHardUnknownSpeakerLabel(name, knownNames);
 }
 
 /** 校验并规整 LLM 标注：越界行号丢弃、未知名/空说话人回退旁白、去除非字符串 tag/hint */
@@ -441,7 +431,6 @@ export function normalizeAnnotation(
   knownNames: readonly string[],
 ): AnnotationResult {
   const root = (raw ?? {}) as { characters?: unknown; lines?: unknown };
-  void knownNames;
 
   const characters: AnnotatedCharacter[] = [];
   if (Array.isArray(root.characters)) {
@@ -449,7 +438,7 @@ export function normalizeAnnotation(
       if (!item || typeof item !== 'object') continue;
       const c = item as Record<string, unknown>;
       const name = typeof c.name === 'string' ? c.name.trim() : '';
-      if (!name || isUnknownSpeakerLabel(name)) continue;
+      if (!name || isUnknownSpeakerLabel(name, knownNames)) continue;
       const character: AnnotatedCharacter = { name };
       if (Array.isArray(c.aliases)) {
         character.aliases = c.aliases.filter((a): a is string => typeof a === 'string').map((a) => a.trim());
@@ -480,7 +469,7 @@ export function normalizeAnnotation(
               ? l.role
               : '';
       let speaker = rawSpeaker.trim();
-      if (!speaker || isUnknownSpeakerLabel(speaker)) speaker = '旁白';
+      if (!speaker || isUnknownSpeakerLabel(speaker, knownNames)) speaker = '旁白';
       // 未知角色名也接受（可能是新角色）；但保留「旁白」语义
       const line: AnnotatedLine = { i, speaker };
       if (typeof l.tag === 'string' && l.tag.trim()) line.tag = l.tag.trim();
@@ -1696,6 +1685,23 @@ export async function annotateChapter(
   }
 
   merged.lines = [...lineByIndex.values()].sort((a, b) => a.i - b.i);
+  if (Array.isArray(input.lineIsDialogue)) {
+    const chapterLines = input.lines.map((text, index) => ({
+      index,
+      text,
+      isDialogue: Boolean(input.lineIsDialogue?.[index]),
+      manualSpeaker: Boolean(input.manualSpeakerFlags?.[index]),
+    }));
+    const guarded = guardChapterLineSpeakers({
+      chapterLines,
+      annotatedLines: merged.lines,
+      annotatedCharacters: merged.characters,
+      knownNames: input.knownNames,
+    });
+    merged.lines = guarded.lines;
+    merged.characters = guarded.characters;
+    merged.guardDecisions = guarded.decisions;
+  }
   return merged;
 }
 

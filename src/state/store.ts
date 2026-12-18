@@ -12,10 +12,11 @@ import type {
   ClonedVoice,
 } from '../types/models';
 import { NARRATOR_ID } from '../types/models';
-import { buildBookFromBuffer, type ImportResult } from '../core/bookImporter';
+import { buildBookFromBuffer, streamImportBookFromBlob, type ImportResult } from '../core/bookImporter';
 import type { RestoreBackupSummary } from '../core/backup';
 import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
 import { applyAnnotationToLines, isUnknownSpeakerLabel, sanitizeChapterInlineTags } from '../core/aiService';
+import { guardChapterLineSpeakers } from '../core/speakerGuard';
 import {
   computeSentenceCounts,
   makeCharacterProfile,
@@ -27,9 +28,11 @@ import {
   clearAudioCache as clearAudioCacheDb,
   commitChapterAnnotationIfBookExists,
   commitCharacterMerge,
+  commitStreamedBook,
   deleteBook as deleteBookRecord,
   deleteCharacter as deleteCharacterRecord,
   deleteClonedVoice as deleteClonedVoiceRecord,
+  deleteOrphanBookChapters,
   getBook,
   listBooks,
   listChapters,
@@ -37,6 +40,7 @@ import {
   listClonedVoices,
   updateChapterLine,
   putChapter,
+  putChaptersBatch,
   putCharacter,
   putClonedVoice,
   saveBookWithChapters,
@@ -211,15 +215,21 @@ export async function importBookFile(file: File): Promise<Book> {
     throw new Error('文件为空，请换一个有效的 TXT 文件');
   }
 
-  const buffer = await file.arrayBuffer();
-  const result = buildBookFromBuffer(
-    buffer,
-    name,
-    undefined,
-    appStore.get().clonedVoices,
-    appStore.get().settings.globalDefaultClonedVoiceId,
-  );
-  await persistImport(result);
+  const state = appStore.get();
+  const result = await streamImportBookFromBlob(file, name, {
+    clonedVoices: state.clonedVoices,
+    globalDefaultClonedVoiceId: state.settings.globalDefaultClonedVoiceId,
+    onChapterBatch: (batch) => putChaptersBatch(batch),
+    onAbortCleanup: (bookId) => deleteOrphanBookChapters(bookId).catch(() => {}),
+  });
+  try {
+    await commitStreamedBook(result.book, result.characters ?? []);
+  } catch (error) {
+    await deleteOrphanBookChapters(result.book.id).catch(() => {});
+    throw error;
+  }
+  await refreshBooks();
+  notifyBookImported(result.book.id);
   showToast(
     `已导入《${result.book.title}》· ${result.book.chapterCount} 章 · ${result.book.totalChars} 字`,
     'success',
@@ -700,9 +710,28 @@ export async function applyAnnotation(
     }
   };
 
+  const knownNamesList = characters.flatMap((c) => [c.name, ...(c.aliases ?? [])]);
+  const guardedAnnotation = guardChapterLineSpeakers({
+    chapterLines: chapter.lines.map((line, index) => ({
+      index,
+      text: line.text,
+      isDialogue: line.isDialogue,
+      manualSpeaker: line.manualSpeaker,
+    })),
+    annotatedLines: result.lines,
+    annotatedCharacters: result.characters,
+    knownNames: knownNamesList,
+  });
+  const effectiveResult: AnnotationResult = {
+    ...result,
+    characters: guardedAnnotation.characters,
+    lines: guardedAnnotation.lines,
+    guardDecisions: guardedAnnotation.decisions,
+  };
+
   const ensureCharacter = (name: string, hint?: AnnotatedCharacter): string | undefined => {
     const trimmed = name.trim();
-    if (!trimmed || trimmed === '旁白' || isUnknownSpeakerLabel(trimmed)) return narratorId;
+    if (!trimmed || trimmed === '旁白' || isUnknownSpeakerLabel(trimmed, knownNamesList)) return narratorId;
     const found = nameToId.get(trimmed) ?? [];
     if (found.length > 0) return found.length === 1 ? found[0] : undefined;
     const profile = makeCharacterProfile(bookId, trimmed, characters.length + 1);
@@ -720,7 +749,7 @@ export async function applyAnnotation(
 
   const hasNonManualLineReference = (name: string): boolean => {
     const trimmed = name.trim();
-    return result.lines.some((ann) => {
+    return effectiveResult.lines.some((ann) => {
       if (ann.speaker?.trim() !== trimmed) return false;
       const line = chapter.lines[ann.i];
       return Boolean(line && !line.manualSpeaker);
@@ -754,16 +783,16 @@ export async function applyAnnotation(
   // 本次返回里被多个候选角色共同声称的名称/别名是歧义线索：不能作为「唯一别名」把
   // 另一个正式角色并进已有角色（否则结果会随模型返回顺序变化，谁先被处理谁吞并对方）。
   const incomingTermCount = new Map<string, number>();
-  for (const ac of result.characters) {
+  for (const ac of effectiveResult.characters) {
     const terms = new Set(
       [ac.name.trim(), ...(ac.aliases ?? []).map((a) => a.trim())].filter(Boolean),
     );
     for (const term of terms) incomingTermCount.set(term, (incomingTermCount.get(term) ?? 0) + 1);
   }
 
-  for (const ac of result.characters) {
+  for (const ac of effectiveResult.characters) {
     const name = ac.name.trim();
-    if (!name || isUnknownSpeakerLabel(name)) continue;
+    if (!name || isUnknownSpeakerLabel(name, knownNamesList)) continue;
     const exactIds = nameToId.get(name) ?? [];
     let existingId = exactIds.length === 1 ? exactIds[0] : undefined;
     if (exactIds.length > 1) {
@@ -830,9 +859,9 @@ export async function applyAnnotation(
   }
 
   // 2) lines 中出现但未入表的非旁白说话人兜底建角（纯内存）
-  for (const ann of result.lines) {
+  for (const ann of effectiveResult.lines) {
     const name = ann.speaker?.trim();
-    if (!name || name === '旁白' || isUnknownSpeakerLabel(name)) continue;
+    if (!name || name === '旁白' || isUnknownSpeakerLabel(name, knownNamesList)) continue;
     const line = chapter.lines[ann.i];
     // 人工锁定的句子拥有唯一归属；模型返回的旧碎片名不能借此复活角色。
     if (line?.manualSpeaker) continue;
@@ -843,13 +872,13 @@ export async function applyAnnotation(
   // 精标模式漏标任意非手改行时保留漏标行的原有数据并标为未完成（aiAnnotated: false），防止续跑误跳过。
   const { lines, omittedDialogueCount } = applyAnnotationToLines(
     chapter.lines,
-    result,
+    effectiveResult,
     nameToId,
     narratorId,
   );
-  const returnedIndices = new Set(result.lines.map((l) => l.i));
+  const returnedIndices = new Set(effectiveResult.lines.map((l) => l.i));
   let omittedDetailedCount = 0;
-  if (result.incompleteDetailed) {
+  if (effectiveResult.incompleteDetailed) {
     for (let pos = 0; pos < chapter.lines.length; pos += 1) {
       if (!chapter.lines[pos].manualSpeaker && !returnedIndices.has(pos)) {
         omittedDetailedCount += 1;
@@ -858,7 +887,7 @@ export async function applyAnnotation(
   }
   const incompleteDetailed = omittedDetailedCount > 0;
   const partial = omittedDialogueCount > 0 || incompleteDetailed;
-  const preserveOriginalLines = incompleteDetailed && result.lines.length === 0;
+  const preserveOriginalLines = incompleteDetailed && effectiveResult.lines.length === 0;
 
   const nextChapter: Chapter = {
     ...chapter,
