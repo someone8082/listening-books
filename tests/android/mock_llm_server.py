@@ -27,7 +27,7 @@ ID = [0]
 
 
 def blank_stats():
-    return {"total": 0, "llm": 0, "tts": 0, "success": 0, "fail": 0,
+    return {"total": 0, "llm": 0, "tts": 0, "customTts": 0, "success": 0, "fail": 0,
             "status": {}, "activeLLM": 0, "activeTTS": 0, "maxLLM": 0, "maxTTS": 0, "unknownCreds": 0,
             "mixedBookRequests": 0, "unknownBookRequests": 0, "duplicateRequests": 0,
             "identicalRequestCount": 0, "retryCount": 0, "duplicateCompletedBatchCount": 0,
@@ -37,22 +37,25 @@ def blank_stats():
 
 
 STATE = {
-    "config": {"llm": {"scenario": "normal", "delayMs": 0}, "tts": {"scenario": "normal", "delayMs": 0}},
-    "seq": {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}},
+    "config": {
+        "llm": {"scenario": "normal", "delayMs": 0},
+        "tts": {"scenario": "normal", "delayMs": 0},
+        "customTts": {"scenario": "normal", "delayMs": 0},
+    },
+    "seq": {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}, "customTts": {"list": [], "i": 0}},
     "requests": [], "target": [],
     "stats": blank_stats(),
     "keys": {}, "admin": "", "logdir": "", "timeoutSec": 130,
 }
 
 
-def tone_wav(voice, serial=0):
+def tone_wav(voice, serial=0, rate=16000):
     """Non-silent tone; frequency varies by voice and request serial.
 
     The serial term keeps the tone deterministic while making consecutive synthesis
     requests for the same text/voice distinguishable (forced re-synthesis evidence).
     """
     freq = 220 + (sum(voice.encode('utf-8')) % 7) * 70 + (int(serial) % 13) * 40
-    rate = 16000
     frames = []
     n = int(rate * 0.3)
     for i in range(n):
@@ -181,9 +184,10 @@ class Handler(BaseHTTPRequestHandler):
                     STATE["requests"].clear(); STATE["target"].clear()
                     STATE.pop("seen_sigs", None)
                     STATE["stats"] = blank_stats()
-                    STATE["seq"] = {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}}
+                    STATE["seq"] = {"llm": {"list": [], "i": 0}, "tts": {"list": [], "i": 0}, "customTts": {"list": [], "i": 0}}
                     STATE["config"] = {"llm": {"scenario": "normal", "delayMs": 0},
-                                        "tts": {"scenario": "normal", "delayMs": 0}}
+                                        "tts": {"scenario": "normal", "delayMs": 0},
+                                        "customTts": {"scenario": "normal", "delayMs": 0}}
                 self._send(200, json.dumps({"ok": True})); return
             if 'config' in self.path:
                 try:
@@ -191,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     self._send(400, json.dumps({"error": "invalid json", "detail": str(e)[:200]})); return
                 with LOCK:
-                    for kind in ('llm', 'tts'):
+                    for kind in ('llm', 'tts', 'customTts'):
                         if kind in c and isinstance(c[kind], dict):
                             for k in ('scenario', 'delayMs'):
                                 if k in c[kind]: STATE["config"][kind][k] = c[kind][k]
@@ -202,6 +206,51 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, json.dumps({"error": "unknown admin"})); return
 
         if self.server_kind == 'target':
+            if '/audio/speech' in self.path:
+                text = body.decode('utf-8', 'replace')
+                try:
+                    req = json.loads(text or '{}')
+                except Exception:
+                    req = {}
+                with LOCK:
+                    ID[0] += 1
+                    rid = f'ct{ID[0]}'
+                    scen = next_scenario('customTts')
+                    delay = STATE["config"]['customTts'].get("delayMs", 0) or 0
+                    lab = cred_label(self)
+                    STATE["stats"]["total"] += 1
+                    STATE["stats"]["customTts"] += 1
+                    rec = {
+                        "id": rid, "t": now_ms(), "path": self.path, "method": "POST", "kind": "customTts",
+                        "hasAuth": bool(self.headers.get('Authorization') or self.headers.get('api-key')),
+                        "auth": lab, "model": str(req.get('model') or ''),
+                        "voice": str(req.get('voice') or ''),
+                        "inputPreview": str(req.get('input') or '')[:80],
+                        "responseFormat": str(req.get('response_format') or 'wav'),
+                        "scenario": scen,
+                    }
+                    STATE["target"].append(rec)
+                if delay:
+                    time.sleep(delay / 1000.0)
+                if scen in ('401', '403', '429', '500'):
+                    st_code = int(scen)
+                    with LOCK:
+                        STATE["stats"]["fail"] += 1
+                        rec["status"] = st_code
+                    self._send(st_code, json.dumps({"error": {"message": "mock custom tts " + scen}}),
+                               extra={"Retry-After": "1"}); return
+                if scen == 'invalid':
+                    with LOCK:
+                        STATE["stats"]["fail"] += 1
+                        rec["status"] = 200
+                    self._send(200, b'not-valid-audio-bytes', ctype="application/octet-stream"); return
+                wav_bytes = tone_wav('custom:' + str(req.get('voice') or 'alloy'), ID[0], rate=24000)
+                with LOCK:
+                    STATE["stats"]["success"] += 1
+                    rec["status"] = 200
+                    rec["bytes"] = len(wav_bytes)
+                    rec["sha256"] = hashlib.sha256(wav_bytes).hexdigest()[:16]
+                self._send(200, wav_bytes, ctype="audio/wav"); return
             with LOCK:
                 STATE["target"].append({"t": now_ms(), "path": self.path, "method": "POST",
                                          "hasAuth": bool(self.headers.get('Authorization') or self.headers.get('api-key')),

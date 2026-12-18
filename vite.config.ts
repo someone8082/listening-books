@@ -1,6 +1,8 @@
 /// <reference types="vitest" />
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { defineConfig, type Plugin } from 'vite';
@@ -119,8 +121,69 @@ function localCorsProxyPlugin(): Plugin {
   };
 }
 
+/**
+ * 构建期注入 PWA 应用壳预缓存清单（M5）：
+ * 把 dist/assets 下的主页面 JS/CSS 与静态图标写入 dist/sw.js，
+ * 确保首次安装无需二次刷新即可断网冷启动；严格排除 API/音频/书稿/后台注解入口。
+ */
+function pwaShellPrecachePlugin(): Plugin {
+  let outDir = 'dist';
+  return {
+    name: 'qinggu-pwa-shell-precache',
+    apply: 'build',
+    configResolved(config) {
+      outDir = config.build.outDir || 'dist';
+    },
+    closeBundle() {
+      const distRoot = resolve(process.cwd(), outDir);
+      const swPath = resolve(distRoot, 'sw.js');
+      if (!existsSync(swPath)) return;
+
+      const precache: string[] = ['./', './index.html'];
+      for (const staticName of ['manifest.webmanifest', 'favicon.svg', 'icon-192.svg', 'icon-512.svg']) {
+        if (existsSync(resolve(distRoot, staticName))) {
+          precache.push(`./${staticName}`);
+        }
+      }
+
+      const assetsDir = resolve(distRoot, 'assets');
+      if (existsSync(assetsDir)) {
+        const assetFiles = readdirSync(assetsDir)
+          .filter(
+            (name) =>
+              /\.(?:js|mjs|css|svg|png|woff2?)$/i.test(name) &&
+              !/^annotation[-.]/i.test(name),
+          )
+          .sort();
+        for (const name of assetFiles) {
+          precache.push(`./assets/${name}`);
+        }
+      }
+
+      const hash = createHash('sha256');
+      hash.update(buildMeta.version);
+      hash.update('|');
+      hash.update(buildMeta.build);
+      for (const rel of precache) {
+        if (rel === './') continue;
+        const full = resolve(distRoot, rel.replace(/^\.\//, ''));
+        if (existsSync(full)) {
+          hash.update(rel);
+          hash.update(readFileSync(full));
+        }
+      }
+      const cacheName = `qinggu-app-shell-${hash.digest('hex').slice(0, 12)}`;
+      const template = readFileSync(swPath, 'utf8');
+      const rendered = template
+        .replace('__QINGGU_SHELL_CACHE__', cacheName)
+        .replace('__QINGGU_SHELL_PRECACHE__', JSON.stringify(precache));
+      writeFileSync(swPath, rendered, 'utf8');
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [preact(), localCorsProxyPlugin()],
+  plugins: [preact(), localCorsProxyPlugin(), pwaShellPrecachePlugin()],
   define: {
     __APP_VERSION__: JSON.stringify(buildMeta.version),
     __APP_BUILD__: JSON.stringify(buildMeta.build),

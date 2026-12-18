@@ -3,7 +3,7 @@
  * 严禁一次性把整本书塞给 LLM；仅注入检索到的 TopK 片段。
  */
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Book, Chapter, LlmSettings } from '../types/models';
 import {
   answerReading,
@@ -36,11 +36,22 @@ export function AiReaderModal({
   const [busy, setBusy] = useState(false);
   const [history, setHistory] = useState<ChatMessage[]>([]);
   const [store, setStore] = useState<{ docs: ReaderDocChunk[]; index: Bm25Index } | null>(null);
+  const activeBookIdRef = useRef<string | null>(null);
+  const askSeqRef = useRef(0);
+  const askAborterRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!open || !book) return;
+    askAborterRef.current?.abort();
+    askAborterRef.current = null;
+    askSeqRef.current += 1;
+    setBusy(false);
+    if (!open || !book) {
+      activeBookIdRef.current = null;
+      return;
+    }
     let cancelled = false;
     const activeBookId = book.id;
+    activeBookIdRef.current = activeBookId;
     // 按 ~300 字聚合为检索块（长书逐句建索引过碎且打开卡顿）
     const docs: ReaderDocChunk[] = [];
     for (let ci = 0; ci < chapters.length; ci += 1) {
@@ -70,13 +81,23 @@ export function AiReaderModal({
     });
     return () => {
       cancelled = true;
+      askAborterRef.current?.abort();
+      askAborterRef.current = null;
+      askSeqRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, book?.id]);
 
   const ask = async (): Promise<void> => {
     const q = question.trim();
-    if (!q || !store || busy) return;
+    if (!q || !store || busy || !book) return;
+    const targetBookId = book.id;
+    const seq = askSeqRef.current + 1;
+    askSeqRef.current = seq;
+    askAborterRef.current?.abort();
+    const aborter = new AbortController();
+    askAborterRef.current = aborter;
+    const historySnapshot = history;
     setBusy(true);
     try {
       // M4：单独保留当前章节上下文，再结合全书 BM25 去重补齐，避免本章未入前 12 名而缺席
@@ -91,29 +112,35 @@ export function AiReaderModal({
       const blocks = selectedDocs.map(
         (doc) => `第 ${doc.chapterIndex + 1} 章《${doc.chapterTitle}》\n${doc.text}`,
       );
-      const recent = history.filter((m) => m.role !== 'system').slice(-8);
-      const result = await answerReading(llm, q, blocks, recent);
+      const recent = historySnapshot.filter((m) => m.role !== 'system').slice(-8);
+      const result = await answerReading(llm, q, blocks, recent, {}, aborter.signal);
+      // 严防请求期间切书或关闭弹窗导致旧书响应污染新书状态/历史
+      if (aborter.signal.aborted || askSeqRef.current !== seq || activeBookIdRef.current !== targetBookId) {
+        return;
+      }
       setAnswer(result);
       setQuestion('');
       const next = [
-        ...history,
+        ...historySnapshot,
         { role: 'user' as const, content: q },
         { role: 'assistant' as const, content: result },
       ];
       setHistory(next);
-      if (book) {
-        await putAiHistory({
-          bookId: book.id,
-          messages: next
-            .filter((m) => m.role !== 'system')
-            .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content })),
-          updatedAt: Date.now(),
-        });
-      }
+      await putAiHistory({
+        bookId: targetBookId,
+        messages: next
+          .filter((m) => m.role !== 'system')
+          .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content })),
+        updatedAt: Date.now(),
+      });
     } catch (error) {
+      if (aborter.signal.aborted || askSeqRef.current !== seq || activeBookIdRef.current !== targetBookId) {
+        return;
+      }
       setAnswer(error instanceof Error ? error.message : 'AI 阅读失败');
     } finally {
-      setBusy(false);
+      if (askAborterRef.current === aborter) askAborterRef.current = null;
+      if (askSeqRef.current === seq) setBusy(false);
     }
   };
 

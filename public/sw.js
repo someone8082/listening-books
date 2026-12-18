@@ -6,8 +6,8 @@
  * - 仅缓存同源静态应用壳（HTML / JS / CSS / SVG / Web Manifest）；
  * - 严禁缓存任何 API 请求（/api/、非 GET、第三方域名）、密钥、音频数据或小说正文。
  */
-const SHELL_CACHE = 'qinggu-app-shell-v1';
-const SHELL_PRECACHE = ['./', './index.html', './manifest.webmanifest', './favicon.svg', './icon-192.svg'];
+const SHELL_CACHE = '__QINGGU_SHELL_CACHE__';
+const SHELL_PRECACHE = __QINGGU_SHELL_PRECACHE__;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -38,6 +38,8 @@ function isCacheableShellRequest(request) {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return false;
   if (url.pathname.startsWith('/api/')) return false;
+  // 严禁把音频、书稿文本或 JSON 业务数据放入应用壳公共缓存
+  if (/\.(?:mp3|wav|m4a|ogg|aac|webm|txt|json)$/i.test(url.pathname)) return false;
   if (request.mode === 'navigate') return true;
   return /\.(?:html|js|mjs|css|svg|png|webmanifest|woff2?)$/i.test(url.pathname);
 }
@@ -52,27 +54,33 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            void caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy));
+            void caches.open(SHELL_CACHE).then((cache) => cache.put('./index.html', copy));
           }
           return response;
         })
-        .catch(() => caches.match(request).then((hit) => hit || caches.match('./index.html'))),
+        .catch(() =>
+          caches.open(SHELL_CACHE).then((cache) =>
+            cache
+              .match(request, { ignoreSearch: true })
+              .then((hit) => hit || cache.match('./index.html', { ignoreSearch: true })),
+          ),
+        ),
     );
     return;
   }
 
   event.respondWith(
-    caches.match(request).then((cached) => {
-      const network = fetch(request)
-        .then((response) => {
+    caches.open(SHELL_CACHE).then((cache) =>
+      cache.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            void caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy));
+            void cache.put(request, copy);
           }
           return response;
-        })
-        .catch(() => cached);
-      return cached || network;
-    }),
+        });
+      }),
+    ),
   );
 });
