@@ -10,6 +10,8 @@
  * 交由上层协议模块显式区分 429 限流、401 鉴权与 5xx 瞬时错。
  */
 
+import { bumpTelemetry, bumpTelemetryHost, logDiag } from './diagnostics';
+
 export const LOCAL_CORS_PROXY_PATH = '/api/cors-proxy';
 
 export interface HttpRequest {
@@ -442,11 +444,68 @@ export const defaultHttpTransport: HttpTransport = async (req: HttpRequest): Pro
   };
 };
 
+let httpSeq = 0;
+
+function parseSafeUrlMeta(rawUrl: string): { host: string; path: string } {
+  try {
+    const parsed = new URL(rawUrl);
+    return { host: parsed.host || parsed.origin, path: parsed.pathname || '/' };
+  } catch {
+    return { host: 'invalid', path: '/' };
+  }
+}
+
 export async function httpRequest(
   request: HttpRequest,
   transport: HttpTransport = defaultHttpTransport,
 ): Promise<HttpResponse> {
-  return transport(request);
+  const seq = (httpSeq += 1);
+  const method = request.method ?? 'POST';
+  const { host, path } = parseSafeUrlMeta(request.url);
+  const transportKind =
+    transport === defaultHttpTransport
+      ? getCapacitorHttp()
+        ? 'capacitor'
+        : isDevBrowserProxyEligible(request.url)
+          ? 'dev-proxy'
+          : 'fetch'
+      : 'custom';
+  const startedAt = Date.now();
+  bumpTelemetry('httpRequests');
+  bumpTelemetryHost(host);
+  logDiag('info', 'http.request', { seq, method, host, path, transport: transportKind });
+
+  try {
+    const response = await transport(request);
+    const ms = Date.now() - startedAt;
+    const responseBytes = response.bytes?.byteLength ?? response.text.length;
+    if (response.status >= 200 && response.status < 300) {
+      bumpTelemetry('httpSuccess');
+      logDiag('info', 'http.response', { seq, host, path, status: response.status, ms, bytes: responseBytes });
+    } else {
+      bumpTelemetry('httpError');
+      logDiag('warn', 'http.response', { seq, host, path, status: response.status, ms, bytes: responseBytes });
+    }
+    return response;
+  } catch (error) {
+    const ms = Date.now() - startedAt;
+    const isAbort =
+      (error instanceof Error && error.name === 'AbortError') || Boolean(request.signal?.aborted);
+    if (isAbort) {
+      bumpTelemetry('httpAborted');
+    } else {
+      bumpTelemetry('httpNetworkErrors');
+    }
+    const kind = isAbort
+      ? 'abort'
+      : isTimeoutError(error)
+        ? 'timeout'
+        : error instanceof Error
+          ? error.name
+          : 'network_error';
+    logDiag('warn', 'http.error', { seq, host, path, kind, ms });
+    throw error;
+  }
 }
 
 /** 脱敏请求头（用于诊断日志，严禁输出真实 API Key） */

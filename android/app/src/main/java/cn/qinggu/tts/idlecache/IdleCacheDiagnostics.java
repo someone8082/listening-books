@@ -16,8 +16,9 @@ import org.json.JSONObject;
  */
 public final class IdleCacheDiagnostics {
 
-    private static final int MAX_EVENTS = 40;
+    private static final int MAX_EVENTS = 60;
     private static final String FILE_NAME = "diagnostics.json";
+    private static final String HTTP_STATS_FILE = "http_stats.json";
     private static final Object LOCK = new Object();
 
     private IdleCacheDiagnostics() {}
@@ -44,6 +45,54 @@ public final class IdleCacheDiagnostics {
                 // 诊断写入绝不崩溃主流程
             }
         }
+    }
+
+    public static void recordHttpCounter(@NonNull Context context, @NonNull String field) {
+        synchronized (LOCK) {
+            try {
+                JSONObject stats = readHttpStats(context);
+                stats.put(field, stats.optInt(field, 0) + 1);
+                File f = new File(new File(context.getFilesDir(), "idle_cache"), HTTP_STATS_FILE);
+                File parent = f.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    parent.mkdirs();
+                }
+                NativeAudioCacheStore.atomicWrite(f, stats.toString().getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+                // 诊断统计绝不崩溃主流程
+            }
+        }
+    }
+
+    @NonNull
+    public static JSONObject httpStatsSnapshot(@NonNull Context context) {
+        synchronized (LOCK) {
+            return readHttpStats(context);
+        }
+    }
+
+    private static JSONObject readHttpStats(Context context) {
+        JSONObject def = new JSONObject();
+        try {
+            def.put("requests", 0);
+            def.put("success", 0);
+            def.put("failed", 0);
+            def.put("retries", 0);
+            File f = new File(new File(context.getFilesDir(), "idle_cache"), HTTP_STATS_FILE);
+            if (!f.exists() || !f.isFile()) {
+                return def;
+            }
+            byte[] raw = NativeAudioCacheStore.readAllBytes(f);
+            JSONObject loaded = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            def.put("requests", loaded.optInt("requests", 0));
+            def.put("success", loaded.optInt("success", 0));
+            def.put("failed", loaded.optInt("failed", 0));
+            def.put("retries", loaded.optInt("retries", 0));
+        } catch (Exception ignored) {
+            // 返回默认值
+        }
+        return def;
     }
 
     @NonNull

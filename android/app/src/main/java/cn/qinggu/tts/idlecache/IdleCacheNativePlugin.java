@@ -222,6 +222,7 @@ public final class IdleCacheNativePlugin extends Plugin {
             }
             ret.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizations());
             ret.put("notificationPermission", computeNotificationPermissionState());
+            ret.put("httpStats", JSObject.fromJSONObject(IdleCacheDiagnostics.httpStatsSnapshot(getContext())));
             call.resolve(ret);
         });
     }

@@ -36,7 +36,7 @@ import {
   type CachedAudioHit,
   type CachedAudioSource,
 } from '../core/audioCache';
-import { describeError, logDiag } from '../core/diagnostics';
+import { bumpTelemetry, describeError, logDiag } from '../core/diagnostics';
 import { validateAudioBlobPlayable } from '../core/audioBackend';
 import { synthesizeCustomTts } from '../core/customTts';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
@@ -762,11 +762,13 @@ async function playSegmentWithAudio(
       fallback: boolean,
     ): Promise<PlayResult> => {
       const sourceName = source ?? 'unknown';
+      bumpTelemetry('audioRequested');
       logDiag('info', 'player.audio.requested', { lineIndex, source: sourceName, cacheKey: shortKey, fallback });
       try {
         await audioBackend.play(blob, {
           ...playOptions,
           onPlaying: () => {
+            bumpTelemetry('audioStarted');
             logDiag('info', 'player.audio.started', {
               lineIndex,
               source: sourceName,
@@ -775,11 +777,13 @@ async function playSegmentWithAudio(
             });
           },
         });
+        bumpTelemetry('audioEnded');
         logDiag('info', 'player.audio.ended', { lineIndex, source: sourceName, cacheKey: shortKey, fallback });
         return { ok: true };
       } catch (error) {
         const kind = error instanceof AudioPlaybackError ? error.kind : 'unknown';
         if (kind === 'interrupted' || aborter.signal.aborted) {
+          bumpTelemetry('audioInterrupted');
           logDiag('info', 'player.audio.interrupted', {
             lineIndex,
             source: sourceName,
@@ -787,6 +791,7 @@ async function playSegmentWithAudio(
             fallback,
           });
         } else if (kind === 'decode') {
+          bumpTelemetry('audioDecodeFailed');
           logDiag('warn', 'player.audio.decode_failed', {
             lineIndex,
             source: sourceName,
@@ -797,6 +802,7 @@ async function playSegmentWithAudio(
             errorKind: kind,
           });
         } else {
+          bumpTelemetry('audioPlaybackFailed');
           logDiag('warn', 'player.audio.playback_failed', {
             lineIndex,
             source: sourceName,
@@ -819,6 +825,7 @@ async function playSegmentWithAudio(
     const alternate = failedSource ? await getAlternateCachedAudioSource(key, failedSource) : undefined;
     if (stale()) return;
     if (!alternate) throw first.error;
+    bumpTelemetry('audioFallback');
     logDiag('info', 'player.audio.fallback', {
       lineIndex,
       from: failedSource,
@@ -1207,6 +1214,10 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
       audioLineActive = false;
       activePlayback = null;
       playerEngine.setSupportsPreciseSeek(false);
+      if (systemFallback) {
+        bumpTelemetry('systemTtsFallback');
+        logDiag('info', 'player.audio.system_tts_fallback', { lineIndex: snapshot.lineIndex });
+      }
       const outcome = await ttsManager.speak(
         {
           text: line.text,

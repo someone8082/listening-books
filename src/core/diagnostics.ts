@@ -23,6 +23,72 @@ export interface DiagEntry {
 const MAX_ENTRIES = 200;
 const MAX_TEXT_LENGTH = 800;
 
+export interface TelemetryCounters {
+  httpRequests: number;
+  httpSuccess: number;
+  httpError: number;
+  httpAborted: number;
+  httpNetworkErrors: number;
+  httpByHost: Record<string, number>;
+  idbCacheHits: number;
+  nativeCacheHits: number;
+  cacheMisses: number;
+  audioRequested: number;
+  audioStarted: number;
+  audioEnded: number;
+  audioInterrupted: number;
+  audioDecodeFailed: number;
+  audioPlaybackFailed: number;
+  audioFallback: number;
+  systemTtsFallback: number;
+}
+
+export type NumericTelemetryKey = Exclude<keyof TelemetryCounters, 'httpByHost'>;
+
+function createBlankTelemetry(): TelemetryCounters {
+  return {
+    httpRequests: 0,
+    httpSuccess: 0,
+    httpError: 0,
+    httpAborted: 0,
+    httpNetworkErrors: 0,
+    httpByHost: {},
+    idbCacheHits: 0,
+    nativeCacheHits: 0,
+    cacheMisses: 0,
+    audioRequested: 0,
+    audioStarted: 0,
+    audioEnded: 0,
+    audioInterrupted: 0,
+    audioDecodeFailed: 0,
+    audioPlaybackFailed: 0,
+    audioFallback: 0,
+    systemTtsFallback: 0,
+  };
+}
+
+let telemetryCounters: TelemetryCounters = createBlankTelemetry();
+
+export function bumpTelemetry(key: NumericTelemetryKey, delta = 1): void {
+  telemetryCounters[key] += delta;
+}
+
+export function bumpTelemetryHost(host: string): void {
+  const safe = host.trim() || 'unknown';
+  telemetryCounters.httpByHost[safe] = (telemetryCounters.httpByHost[safe] ?? 0) + 1;
+}
+
+export function getTelemetrySnapshot(): TelemetryCounters {
+  return {
+    ...telemetryCounters,
+    httpByHost: { ...telemetryCounters.httpByHost },
+  };
+}
+
+export function resetTelemetryForTest(): void {
+  telemetryCounters = createBlankTelemetry();
+}
+
 const SECRET_KEY = /^(api[-_]?key|authorization|auth|token|access[-_]?token|refresh[-_]?token|secret|password)$/i;
 const SECRET_VALUE = /\b(?:sk|tp)-[A-Za-z0-9._-]{4,}\b/g;
 const BEARER_VALUE = /\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
@@ -133,6 +199,7 @@ export function formatDiagnostics(): string {
     `生成时间：${stamp(Date.now())}`,
     `平台：${typeof navigator === 'undefined' ? 'unknown' : maskPatterns(navigator.userAgent)}`,
     `条目数：${entries.length}`,
+    `统计摘要：${JSON.stringify(getTelemetrySnapshot())}`,
     '',
   ];
   for (const entry of entries) {
@@ -159,7 +226,8 @@ export async function formatDiagnosticsAsync(): Promise<string> {
         '# 原生诊断（已脱敏）',
         `电池优化放行：${native.batteryOptimizationIgnored ? '是' : '否'}`,
         `通知权限：${native.notificationPermission}`,
-        '原生事件（最近最多 40 条）：',
+        ...(native.httpStats ? [`原生请求统计：${JSON.stringify(native.httpStats)}`] : []),
+        '原生事件（最近最多 60 条）：',
       );
       for (const ev of native.events ?? []) {
         extraLines.push(`[${stamp(ev.at)}] ${ev.event}${ev.detail ? ` ${ev.detail}` : ''}`);
@@ -200,8 +268,9 @@ let installed = false;
 export function installGlobalDiagnostics(target: Window | undefined = typeof window === 'undefined' ? undefined : window): void {
   if (installed || !target) return;
   installed = true;
-  // 只读脱敏诊断直读入口（供测试工具直接读取内存日志，无需导航设置页）
+  // 只读脱敏诊断直读入口（供测试工具直接读取内存日志与单调计数器，无需导航设置页）
   (target as unknown as Record<string, unknown>).__qingguReadDiagnostics = () => formatDiagnosticsAsync();
+  (target as unknown as Record<string, unknown>).__qingguReadTelemetry = () => getTelemetrySnapshot();
   target.addEventListener('error', (event) => {
     const err = (event as ErrorEvent).error;
     logDiag('error', 'window.error', {

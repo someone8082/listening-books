@@ -112,11 +112,19 @@ export interface NativeAudioStatsResult {
   sizeBytes: number;
 }
 
+export interface NativeIdleCacheHttpStats {
+  requests: number;
+  success: number;
+  failed: number;
+  retries: number;
+}
+
 export interface NativeIdleCacheDiagnostics {
   events: Array<{ at: number; event: string; detail?: string }>;
   state: NativeIdleCacheStateSnapshot | null;
   batteryOptimizationIgnored: boolean;
   notificationPermission: NotificationPermissionState;
+  httpStats?: NativeIdleCacheHttpStats;
 }
 
 export interface NativeIdleCacheBridge {

@@ -7,7 +7,7 @@
 
 import type { AudioCacheEntry, AudioMimeType } from '../types/models';
 import { openDb } from '../storage/db';
-import { logDiag } from './diagnostics';
+import { bumpTelemetry, logDiag } from './diagnostics';
 import {
   clearNativeBookAudioCache,
   deleteNativeCachedAudio,
@@ -152,6 +152,7 @@ export async function getCachedAudioWithSource(key: string): Promise<CachedAudio
     const idb = await readIndexedDbAudio(key);
     if (idb) {
       if (await isValidAudioBlob(idb.blob, idb.mimeType)) {
+        bumpTelemetry('idbCacheHits');
         logDiag('info', 'player.cache.hit', {
           source: 'indexeddb',
           cacheKey: short,
@@ -179,6 +180,7 @@ export async function getCachedAudioWithSource(key: string): Promise<CachedAudio
     const native = await readNativeCachedAudioEntry(key);
     if (native) {
       if (await isValidAudioBlob(native.blob, native.mimeType)) {
+        bumpTelemetry('nativeCacheHits');
         logDiag('info', 'player.cache.hit', {
           source: 'native',
           cacheKey: short,
@@ -202,6 +204,8 @@ export async function getCachedAudioWithSource(key: string): Promise<CachedAudio
       errorKind: error instanceof Error ? error.name : 'read_error',
     });
   }
+  bumpTelemetry('cacheMisses');
+  logDiag('info', 'player.cache.miss', { cacheKey: short });
   return undefined;
 }
 

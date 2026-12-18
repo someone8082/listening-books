@@ -397,15 +397,20 @@ public final class IdleCacheWorker extends Worker {
                 return SegmentOutcome.success();
             }
             HttpResult http;
+            IdleCacheDiagnostics.recordHttpCounter(appContext, "requests");
+            IdleCacheDiagnostics.record(appContext, "native.http.request", "mode=" + task.mode);
             try {
                 http = executePost(endpoint, authHeader, selected.apiKey, payloadBytes);
             } catch (SocketTimeoutException e) {
+                IdleCacheDiagnostics.recordHttpCounter(appContext, "failed");
+                IdleCacheDiagnostics.record(appContext, "native.http.error", "timeout");
                 LAST_ENDED_BY_KEY_MODE.put(selected.slotKey, System.currentTimeMillis());
                 if (shouldAbort(store)) {
                     return SegmentOutcome.aborted();
                 }
                 transientAttempts += 1;
                 if (transientAttempts <= MAX_TRANSIENT_RETRIES) {
+                    IdleCacheDiagnostics.recordHttpCounter(appContext, "retries");
                     if (!sleepInterruptibly(store, transientAttempts * 3000L)) {
                         return SegmentOutcome.aborted();
                     }
@@ -413,12 +418,15 @@ public final class IdleCacheWorker extends Worker {
                 }
                 return SegmentOutcome.retryLater("连接小米 MiMo 超时（已保留队列与已写音频，恢复后只补缺段）。");
             } catch (IOException e) {
+                IdleCacheDiagnostics.recordHttpCounter(appContext, "failed");
+                IdleCacheDiagnostics.record(appContext, "native.http.error", "io_error");
                 LAST_ENDED_BY_KEY_MODE.put(selected.slotKey, System.currentTimeMillis());
                 if (shouldAbort(store)) {
                     return SegmentOutcome.aborted();
                 }
                 transientAttempts += 1;
                 if (transientAttempts <= MAX_TRANSIENT_RETRIES) {
+                    IdleCacheDiagnostics.recordHttpCounter(appContext, "retries");
                     if (!sleepInterruptibly(store, transientAttempts * 3000L)) {
                         return SegmentOutcome.aborted();
                     }
@@ -428,6 +436,12 @@ public final class IdleCacheWorker extends Worker {
             }
 
             LAST_ENDED_BY_KEY_MODE.put(selected.slotKey, System.currentTimeMillis());
+            IdleCacheDiagnostics.record(appContext, "native.http.response", "status=" + http.status);
+            if (http.status == 200) {
+                IdleCacheDiagnostics.recordHttpCounter(appContext, "success");
+            } else {
+                IdleCacheDiagnostics.recordHttpCounter(appContext, "failed");
+            }
 
             if (http.status == 200) {
                 if (store.isManualStopped()) {
