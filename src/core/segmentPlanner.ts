@@ -150,19 +150,24 @@ export interface SegmentSkipPlan {
   kind: SegmentSkipKind;
   /** kind === 'seek'：当前段内目标播放秒数 */
   seekSec: number;
-  /** 跨段 / 到末段时：目标行下标（跨段为下一段首句 / 上一段末句） */
+  /** 目标段下标 */
+  targetSegmentIndex: number;
+  /** 跨段 / 到末段时：目标行下标 */
   targetLineIndex: number;
-  /** kind === 'next-segment'：溢出到下一段的起播秒数 */
+  /** 跨段后落在目标段内的起播秒数（支持正向与反向精确落点） */
   offsetSec: number;
+  /** 跨越的段数 */
+  crossedSegments: number;
 }
 
 /**
- * 合并段内的秒级快进 / 快退落点计算（纯函数）。
+ * 合并段内的秒级快进 / 快退落点计算（纯函数，支持多段已知时长精确跳转）。
  *
- * 按「段边界」而非「单句」结算，避免把整段时长误当成单句时长导致的跳错/倒退：
  * - 段内：[0, duration) 原地 seek
- * - 前越（pos+delta ≥ duration）：跨到下一段起点（末段则到段末）
- * - 后越（pos+delta < 0）：跨回上一段末句（首段则回到段首 0s）
+ * - 正向跨段（pos+delta >= duration）：沿 segmentDurations 向后累加，精准落到目标段与段内秒数；
+ *   遇未知时长段（null/undefined）按规格降级落到该段段首 0s，绝不为算时长发起额外云端请求
+ * - 反向跨段（pos+delta < 0）：沿 segmentDurations 向前扣减，精准落到目标段与段内秒数；
+ *   遇未知时长段降级落到上一段段首 0s
  */
 export function resolveSegmentSkip(input: {
   segments: readonly LineSegment[];
@@ -170,38 +175,156 @@ export function resolveSegmentSkip(input: {
   positionSec: number;
   deltaSec: number;
   durationSec: number;
+  /** 可选各段已知时长数组（与 segments 等长，未知项为 null/undefined） */
+  segmentDurations?: ReadonlyArray<number | null | undefined>;
+  maxCrossSegments?: number;
 }): SegmentSkipPlan {
-  const { segments, durationSec } = input;
+  const { segments, durationSec, segmentDurations } = input;
+  const maxCross = Math.max(1, input.maxCrossSegments ?? 8);
   const pos = Math.max(0, input.positionSec);
   const idx = Math.min(Math.max(0, input.segmentIndex), Math.max(0, segments.length - 1));
   const current = segments[idx];
 
-  if (!current || !Number.isFinite(input.deltaSec) || input.deltaSec === 0 || durationSec <= 0) {
-    return { kind: 'seek', seekSec: pos, targetLineIndex: current?.startIndex ?? 0, offsetSec: 0 };
+  const durationAt = (segIdx: number): number | null => {
+    const provided = segmentDurations?.[segIdx];
+    if (typeof provided === 'number' && Number.isFinite(provided) && provided > 0) return provided;
+    if (segIdx === idx && Number.isFinite(durationSec) && durationSec > 0) return durationSec;
+    return null;
+  };
+
+  const curDur = durationAt(idx);
+  if (!current || !Number.isFinite(input.deltaSec) || input.deltaSec === 0 || curDur == null) {
+    return {
+      kind: 'seek',
+      seekSec: pos,
+      targetSegmentIndex: idx,
+      targetLineIndex: current?.startIndex ?? 0,
+      offsetSec: 0,
+      crossedSegments: 0,
+    };
   }
 
   const target = pos + input.deltaSec;
 
-  if (target >= 0 && target < durationSec) {
-    return { kind: 'seek', seekSec: target, targetLineIndex: current.startIndex, offsetSec: 0 };
+  if (target >= 0 && target < curDur) {
+    const lineIdx = lineAtRatio(current, curDur > 0 ? target / curDur : 0);
+    return {
+      kind: 'seek',
+      seekSec: target,
+      targetSegmentIndex: idx,
+      targetLineIndex: lineIdx,
+      offsetSec: target,
+      crossedSegments: 0,
+    };
   }
 
-  if (target >= durationSec) {
-    const overflow = target - durationSec;
-    if (idx + 1 < segments.length) {
+  if (target >= curDur) {
+    let overflow = target - curDur;
+    let cursor = idx;
+    let crossed = 0;
+    while (crossed < maxCross) {
+      if (cursor + 1 >= segments.length) {
+        const lastSeg = segments[cursor];
+        const lastDur = durationAt(cursor) ?? curDur;
+        return {
+          kind: 'end',
+          seekSec: lastDur,
+          targetSegmentIndex: cursor,
+          targetLineIndex: lastSeg.endIndex,
+          offsetSec: lastDur,
+          crossedSegments: crossed,
+        };
+      }
+      cursor += 1;
+      crossed += 1;
+      const seg = segments[cursor];
+      const nextDur = durationAt(cursor);
+      if (nextDur == null) {
+        // 下一段时长未知：落到该段起点并携带剩余溢出秒数（不触发额外云端合成，由起播后自然裁剪定位）
+        return {
+          kind: 'next-segment',
+          seekSec: 0,
+          targetSegmentIndex: cursor,
+          targetLineIndex: seg.startIndex,
+          offsetSec: overflow,
+          crossedSegments: crossed,
+        };
+      }
+      if (overflow < nextDur) {
+        const lineIdx = lineAtRatio(seg, nextDur > 0 ? overflow / nextDur : 0);
+        return {
+          kind: 'next-segment',
+          seekSec: 0,
+          targetSegmentIndex: cursor,
+          targetLineIndex: lineIdx,
+          offsetSec: overflow,
+          crossedSegments: crossed,
+        };
+      }
+      overflow -= nextDur;
+    }
+    const seg = segments[cursor];
+    return {
+      kind: 'next-segment',
+      seekSec: 0,
+      targetSegmentIndex: cursor,
+      targetLineIndex: seg.startIndex,
+      offsetSec: 0,
+      crossedSegments: crossed,
+    };
+  }
+
+  // target < 0：反向跨段
+  let underflow = -target;
+  let cursor = idx;
+  let crossed = 0;
+  while (crossed < maxCross) {
+    if (cursor <= 0) {
       return {
-        kind: 'next-segment',
+        kind: 'seek',
         seekSec: 0,
-        targetLineIndex: segments[idx + 1].startIndex,
-        offsetSec: overflow,
+        targetSegmentIndex: 0,
+        targetLineIndex: segments[0].startIndex,
+        offsetSec: 0,
+        crossedSegments: crossed,
       };
     }
-    return { kind: 'end', seekSec: durationSec, targetLineIndex: current.endIndex, offsetSec: 0 };
+    cursor -= 1;
+    crossed += 1;
+    const seg = segments[cursor];
+    const prevDur = durationAt(cursor);
+    if (prevDur == null) {
+      // 上一段时长未知：安全降级到上一段末句（offsetSec = 0）
+      return {
+        kind: 'prev-segment',
+        seekSec: 0,
+        targetSegmentIndex: cursor,
+        targetLineIndex: seg.endIndex,
+        offsetSec: 0,
+        crossedSegments: crossed,
+      };
+    }
+    if (underflow <= prevDur) {
+      const landing = Math.max(0, prevDur - underflow);
+      const lineIdx = lineAtRatio(seg, prevDur > 0 ? landing / prevDur : 0);
+      return {
+        kind: 'prev-segment',
+        seekSec: 0,
+        targetSegmentIndex: cursor,
+        targetLineIndex: lineIdx,
+        offsetSec: landing,
+        crossedSegments: crossed,
+      };
+    }
+    underflow -= prevDur;
   }
-
-  // target < 0
-  if (idx > 0) {
-    return { kind: 'prev-segment', seekSec: 0, targetLineIndex: segments[idx - 1].endIndex, offsetSec: 0 };
-  }
-  return { kind: 'seek', seekSec: 0, targetLineIndex: current.startIndex, offsetSec: 0 };
+  const seg = segments[cursor];
+  return {
+    kind: 'prev-segment',
+    seekSec: 0,
+    targetSegmentIndex: cursor,
+    targetLineIndex: seg.startIndex,
+    offsetSec: 0,
+    crossedSegments: crossed,
+  };
 }

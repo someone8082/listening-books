@@ -694,15 +694,38 @@ export function PlayerPage({ onNavigate }: PlayerPageProps) {
           <div
             class={`progress${hasAudioProgress ? ' progress--seek' : ''}`}
             role="slider"
+            tabIndex={hasAudioProgress ? 0 : -1}
             aria-label="句内播放进度"
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(barPercent)}
-            onClick={(event) => {
+            onPointerDown={(event) => {
               if (!hasAudioProgress) return;
+              const el = event.currentTarget;
+              const rect = el.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              try {
+                el.setPointerCapture(event.pointerId);
+              } catch {
+                // ignore
+              }
+              seekWithinLine((event.clientX - rect.left) / rect.width);
+            }}
+            onPointerMove={(event) => {
+              if (!hasAudioProgress || (event.buttons & 1) === 0) return;
               const rect = event.currentTarget.getBoundingClientRect();
               if (rect.width <= 0) return;
               seekWithinLine((event.clientX - rect.left) / rect.width);
+            }}
+            onKeyDown={(event) => {
+              if (!hasAudioProgress) return;
+              if (event.key === 'ArrowLeft') {
+                event.preventDefault();
+                handleSkip(-snapshot.seekStepSec);
+              } else if (event.key === 'ArrowRight') {
+                event.preventDefault();
+                handleSkip(snapshot.seekStepSec);
+              }
             }}
           >
             <span class="progress__fill" style={{ width: `${barPercent}%` }} />

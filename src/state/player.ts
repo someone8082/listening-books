@@ -38,6 +38,7 @@ import {
 } from '../core/audioCache';
 import { describeError, logDiag } from '../core/diagnostics';
 import { validateAudioBlobPlayable } from '../core/audioBackend';
+import { synthesizeCustomTts } from '../core/customTts';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
 import { deleteNativeCachedAudioStrict, getNativeIdleCacheBridge } from '../core/nativeIdleCache';
 import {
@@ -207,7 +208,25 @@ let audioLineActive = false;
 /** 「改用离线音色继续」：该模型冷却未清除前持续用系统离线 TTS 连读，冷却归零后自动切回原音色 */
 let systemFallback = false;
 /** 当前正在播放的合并段上下文（供 skipBy 按段边界精确结算） */
-let activePlayback: { segments: LineSegment[]; segmentIndex: number } | null = null;
+let activePlayback: { segments: LineSegment[]; segmentIndex: number; plans: VoicePlan[] } | null = null;
+/** 已知各段音频时长（秒），仅由已播放/已缓存元数据填充，绝不为算时长额外发起云端请求 */
+const knownSegmentDurations = new Map<string, number>();
+/** 暂停态跨段/句内跳转后的目标起播秒数（下次 play() 时消费） */
+let pausedSeekOffsetSec = 0;
+/** 已朗读过章节标题的 chapterId，避免同章内反复朗读标题 */
+let spokenTitleChapterId = '';
+
+export function recordKnownSegmentDuration(key: string, durationSec: number): void {
+  if (key && Number.isFinite(durationSec) && durationSec > 0) {
+    knownSegmentDurations.set(key, durationSec);
+  }
+}
+
+export function clearKnownSegmentDurationsForTest(): void {
+  knownSegmentDurations.clear();
+  pausedSeekOffsetSec = 0;
+  spokenTitleChapterId = '';
+}
 
 /** Cache-key write generations prevent older normal work from overwriting forced corrections. */
 const cacheWriteEpoch = new Map<string, number>();
@@ -329,6 +348,10 @@ export function engineToMode(engine: TtsEngine): MimoMode | null {
   return null;
 }
 
+export function isOnlineAudioEngine(engine: TtsEngine): boolean {
+  return engineToMode(engine) !== null || engine === 'custom_tts';
+}
+
 interface SynthesizeOptions {
   priority?: 'realtime' | 'batch' | 'preview' | 'prefetch';
   settings?: MimoSettings;
@@ -346,6 +369,12 @@ function synthesizeLine(
   signal: AbortSignal,
   options: SynthesizeOptions = {},
 ): Promise<SynthResult> {
+  if (plan.engine === 'custom_tts') {
+    return synthesizeCustomTts(
+      { text: line.text, voice: plan.presetVoice, signal },
+      loadSettings().customTts,
+    ).then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
+  }
   const mode = engineToMode(plan.engine);
   if (!mode) return Promise.reject(new Error('当前音色不支持在线合成'));
 
@@ -387,6 +416,12 @@ function synthesizeSegmentText(
   signal: AbortSignal,
   options: SynthesizeOptions = {},
 ): Promise<SynthResult> {
+  if (plan.engine === 'custom_tts') {
+    return synthesizeCustomTts(
+      { text, voice: plan.presetVoice, signal },
+      loadSettings().customTts,
+    ).then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
+  }
   const mode = engineToMode(plan.engine);
   if (!mode) return Promise.reject(new Error('当前音色不支持在线合成'));
 
@@ -605,7 +640,7 @@ export function planChapterSegments(
   const keyOf = (line: ScriptLine, i: number): string => {
     const plan = plans[i];
     if (line.skip) return ''; // 跳过行不参与合并
-    if (!engineToMode(plan.engine)) return ''; // 离线音色不合并
+    if (!isOnlineAudioEngine(plan.engine)) return ''; // 离线音色不合并
     return `${plan.engine}|${plan.voiceKey}|${plan.styleKey}`;
   };
   const segments = coalesceLines(lines, keyOf, { maxChars: SEGMENT_MAX_CHARS });
@@ -686,6 +721,7 @@ async function playSegmentWithAudio(
   const progressTimer = setInterval(() => {
     const position = audioBackend.positionSec;
     const duration = audioBackend.durationSec;
+    if (duration > 0) recordKnownSegmentDuration(key, duration);
     if (initialSeekPending) {
       if (position > 0) initialSeekPending = false;
     } else if (multi && duration > 0) {
@@ -842,7 +878,7 @@ function schedulePrefetch(fromLineIndex: number): void {
     for (let s = startSeg; s < segments.length && added < prefetchCount; s += 1) {
       const segment = segments[s];
       const plan = plans[segment.startIndex];
-      if (!engineToMode(plan.engine)) continue;
+      if (!isOnlineAudioEngine(plan.engine)) continue;
       // 克隆每次请求都要重传参考音频，后台最多预取 1 段，避免突发打穿限流
       if (plan.engine === 'mimo_clone') {
         if (cloneAdded >= 1) continue;
@@ -894,6 +930,48 @@ function schedulePrefetch(fromLineIndex: number): void {
   }
 }
 
+export interface ChapterExportabilityReport {
+  exportableLines: number;
+  offlineLines: number;
+  offlineCharacters: Array<{ speakerId: string; name: string; count: number }>;
+}
+
+/** 导出前预检：提前列出使用系统离线音色（不可导出）的角色与句数，避免先消耗在线额度 */
+export function inspectChapterExportability(
+  chapter: Chapter,
+  speakerNameLookup?: (speakerId: string) => string,
+): ChapterExportabilityReport {
+  let exportableLines = 0;
+  let offlineLines = 0;
+  const offlineMap = new Map<string, { speakerId: string; name: string; count: number }>();
+
+  for (const line of chapter.lines) {
+    if (line.skip || !line.text.trim()) continue;
+    const plan = voiceResolver(line);
+    if (isOnlineAudioEngine(plan.engine)) {
+      exportableLines += 1;
+    } else {
+      offlineLines += 1;
+      const spId = line.speakerId || 'narrator';
+      const existing = offlineMap.get(spId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const label =
+          speakerNameLookup?.(spId) ??
+          (spId === 'narrator' || spId === 'unknown' || spId.endsWith(':narrator') ? '旁白' : spId);
+        offlineMap.set(spId, { speakerId: spId, name: label, count: 1 });
+      }
+    }
+  }
+
+  return {
+    exportableLines,
+    offlineLines,
+    offlineCharacters: [...offlineMap.values()].sort((a, b) => b.count - a.count),
+  };
+}
+
 /** 导出用：把章节按段规划（与播放一致的合并规则） */
 export function planChapterExportSegments(chapter: Chapter): LineSegment[] {
   return planChapterSegments(chapter.lines).segments;
@@ -906,9 +984,8 @@ export async function synthesizeSegmentAudio(
   onRateLimitCooldown?: (waitSec: number, attempt: number) => void,
 ): Promise<{ bytes: Uint8Array; mimeType: 'audio/mpeg' | 'audio/wav'; cached: boolean }> {
   const plan = voiceResolver(segment.lines[0]);
-  const mode = engineToMode(plan.engine);
-  if (!mode) {
-    throw new Error('当前离线音色无法导出音频，请先为角色绑定 MiMo 克隆 / 预置音色');
+  if (!isOnlineAudioEngine(plan.engine)) {
+    throw new Error('当前离线音色无法导出音频，请先为角色绑定 MiMo 或自定义 TTS 音色');
   }
   const result = await cacheSegmentAudio(plan, segment, signal, { onRateLimitCooldown });
   if (!result.cached) return { ...result.audio, cached: false };
@@ -981,8 +1058,7 @@ export async function forceSynthesizeLineAudio(
   cacheUpdated: boolean;
 }> {
   const plan = voiceResolver(line);
-  const mode = engineToMode(plan.engine);
-  if (!mode) throw new Error('当前离线音色无法强制合成音频');
+  if (!isOnlineAudioEngine(plan.engine)) throw new Error('当前离线音色无法强制合成音频');
 
   const key = cacheKeyFor(plan, line);
   const cacheMode = options.cacheMode ?? 'preview';
@@ -1073,8 +1149,49 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
   if (systemFallback && (mode === null || mimoTtsClient.getCooldownRemainingSec(mode) <= 0)) {
     systemFallback = false;
   }
-  const useAudio = mode !== null && !systemFallback;
+  const useAudio = isOnlineAudioEngine(plan.engine) && !systemFallback;
   const skipLine = line.skip === true;
+
+  // M2-1 可选章节标题朗读：仅在章首第 0 句起播时由旁白独立朗读标题，不修改原书行号与 AI 断点
+  const shouldReadTitle =
+    Boolean(loadSettings().playback.readChapterTitle) &&
+    snapshot.lineIndex === 0 &&
+    startAtSec === 0 &&
+    Boolean(snapshot.chapterTitle.trim()) &&
+    spokenTitleChapterId !== snapshot.chapterId;
+  if (shouldReadTitle) {
+    spokenTitleChapterId = snapshot.chapterId;
+    const titleLine: ScriptLine = {
+      id: `${snapshot.chapterId}:__title__`,
+      index: -1,
+      text: snapshot.chapterTitle.trim(),
+      isDialogue: false,
+      speakerId: 'narrator',
+    };
+    const titlePlan = voiceResolver(titleLine);
+    try {
+      if (isOnlineAudioEngine(titlePlan.engine) && !systemFallback) {
+        const titleSeg: LineSegment = {
+          startIndex: 0,
+          endIndex: 0,
+          lines: [titleLine],
+          text: titleLine.text,
+          charCounts: [titleLine.text.length],
+          totalChars: titleLine.text.length,
+        };
+        await playSegmentWithAudio(titlePlan, titleSeg, 0, 0, aborter);
+      } else {
+        await ttsManager.speak(
+          { text: titleLine.text, engine: 'system_tts', rate: snapshot.rate },
+          aborter.signal,
+        );
+      }
+    } catch {
+      // 标题朗读异常不阻断正文播放
+      if (myGeneration !== generation || aborter.signal.aborted) return;
+    }
+    if (myGeneration !== generation || aborter.signal.aborted) return;
+  }
 
   try {
     if (skipLine) {
@@ -1084,7 +1201,7 @@ async function speakCurrentLine(startAtSec = 0): Promise<void> {
     } else if (useAudio) {
       // 合成等待期也属于「本条正在用音频链路」：此时改倍速不应重启本句
       audioLineActive = true;
-      activePlayback = segments.length > 0 ? { segments, segmentIndex: segIdx } : null;
+      activePlayback = segments.length > 0 ? { segments, segmentIndex: segIdx, plans } : null;
       await playSegmentWithAudio(plan, segment, snapshot.lineIndex, startAtSec, aborter);
     } else {
       audioLineActive = false;
@@ -1190,6 +1307,10 @@ export function loadChapter(
   bumpGeneration();
   cancelPrefetches();
   audioLineActive = false;
+  pausedSeekOffsetSec = 0;
+  if (playerEngine.getSnapshot().chapterId !== chapter.id) {
+    spokenTitleChapterId = '';
+  }
   playerEngine.loadChapter(chapter, startLineIndex);
   if (playerEngine.getSnapshot().sleepTimer.mode === 'duration') ensureTicker();
 }
@@ -1208,9 +1329,14 @@ export function play(): void {
   if (snapshot.lines.length === 0) return;
   if (snapshot.status === 'playing') return;
 
-  if (snapshot.status === 'finished') playerEngine.goToLine(0);
+  if (snapshot.status === 'finished') {
+    playerEngine.goToLine(0);
+    pausedSeekOffsetSec = 0;
+  }
+  const startOffset = pausedSeekOffsetSec;
+  pausedSeekOffsetSec = 0;
   playerEngine.play();
-  void speakCurrentLine();
+  void speakCurrentLine(startOffset);
   void acquireWakeLock();
   ensureTicker();
 }
@@ -1280,31 +1406,56 @@ export function jumpToLine(index: number): void {
   if (wasPlaying) void speakCurrentLine();
 }
 
-/** 时间位移：音频模式走真·秒级定位，系统离线 TTS 降级为切句 */
+/** 时间位移：音频模式走真·秒级跨段精确跳转（含暂停态定位），系统离线 TTS 降级为切句 */
 export function skipBy(deltaSec: number, positionSec = 0): SkipResult {
   const snapshot = playerEngine.getSnapshot();
   const wasPlaying = snapshot.status === 'playing';
-  const duration = audioBackend.durationSec;
-  const canPrecise =
-    playerEngine.supportsPreciseSeek && audioBackend.available && duration > 0;
+  const livePlan = activePlayback ?? (() => {
+    const { segments, plans } = planChapterSegments();
+    const segIdx = segmentIndexOf(segments, snapshot.lineIndex);
+    return segIdx >= 0 ? { segments, segmentIndex: segIdx, plans } : null;
+  })();
 
-  // 合并段内的精确快进 / 快退：按段边界结算，避免把整段时长误当成单句时长而跳错/倒退
-  if (canPrecise && activePlayback && activePlayback.segments.length > 0) {
-    const { segments, segmentIndex } = activePlayback;
-    const position = audioBackend.positionSec || positionSec;
+  const activeSeg = livePlan ? livePlan.segments[livePlan.segmentIndex] : null;
+  const activeKey =
+    livePlan && activeSeg
+      ? computeSegmentCacheKey(livePlan.plans[activeSeg.startIndex], activeSeg)
+      : '';
+  const knownActiveDur = activeKey ? knownSegmentDurations.get(activeKey) ?? 0 : 0;
+  const duration = audioBackend.durationSec > 0 ? audioBackend.durationSec : knownActiveDur;
+  const canPrecise =
+    (playerEngine.supportsPreciseSeek || knownActiveDur > 0) &&
+    (audioBackend.available || (!wasPlaying && knownActiveDur > 0)) &&
+    duration > 0;
+
+  // 合并段内的精确快进 / 快退：传入所有已知段时长，支持多段正向/反向精确跨段定位
+  if (canPrecise && livePlan && livePlan.segments.length > 0) {
+    const { segments, segmentIndex, plans } = livePlan;
+    const segmentDurations = segments.map((s, i) => {
+      if (i === segmentIndex && duration > 0) return duration;
+      const k = computeSegmentCacheKey(plans[s.startIndex], s);
+      return knownSegmentDurations.get(k) ?? null;
+    });
+    const position = wasPlaying
+      ? audioBackend.positionSec || positionSec
+      : positionSec || pausedSeekOffsetSec || playbackProgress.get().positionSec;
     const plan = resolveSegmentSkip({
       segments,
       segmentIndex,
       positionSec: position,
       deltaSec,
       durationSec: duration,
+      segmentDurations,
     });
     const seg = segments[Math.min(segmentIndex, segments.length - 1)];
 
     if (plan.kind === 'seek') {
-      audioBackend.seek(plan.seekSec);
-      const ratio = duration > 0 ? plan.seekSec / duration : 0;
-      const lineIdx = lineAtRatio(seg, ratio);
+      if (wasPlaying && audioBackend.available) {
+        audioBackend.seek(plan.seekSec);
+      } else {
+        pausedSeekOffsetSec = plan.seekSec;
+      }
+      const lineIdx = plan.targetLineIndex;
       if (playerEngine.getSnapshot().lineIndex !== lineIdx) playerEngine.goToLine(lineIdx);
       const cur = playbackProgress.get();
       playbackProgress.set({ ...cur, positionSec: plan.seekSec, durationSec: duration });
@@ -1315,25 +1466,32 @@ export function skipBy(deltaSec: number, positionSec = 0): SkipResult {
     }
 
     if (plan.kind === 'end') {
-      // 末段末尾：跳到段末自然结束
-      audioBackend.seek(duration);
+      if (wasPlaying && audioBackend.available) audioBackend.seek(duration);
+      else pausedSeekOffsetSec = duration;
       return {
         plan: { lineIndex: seg.endIndex, offsetSec: duration, kind: 'forward-cross', crossedLines: 0 },
         degraded: false,
       };
     }
 
-    // next-segment / prev-segment：整段边界切换
+    // next-segment / prev-segment：精确落到目标段与目标秒数
     bumpGeneration();
     cancelPrefetches();
     playerEngine.goToLine(plan.targetLineIndex);
-    if (wasPlaying) void speakCurrentLine(plan.kind === 'next-segment' ? plan.offsetSec : 0);
+    const targetDur = segmentDurations[plan.targetSegmentIndex] ?? null;
+    const cur = playbackProgress.get();
+    playbackProgress.set({ ...cur, positionSec: plan.offsetSec, durationSec: targetDur });
+    if (wasPlaying) {
+      void speakCurrentLine(plan.offsetSec);
+    } else {
+      pausedSeekOffsetSec = plan.offsetSec;
+    }
     return {
       plan: {
         lineIndex: playerEngine.getSnapshot().lineIndex,
-        offsetSec: plan.kind === 'next-segment' ? plan.offsetSec : 0,
+        offsetSec: plan.offsetSec,
         kind: plan.kind === 'next-segment' ? 'forward-cross' : 'backward-cross',
-        crossedLines: 1,
+        crossedLines: plan.crossedSegments,
       },
       degraded: false,
     };

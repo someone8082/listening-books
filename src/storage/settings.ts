@@ -21,6 +21,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     keepAwake: true,
     floatingPill: true,
     forceSingleVoice: false,
+    readChapterTitle: false,
   },
   mimo: {
     apiKey: '',
@@ -214,11 +215,23 @@ function endpointOrigin(baseUrl: string): string | null {
  * 等用户为新端点重新填写。同主机改路径（如 /v1 → /v1beta）视为同一端点，保留。
  */
 function clearKeyWhenEndpointChanged(prev: AppSettings, next: AppSettings): AppSettings {
-  if (!next.llm.apiKey) return next;
-  const before = endpointOrigin(prev.llm.baseUrl);
-  const after = endpointOrigin(next.llm.baseUrl);
-  const sameEndpoint = before !== null && after !== null ? before === after : prev.llm.baseUrl.trim() === next.llm.baseUrl.trim();
-  return sameEndpoint ? next : { ...next, llm: { ...next.llm, apiKey: '' } };
+  let result = next;
+  if (result.llm.apiKey) {
+    const before = endpointOrigin(prev.llm.baseUrl);
+    const after = endpointOrigin(result.llm.baseUrl);
+    const sameLlm = before !== null && after !== null ? before === after : prev.llm.baseUrl.trim() === result.llm.baseUrl.trim();
+    if (!sameLlm) result = { ...result, llm: { ...result.llm, apiKey: '' } };
+  }
+  if (prev.customTts.baseUrl.trim() && result.customTts.apiKey) {
+    const before = endpointOrigin(prev.customTts.baseUrl);
+    const after = endpointOrigin(result.customTts.baseUrl);
+    const sameCustom =
+      before !== null && after !== null
+        ? before === after
+        : prev.customTts.baseUrl.trim() === result.customTts.baseUrl.trim();
+    if (!sameCustom) result = { ...result, customTts: { ...result.customTts, apiKey: '' } };
+  }
+  return result;
 }
 
 export function patchSettings(patch: DeepPartial<AppSettings>): AppSettings {

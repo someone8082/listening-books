@@ -168,6 +168,8 @@ export interface PlaybackSettings {
   floatingPill: boolean;
   /** 默认 false（优先多人有声书） */
   forceSingleVoice: boolean;
+  /** 可选：每章开播前由旁白朗读章节标题（不改动原书行号与 AI 断点） */
+  readChapterTitle?: boolean;
 }
 
 export interface MimoSettings {
