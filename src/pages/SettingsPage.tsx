@@ -8,8 +8,9 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
-import { getStoreStats, type StoreStat } from '../storage/db';
+import { getAudioCacheTotalBytes, getStoreStats, type StoreStat } from '../storage/db';
 import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
+import { customSpeechEndpoint, testCustomTtsConnection } from '../core/customTts';
 import { formatAppBuildLabel } from '../core/buildInfo';
 import { formatDiagnosticsAsync, getDiagnostics, logDiag } from '../core/diagnostics';
 import { shareTextFile } from '../core/nativeExport';
@@ -169,8 +170,11 @@ export function SettingsPage() {
 
   const [pendingDelete, setPendingDelete] = useState<ClonedVoice | null>(null);
   const [stats, setStats] = useState<StoreStat[]>([]);
+  const [audioCacheBytes, setAudioCacheBytes] = useState(0);
   const [llmTesting, setLlmTesting] = useState(false);
   const [llmTestMsg, setLlmTestMsg] = useState('');
+  const [customTtsTesting, setCustomTtsTesting] = useState(false);
+  const [customTtsTestMsg, setCustomTtsTestMsg] = useState('');
   const [backupIncludeKeys, setBackupIncludeKeys] = useState(false);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
@@ -222,6 +226,33 @@ export function SettingsPage() {
     updateAppSettings({ llm: { baseUrl: next } });
   };
 
+  const [customTtsBaseDraft, setCustomTtsBaseDraft] = useState(settings.customTts.baseUrl);
+  useEffect(() => {
+    setCustomTtsBaseDraft(settings.customTts.baseUrl);
+  }, [settings.customTts.baseUrl]);
+
+  const commitCustomTtsBaseUrl = (value: string): void => {
+    const next = value.trim();
+    if (next === settings.customTts.baseUrl) return;
+    updateAppSettings({ customTts: { baseUrl: next } });
+  };
+
+  const runTestCustomTts = async (): Promise<void> => {
+    if (customTtsTesting) return;
+    setCustomTtsTesting(true);
+    setCustomTtsTestMsg('');
+    try {
+      const res = await testCustomTtsConnection(settings.customTts);
+      setCustomTtsTestMsg(res.message);
+      showToast(res.message, res.ok ? 'success' : 'error');
+      if (res.ok && res.result) {
+        playBlobWithKey('custom_tts_test', res.result.blob);
+      }
+    } finally {
+      setCustomTtsTesting(false);
+    }
+  };
+
   /**
    * 上一次试听实际发出的请求参数，便于定位是参考音频问题还是提示词问题
    */
@@ -243,10 +274,12 @@ export function SettingsPage() {
 
   const loadStats = async (): Promise<void> => {
     try {
-      const [dbStats, nativeAudio] = await Promise.all([
+      const [dbStats, idbAudioBytes, nativeAudio] = await Promise.all([
         getStoreStats(),
+        getAudioCacheTotalBytes().catch(() => 0),
         getNativeAudioCacheStats(),
       ]);
+      setAudioCacheBytes(idbAudioBytes + nativeAudio.sizeBytes);
       setStats(
         dbStats.map((item) =>
           item.name === 'audioCache'
@@ -1232,6 +1265,103 @@ export function SettingsPage() {
           </div>
         </section>
 
+        {/* 2.5 自定义 OpenAI 兼容 TTS（M3） */}
+        <section class="settings-card" data-testid="custom-tts-section">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">自定义 OpenAI 兼容 TTS</h2>
+              <p class="settings-card__sub">
+                接入 OpenAI /audio/speech 兼容语音服务（独立凭据与独立缓存，不与 MiMo 混用）
+              </p>
+            </div>
+          </div>
+          <div class="field-stack">
+            <label class="switch-row">
+              <span>启用自定义 OpenAI 兼容 TTS</span>
+              <input
+                type="checkbox"
+                checked={settings.customTts.enabled}
+                onChange={(event) =>
+                  updateAppSettings({ customTts: { enabled: event.currentTarget.checked } })
+                }
+              />
+            </label>
+            <div class="field-grid">
+              <label class="field">
+                <span class="field__label">Base URL</span>
+                <input
+                  type="url"
+                  class="text-input"
+                  placeholder="https://api.openai.com/v1"
+                  value={customTtsBaseDraft}
+                  onInput={(event) => setCustomTtsBaseDraft(event.currentTarget.value)}
+                  onBlur={(event) => commitCustomTtsBaseUrl(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                  }}
+                />
+                <span class="field__hint">
+                  实际请求：
+                  {settings.customTts.baseUrl.trim()
+                    ? customSpeechEndpoint(settings.customTts.baseUrl)
+                    : '未填写'}
+                  （换源会自动清空下方 Key）
+                </span>
+              </label>
+              <label class="field">
+                <span class="field__label">API Key（仅存本机，不上传）</span>
+                <input
+                  type="password"
+                  class="text-input"
+                  autoComplete="off"
+                  placeholder="填写自定义 TTS API Key"
+                  value={settings.customTts.apiKey}
+                  onInput={(event) =>
+                    updateAppSettings({ customTts: { apiKey: event.currentTarget.value } })
+                  }
+                />
+              </label>
+            </div>
+            <div class="field-grid">
+              <label class="field">
+                <span class="field__label">模型名（model）</span>
+                <input
+                  type="text"
+                  class="text-input"
+                  placeholder="tts-1"
+                  value={settings.customTts.model}
+                  onInput={(event) =>
+                    updateAppSettings({ customTts: { model: event.currentTarget.value } })
+                  }
+                />
+              </label>
+              <label class="field">
+                <span class="field__label">默认音色（voice）</span>
+                <input
+                  type="text"
+                  class="text-input"
+                  placeholder="alloy"
+                  value={settings.customTts.voice}
+                  onInput={(event) =>
+                    updateAppSettings({ customTts: { voice: event.currentTarget.value } })
+                  }
+                />
+              </label>
+            </div>
+            <div class="input-with-btn">
+              <button
+                type="button"
+                class="btn btn--ghost btn--sm"
+                disabled={customTtsTesting}
+                onClick={() => void runTestCustomTts()}
+              >
+                {customTtsTesting ? '测试中…' : '测试连接并试听'}
+              </button>
+              {customTtsTestMsg ? <span class="field__hint">{customTtsTestMsg}</span> : null}
+            </div>
+          </div>
+        </section>
+
         {/* AI 解析与阅读模型（BYOK） */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -1420,6 +1550,19 @@ export function SettingsPage() {
                 }
               />
             </label>
+
+            <label class="switch-row">
+              <span>朗读章节标题（每章开播前以旁白播报标题）</span>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.playback.readChapterTitle)}
+                onChange={(event) =>
+                  updateAppSettings({
+                    playback: { readChapterTitle: event.currentTarget.checked },
+                  })
+                }
+              />
+            </label>
           </div>
         </section>
 
@@ -1439,7 +1582,19 @@ export function SettingsPage() {
                 <span class="stat-cell__label">{STORE_LABELS[item.name]}</span>
               </div>
             ))}
+            <div class="stat-cell">
+              <span class="stat-cell__num">{formatKb(audioCacheBytes)}</span>
+              <span class="stat-cell__label">音频缓存占用</span>
+            </div>
           </div>
+
+          {audioCacheBytes >= 100 * 1024 * 1024 ? (
+            <div class="cooldown-banner" role="status">
+              <span>
+                本地音频缓存已达 <strong>{formatKb(audioCacheBytes)}</strong>（超过 100 MB 建议阈值），可按需清理释放空间（不影响书架、角色与克隆音色）。
+              </span>
+            </div>
+          ) : null}
 
           <button
             type="button"

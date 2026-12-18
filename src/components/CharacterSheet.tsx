@@ -14,6 +14,7 @@ import {
   formatMimoPresetLabel,
   mimoTtsClient,
 } from '../core/mimoTts';
+import { isCustomTtsReady, synthesizeCustomTts } from '../core/customTts';
 import { ttsManager } from '../core/ttsManager';
 import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { deleteCharacterProfile, saveCharacterProfile, showToast, useAppStore } from '../state/store';
@@ -31,8 +32,11 @@ const ENGINE_OPTIONS: ReadonlyArray<{ id: TtsEngine; label: string }> = [
   { id: 'mimo_clone', label: '克隆音色' },
   { id: 'mimo_design', label: '文字捏声' },
   { id: 'mimo_preset', label: '预置音色' },
+  { id: 'custom_tts', label: '自定义' },
   { id: 'system_tts', label: '离线音色' },
 ];
+
+const CHARACTER_COLOR_INDICES: readonly number[] = [0, 1, 2, 3, 4, 5];
 
 const SCENE_CHOICES: ReadonlyArray<{ id: 'inherit' | CloneSceneMode; label: string }> = [
   { id: 'inherit', label: '跟随音色' },
@@ -51,6 +55,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
   const [presetVoice, setPresetVoice] = useState<string>('mimo_default');
   const [sceneMode, setSceneMode] = useState<'inherit' | CloneSceneMode>('inherit');
   const [description, setDescription] = useState('');
+  const [colorIndex, setColorIndex] = useState<number>(0);
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -68,6 +73,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
     setPresetVoice(character.presetVoice ?? settings.mimo.defaultPresetVoice);
     setSceneMode(character.sceneMode ?? 'inherit');
     setDescription(character.voiceDescription);
+    setColorIndex(character.colorIndex % 6);
     // 仅在切换到不同角色时重置表单
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, characterId]);
@@ -105,6 +111,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
         presetVoice,
         sceneMode: sceneMode === 'inherit' ? undefined : sceneMode,
         voiceDescription: description.trim(),
+        colorIndex,
         manualVoice: voiceChanged ? true : character.manualVoice,
         manualProfile: profileChanged ? true : character.manualProfile,
       });
@@ -131,6 +138,30 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
       } catch (error) {
         showToast(error instanceof Error ? error.message : '离线试听失败', 'error');
       } finally {
+        setPreviewing(false);
+      }
+      return;
+    }
+
+    // 自定义 OpenAI 兼容 TTS 试听
+    if (engine === 'custom_tts') {
+      if (!isCustomTtsReady(settings.customTts)) {
+        showToast('请先在设置中启用并填写自定义 OpenAI 兼容 TTS 配置', 'error');
+        return;
+      }
+      setPreviewing(true);
+      let handle: AudioPlaybackHandle | null = null;
+      try {
+        const result = await synthesizeCustomTts(
+          { text: '风轻轻吹过长街，灯影里传来熟悉的声音。' },
+          settings.customTts,
+        );
+        handle = playAudioBlob(result.blob);
+        await handle.finished.catch(() => undefined);
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '自定义 TTS 试听失败', 'error');
+      } finally {
+        handle?.stop();
         setPreviewing(false);
       }
       return;
@@ -239,6 +270,26 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
             </div>
           ) : null}
 
+          {!character.isNarrator ? (
+            <div class="field">
+              <span class="field__label">角色标识色（剧本与气泡着色）</span>
+              <div class="color-swatch-row" role="radiogroup" aria-label="角色标识色">
+                {CHARACTER_COLOR_INDICES.map((idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    role="radio"
+                    aria-checked={colorIndex === idx}
+                    aria-label={`配色 ${idx + 1}`}
+                    class={`color-swatch${colorIndex === idx ? ' is-active' : ''}`}
+                    style={{ background: `var(--speaker-${idx})` }}
+                    onClick={() => setColorIndex(idx)}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           <div class="field">
             <span class="field__label">配音引擎</span>
             <div class="segmented">
@@ -297,6 +348,17 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
                 </span>
               ) : null}
             </label>
+          ) : null}
+
+          {engine === 'custom_tts' ? (
+            <div class="engine-note">
+              <SoundWaveIcon size={15} />
+              <span>
+                {isCustomTtsReady(settings.customTts)
+                  ? `将使用自定义 TTS（${settings.customTts.model} · 音色 ${settings.customTts.voice}），独立缓存键存储。`
+                  : '尚未完成自定义 TTS 配置，请先前往「设置 → 自定义 OpenAI 兼容 TTS」启用并填写端点与 API Key。'}
+              </span>
+            </div>
           ) : null}
 
           <div class="field">

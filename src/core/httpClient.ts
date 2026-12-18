@@ -20,6 +20,8 @@ export interface HttpRequest {
   signal?: AbortSignal;
   /** 超时（毫秒），缺省 120s；用于避免原生请求悬挂占住串行队列 */
   timeoutMs?: number;
+  /** 响应类型：text（默认 JSON/文本）或 binary（OpenAI 兼容 /audio/speech 二进制音频流） */
+  responseType?: 'text' | 'binary';
 }
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 120_000;
@@ -79,6 +81,8 @@ export interface HttpResponse {
   status: number;
   headers: Record<string, string>;
   text: string;
+  /** responseType === 'binary' 时返回原始字节 */
+  bytes?: Uint8Array;
 }
 
 export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>;
@@ -89,7 +93,7 @@ interface CapacitorHttpPluginLike {
     method: string;
     headers?: Record<string, string>;
     data?: unknown;
-    responseType?: 'text' | 'json';
+    responseType?: 'text' | 'json' | 'blob';
     connectTimeout?: number;
     readTimeout?: number;
   }): Promise<{
@@ -356,7 +360,7 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
       method: req.method ?? 'POST',
       headers: req.headers,
       data,
-      responseType: 'text',
+      responseType: req.responseType === 'binary' ? 'blob' : 'text',
       connectTimeout,
       readTimeout: timeoutMs,
     });
@@ -372,16 +376,27 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
   if (req.signal?.aborted) {
     throw new DOMException('请求已取消', 'AbortError');
   }
+  const normalizedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(response.headers ?? {})) {
+    normalizedHeaders[k.toLowerCase()] = String(v);
+  }
+  if (req.responseType === 'binary' && typeof response.data === 'string' && response.status === 200) {
+    try {
+      const b64 = response.data.replace(/^data:[^;]+;base64,/, '');
+      const raw = atob(b64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+      return { status: response.status, headers: normalizedHeaders, text: '', bytes };
+    } catch {
+      // 回退文本
+    }
+  }
   const text =
     typeof response.data === 'string'
       ? response.data
       : response.data == null
         ? ''
         : JSON.stringify(response.data);
-  const normalizedHeaders: Record<string, string> = {};
-  for (const [k, v] of Object.entries(response.headers ?? {})) {
-    normalizedHeaders[k.toLowerCase()] = String(v);
-  }
   return { status: response.status, headers: normalizedHeaders, text };
 }
 
@@ -406,6 +421,18 @@ export const defaultHttpTransport: HttpTransport = async (req: HttpRequest): Pro
     body: method === 'GET' ? undefined : req.body,
     signal: req.signal,
   });
+
+  if (req.responseType === 'binary') {
+    const buf = await response.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const text = response.status === 200 ? '' : new TextDecoder('utf-8').decode(bytes);
+    return {
+      status: response.status,
+      headers: headersToRecord(response.headers),
+      text,
+      bytes,
+    };
+  }
 
   const text = await response.text();
   return {

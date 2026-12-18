@@ -18,6 +18,7 @@ import type {
   TtsEngine,
 } from '../types/models';
 import { NARRATOR_ID, UNKNOWN_SPEAKER_ID } from '../types/models';
+import { isCustomTtsReady } from './customTts';
 
 export interface ResolvedVoice {
   engine: TtsEngine;
@@ -260,7 +261,7 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
 
   const character = findSpeakerCharacter(characters, line.speakerId);
   const sceneMode = character?.sceneMode;
-  const roleStyle = character?.voiceDescription.trim() || undefined;
+  const roleStyle = character?.voiceDescription?.trim() || undefined;
 
   // 未绑定任何角色（角色表为空）时走旁白设置，再回退预置或系统音色
   if (!character) {
@@ -290,6 +291,36 @@ export function resolveVoiceForLine(input: ResolveVoiceInput): ResolvedVoice {
       };
     }
     return systemVoice(book.id, 'fallback');
+  }
+
+  // 自定义 OpenAI 兼容 TTS（独立凭据与缓存键，不依赖 MiMo Key）
+  if (character.engine === 'custom_tts') {
+    if (!isCustomTtsReady(settings.customTts)) {
+      return systemVoice(book.id, 'custom-tts-not-ready');
+    }
+    const voice = settings.customTts.voice.trim();
+    const model = settings.customTts.model.trim();
+    const endpoint = normalizeEndpoint(settings.customTts.baseUrl);
+    return {
+      engine: 'custom_tts',
+      bookId: book.id,
+      presetVoice: voice,
+      roleStyle,
+      directingHint,
+      voiceKey: `custom:${voice}`,
+      styleKey: [
+        'custom_tts',
+        endpoint,
+        model,
+        voice,
+        line.styleTag ?? '',
+        line.inlineTag ?? '',
+        line.directingHint ?? '',
+        line.audioVersion ? `v=${line.audioVersion}` : '',
+      ]
+        .filter(Boolean)
+        .join('|'),
+    };
   }
 
   // 没填 Key 时所有 MiMo 引擎都回退离线音色，而不是播放时报错暂停

@@ -37,9 +37,11 @@ import {
   cacheSegmentAudio,
   computeSegmentCacheKey,
   engineToMode,
+  isOnlineAudioEngine,
   planChapterSegments,
   playerEngine,
 } from './player';
+import { isCustomTtsReady } from '../core/customTts';
 import { createStore } from './signal';
 import { listChapters } from '../storage/db';
 import { bytesToBase64 } from '../core/voiceRecorder';
@@ -129,6 +131,7 @@ export interface IdleCacheChapterAnalysis {
   dialogueLineCount: number;
   totalLines: number;
   cacheableLines: number;
+  customTtsLines: number;
   offlineLines: number;
   offlineNarratorLines: number;
   offlineDialogueLines: number;
@@ -249,6 +252,12 @@ function describeNarratorVoice(
   if (samplePlan.engine === 'mimo_design') {
     return { engine: 'mimo_design', label: 'MiMo 文字捏声' };
   }
+  if (samplePlan.engine === 'custom_tts') {
+    return {
+      engine: 'custom_tts',
+      label: `自定义 TTS · ${settings.customTts.voice || settings.customTts.model || 'OpenAI 兼容'}`,
+    };
+  }
   return { engine: 'system_tts', label: '系统离线语音（无法缓存为音频文件）' };
 }
 
@@ -260,6 +269,7 @@ export function analyzeIdleCacheChapters(input: IdleCacheInput): IdleCacheChapte
   let dialogueLineCount = 0;
   let totalLines = 0;
   let cacheableLines = 0;
+  let customTtsLines = 0;
   let offlineLines = 0;
   let offlineNarratorLines = 0;
   let offlineDialogueLines = 0;
@@ -274,8 +284,9 @@ export function analyzeIdleCacheChapters(input: IdleCacheInput): IdleCacheChapte
       else dialogueLineCount += 1;
 
       const plan = resolveVoiceForLine({ ...input, line });
-      if (engineToMode(plan.engine)) {
+      if (isOnlineAudioEngine(plan.engine)) {
         cacheableLines += 1;
+        if (plan.engine === 'custom_tts') customTtsLines += 1;
       } else {
         offlineLines += 1;
         if (isNarratorLine) offlineNarratorLines += 1;
@@ -292,6 +303,7 @@ export function analyzeIdleCacheChapters(input: IdleCacheInput): IdleCacheChapte
     dialogueLineCount,
     totalLines,
     cacheableLines,
+    customTtsLines,
     offlineLines,
     offlineNarratorLines,
     offlineDialogueLines,
@@ -700,7 +712,7 @@ function buildChapterEntry(
     if (line.skip) continue;
     totalLines += 1;
     const plan = resolveVoiceForLine({ ...ctx, line });
-    if (engineToMode(plan.engine)) cacheableLines += 1;
+    if (isOnlineAudioEngine(plan.engine)) cacheableLines += 1;
     else offlineLines += 1;
   }
   return {
@@ -920,7 +932,7 @@ function launchRunner(current: ActiveSession): void {
           }),
         );
         const cacheableSegments = segments.filter(
-          (segment) => !segment.lines[0]?.skip && Boolean(engineToMode(plans[segment.startIndex].engine)),
+          (segment) => !segment.lines[0]?.skip && isOnlineAudioEngine(plans[segment.startIndex].engine),
         );
         current.segmentCount = cacheableSegments.length;
         publishSession(current, 'running', cacheableSegments.length > 0 ? 'synthesizing' : 'queued');
@@ -930,7 +942,7 @@ function launchRunner(current: ActiveSession): void {
           signal.throwIfAborted();
           if (segment.lines[0]?.skip) continue;
           const plan = plans[segment.startIndex];
-          if (!engineToMode(plan.engine)) {
+          if (!isOnlineAudioEngine(plan.engine)) {
             // 离线句不计入 ready，但实时 publish 让用户看到章节仍在推进
             publishSession(current, 'running', 'synthesizing');
             continue;
@@ -1056,8 +1068,10 @@ export interface AppendResult {
  * - 若没有活动队列，新建队列并开始串行合成
  */
 export function startIdleCache(input: IdleCacheInput): AppendResult {
-  if (!parseApiKeys(input.settings.mimo.apiKey).length) {
-    throw new Error('请先在设置中填写 MiMo API Key');
+  const hasMimoKey = parseApiKeys(input.settings.mimo.apiKey).length > 0;
+  const hasCustom = isCustomTtsReady(input.settings.customTts);
+  if (!hasMimoKey && !hasCustom) {
+    throw new Error('请先在设置中填写 MiMo API Key 或启用自定义 OpenAI 兼容 TTS');
   }
   if (!input.chapters.length) {
     throw new Error('请选择要缓存的章节');
@@ -1186,11 +1200,17 @@ export async function startIdleCacheAsync(input: IdleCacheInput): Promise<Append
   if (!isNativeIdleCacheAvailable()) {
     return startIdleCache(input);
   }
-  if (!parseApiKeys(input.settings.mimo.apiKey).length) {
-    throw new Error('请先在设置中填写 MiMo API Key');
-  }
   if (!input.chapters.length) {
     throw new Error('请选择要缓存的章节');
+  }
+  const analysis = analyzeIdleCacheChapters(input);
+  const mimoCacheableLines = analysis.cacheableLines - analysis.customTtsLines;
+  // Android 原生 WorkManager 仅支持 MiMo 协议；若所选章节全是自定义 TTS，直接回退到前台队列缓存
+  if (mimoCacheableLines <= 0 && analysis.customTtsLines > 0 && isCustomTtsReady(input.settings.customTts)) {
+    return startIdleCache(input);
+  }
+  if (!parseApiKeys(input.settings.mimo.apiKey).length) {
+    throw new Error('请先在设置中填写 MiMo API Key');
   }
 
   const bridge = getNativeIdleCacheBridge();

@@ -6,7 +6,9 @@
  */
 
 import type { TtsEngine } from '../types/models';
+import { isCustomTtsReady } from './customTts';
 import { clampSystemRate } from './playerEngine';
+import { loadSettings } from '../storage/settings';
 import {
   createSystemSpeechBackend,
   type SpeechBackend,
@@ -82,17 +84,21 @@ export class TtsManager {
 
   isAvailable(engine: TtsEngine): boolean {
     if (engine === 'system_tts') return this.backend.isAvailable();
+    if (engine === 'custom_tts') return isCustomTtsReady(loadSettings().customTts);
     return false;
   }
 
   listEngines(): EngineDescriptor[] {
     const systemAvailable = this.backend.isAvailable();
+    const settings = loadSettings();
+    const mimoReady = Boolean(settings.mimo.apiKey.trim());
+    const customReady = isCustomTtsReady(settings.customTts);
     return [
       { engine: 'system_tts', label: ENGINE_LABELS.system_tts, available: systemAvailable },
-      { engine: 'mimo_clone', label: ENGINE_LABELS.mimo_clone, available: false, reason: MIMO_NOT_READY },
-      { engine: 'mimo_design', label: ENGINE_LABELS.mimo_design, available: false, reason: MIMO_NOT_READY },
-      { engine: 'mimo_preset', label: ENGINE_LABELS.mimo_preset, available: false, reason: MIMO_NOT_READY },
-      { engine: 'custom_tts', label: ENGINE_LABELS.custom_tts, available: false, reason: CUSTOM_NOT_READY },
+      { engine: 'mimo_clone', label: ENGINE_LABELS.mimo_clone, available: mimoReady, ...(mimoReady ? {} : { reason: MIMO_NOT_READY }) },
+      { engine: 'mimo_design', label: ENGINE_LABELS.mimo_design, available: mimoReady, ...(mimoReady ? {} : { reason: MIMO_NOT_READY }) },
+      { engine: 'mimo_preset', label: ENGINE_LABELS.mimo_preset, available: mimoReady, ...(mimoReady ? {} : { reason: MIMO_NOT_READY }) },
+      { engine: 'custom_tts', label: ENGINE_LABELS.custom_tts, available: customReady, ...(customReady ? {} : { reason: CUSTOM_NOT_READY }) },
     ];
   }
 

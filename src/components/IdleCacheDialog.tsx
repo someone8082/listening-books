@@ -257,6 +257,14 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
             {analysis.cacheableLines} 句
             {analysis.offlineLines > 0 ? ` · 系统离线跳过 ${analysis.offlineLines} 句` : ''}
           </span>
+          {analysis.customTtsLines > 0 && isNativeIdleCacheAvailable() ? (
+            <span class="field__hint" style={{ margin: 0 }}>
+              含 {analysis.customTtsLines} 句「自定义 TTS」：Android 原生后台服务仅托管 MiMo 协议；
+              {analysis.cacheableLines > analysis.customTtsLines
+                ? '自定义 TTS 句将在前台播放时按需合成并缓存。'
+                : '本次将改用应用前台队列缓存。'}
+            </span>
+          ) : null}
         </div>
       </div>
 
