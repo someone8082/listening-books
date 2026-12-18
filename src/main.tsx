@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { App } from './app';
 import { installGlobalDiagnostics } from './core/diagnostics';
+import { isNativePlatform } from './core/platform';
 import { initApp } from './state/store';
 import { flushAutoBackupOnBackground } from './state/backupManager';
 import { aiAnnotationProgress } from './state/aiAnnotation';
@@ -21,4 +22,10 @@ if (root) {
       void syncBackgroundAnnotation(aiAnnotationProgress);
     }
   });
+  // M5 Web/PWA 离线应用壳：仅在纯 Web 浏览器注册，Android 原生端绝不注册
+  if (!isNativePlatform() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      void navigator.serviceWorker.register('./sw.js').catch(() => undefined);
+    });
+  }
 }

@@ -369,7 +369,12 @@ export function isMicRecordingSupported(): boolean {
   );
 }
 
-export async function startMicRecording(): Promise<MicRecordingSession> {
+export interface MicRecordingOptions {
+  /** 实时音量波形回调（16 段 0..1 归一化电平，供录音可视化） */
+  onLevel?: (levels: number[]) => void;
+}
+
+export async function startMicRecording(options: MicRecordingOptions = {}): Promise<MicRecordingSession> {
   if (!isMicRecordingSupported()) {
     throw new Error('当前环境不支持麦克风录音，请改用本地上传 MP3/WAV');
   }
@@ -393,7 +398,50 @@ export async function startMicRecording(): Promise<MicRecordingSession> {
     if (event.data && event.data.size > 0) chunks.push(event.data);
   };
 
-  const stopTracks = (): void => {
+  let meterCtx: AudioContext | null = null;
+  let meterTimer: ReturnType<typeof setInterval> | null = null;
+  if (options.onLevel && typeof window !== 'undefined') {
+    try {
+      const ctx = createAudioContext();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const barCount = 16;
+      meterCtx = ctx;
+      meterTimer = setInterval(() => {
+        analyser.getByteTimeDomainData(data);
+        const step = Math.max(1, Math.floor(data.length / barCount));
+        const levels: number[] = [];
+        for (let b = 0; b < barCount; b += 1) {
+          let peak = 0;
+          const start = b * step;
+          const end = Math.min(data.length, start + step);
+          for (let i = start; i < end; i += 1) {
+            const dev = Math.abs((data[i] ?? 128) - 128) / 128;
+            if (dev > peak) peak = dev;
+          }
+          levels.push(Math.min(1, Math.max(0.08, peak * 2.6)));
+        }
+        options.onLevel?.(levels);
+      }, 80);
+    } catch {
+      // 波形分析器不可用时静默降级，不影响录音本身
+    }
+  }
+
+  const cleanupResources = (): void => {
+    if (meterTimer !== null) {
+      clearInterval(meterTimer);
+      meterTimer = null;
+    }
+    if (meterCtx) {
+      const toClose = meterCtx;
+      meterCtx = null;
+      void toClose.close().catch(() => {});
+    }
     for (const track of stream.getTracks()) track.stop();
   };
 
@@ -403,16 +451,16 @@ export async function startMicRecording(): Promise<MicRecordingSession> {
     stop() {
       return new Promise<Blob>((resolve, reject) => {
         if (recorder.state === 'inactive') {
-          stopTracks();
+          cleanupResources();
           resolve(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
           return;
         }
         recorder.onstop = () => {
-          stopTracks();
+          cleanupResources();
           resolve(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
         };
         recorder.onerror = () => {
-          stopTracks();
+          cleanupResources();
           reject(new Error('录音过程中发生错误，请重试'));
         };
         recorder.stop();
@@ -423,7 +471,7 @@ export async function startMicRecording(): Promise<MicRecordingSession> {
         recorder.onstop = null;
         recorder.stop();
       }
-      stopTracks();
+      cleanupResources();
     },
   };
 }

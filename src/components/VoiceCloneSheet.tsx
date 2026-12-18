@@ -91,6 +91,7 @@ export function VoiceCloneSheet({
 
   const [recording, setRecording] = useState(false);
   const [recordSec, setRecordSec] = useState(0);
+  const [recordLevels, setRecordLevels] = useState<number[]>(() => Array.from({ length: 16 }, () => 0.12));
   const recorderRef = useRef<MicRecordingSession | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const stopRecordingRef = useRef<() => Promise<void>>(async () => {});
@@ -149,6 +150,7 @@ export function VoiceCloneSheet({
     recorderRef.current = null;
     setRecording(false);
     setRecordSec(0);
+    setRecordLevels(Array.from({ length: 16 }, () => 0.12));
     setPrepared(null);
     setSourceFileName('');
     setName('');
@@ -195,6 +197,7 @@ export function VoiceCloneSheet({
     recorderRef.current = null;
     clearRecordTimer();
     setRecording(false);
+    setRecordLevels(Array.from({ length: 16 }, () => 0.12));
     if (!session) return;
     try {
       const blob = await session.stop();
@@ -208,7 +211,9 @@ export function VoiceCloneSheet({
   const handleStartRecording = async (): Promise<void> => {
     stopPreview();
     try {
-      const session = await startMicRecording();
+      const session = await startMicRecording({
+        onLevel: (levels) => setRecordLevels(levels),
+      });
       recorderRef.current = session;
       setRecording(true);
       setRecordSec(0);
@@ -399,6 +404,17 @@ export function VoiceCloneSheet({
               <div class="record-box__timer">
                 {formatTimer(recordSec)} / {formatTimer(MAX_CLONE_DURATION_SEC)}
               </div>
+              {recording ? (
+                <div class="record-waveform" aria-hidden="true">
+                  {recordLevels.map((lvl, idx) => (
+                    <span
+                      key={idx}
+                      class="record-waveform__bar"
+                      style={{ height: `${Math.round(Math.max(12, Math.min(100, lvl * 100)))}%` }}
+                    />
+                  ))}
+                </div>
+              ) : null}
               {micSupported ? (
                 <button
                   type="button"
