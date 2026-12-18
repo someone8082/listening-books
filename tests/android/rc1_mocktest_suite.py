@@ -528,19 +528,26 @@ def main():
     time.sleep(0.5)
     subprocess.run([sys.executable, 'tests/android/cdp_book.py', 'open', '--title', 'testbook_A_3ch', '--expect-chapters', '3'], check=True, cwd=ROOT)
     time.sleep(0.5)
-    # Set 3500ms delay BEFORE opening Ch3 so Ch3 segment 0 stays uncached and actively in-flight on line 0
+    # Set 4500ms delay BEFORE opening Ch3 so Ch3 segment 0 stays uncached and actively in-flight on line 0
     # while we open line 3, select (温柔), and click "仅保存修改"!
-    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 3500})
+    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 4500})
     open_chapter_paused(2, 3)
 
     # =====================================================================
     # X05: Original semantic — Save-only ("仅保存修改") during active playback
     #      does NOT jump, does NOT interrupt playback, issues 0 new TTS requests!
     # =====================================================================
+    tts_pre_play_x05 = qg.mock_brief()['tts']
     qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"0\"] .script-line__text-btn'); b?.click(); })()")
     time.sleep(0.2)
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
-    time.sleep(0.5)
+    # Wait until line 0's initial synthesis request has actually arrived at Mock Server (still sleeping 4.5s)
+    # so we do NOT race with line 0's own startup HTTP request when snapshotting tts_b_x05!
+    t_wait = time.time()
+    while time.time() - t_wait < 4.0:
+        if qg.mock_brief()['tts'] > tts_pre_play_x05:
+            break
+        time.sleep(0.15)
     tts_b_x05 = qg.mock_brief()['tts']
     req_count_b_x05 = len(qg.mock_stats().get('requests', []))
     active_b_x05 = qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index')")
@@ -950,8 +957,17 @@ def main():
     time.sleep(0.5)
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('闲时缓存')); b?.click(); })()")
     time.sleep(0.6)
-    # If modal opens on prior 'done' summary, switch to chapter range selection view if button exists
-    qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>/重新选择|继续缓存|新建|再缓存|缓存其他/.test(x.textContent||'')); b?.click(); })()")
+    # If modal opens on prior 'done' summary (from X03), click '选择章节' to return to range selection view,
+    # then select chapters 0..1 so Ch2 (which contains 林夏 bound to custom_tts) triggers the MiMo-only notice!
+    qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>/选择章节|重新选择|继续缓存|新建|再缓存|缓存其他/.test(x.textContent||'')); b?.click(); })()")
+    time.sleep(0.4)
+    qg.cdp("""(() => {
+      const sels = [...document.querySelectorAll('.modal select')];
+      if (sels.length >= 2) {
+        sels[0].value = '0'; sels[0].dispatchEvent(new Event('change', { bubbles: true }));
+        sels[1].value = '1'; sels[1].dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    })()""")
     time.sleep(0.4)
     idle_notice_text = qg.cdp("document.querySelector('.modal') ? document.querySelector('.modal').innerText : ''")
     qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>/取消|关闭/.test(x.textContent||'')); b?.click(); })()")

@@ -131,6 +131,16 @@ def telemetry():
     return json.loads(raw) if raw and raw != 'null' else {}
 
 
+def perf_summary():
+    raw = cdp("JSON.stringify(window.__qingguReadPerfSummary ? window.__qingguReadPerfSummary() : null)")
+    return json.loads(raw) if raw and raw != 'null' else {}
+
+
+def native_annotation_stats():
+    raw = cdp("window.__qingguReadNativeAnnotationStats ? window.__qingguReadNativeAnnotationStats().then(r => JSON.stringify(r)) : Promise.resolve('null')")
+    return json.loads(raw) if raw and raw != 'null' else {}
+
+
 def diagnostics_text():
     return cdp('__qingguReadDiagnostics()')
 
@@ -206,35 +216,58 @@ def inspect_audio_bytes(raw):
         except Exception as e:
             info['error'] = str(e)
     elif len(raw) >= 4 and (raw[:3] == b'ID3' or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)):
-        # Parse first MPEG frame header (after optional ID3v2) for sample rate & approximate duration
+        # Frame-by-frame MPEG Layer-3 parser (supports both CBR and VBR MPEG-1/2/2.5 + Xing/Info frames)
         off = 0
         if raw[:3] == b'ID3' and len(raw) >= 10:
             sz = ((raw[6] & 0x7F) << 21) | ((raw[7] & 0x7F) << 14) | ((raw[8] & 0x7F) << 7) | (raw[9] & 0x7F)
             off = 10 + sz
+        sr_tbl = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
+        br_v1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+        br_v2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
         sr = None
-        bitrate_kbps = None
+        first_br = None
+        audio_frames = 0
+        xing_frames = 0
+        total_samples = 0
+        bitrates_seen = set()
         while off + 4 <= len(raw):
-            if raw[off] == 0xFF and (raw[off + 1] & 0xE0) == 0xE0:
-                ver = (raw[off + 1] >> 3) & 3
-                br_idx = (raw[off + 2] >> 4) & 0xF
-                sr_idx = (raw[off + 2] >> 2) & 3
-                sr_tbl = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
-                br_v1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
-                br_v2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
-                if ver in sr_tbl and sr_idx < 3:
-                    sr = sr_tbl[ver][sr_idx]
-                    br_list = br_v1 if ver == 3 else br_v2
-                    if 0 < br_idx < len(br_list):
-                        bitrate_kbps = br_list[br_idx]
-                    break
+            b0, b1, b2 = raw[off], raw[off + 1], raw[off + 2]
+            if b0 == 0xFF and (b1 & 0xE0) == 0xE0:
+                ver = (b1 >> 3) & 3
+                layer = (b1 >> 1) & 3
+                br_idx = (b2 >> 4) & 0xF
+                sr_idx = (b2 >> 2) & 3
+                pad = (b2 >> 1) & 1
+                if ver in sr_tbl and layer == 1 and br_idx not in (0, 15) and sr_idx < 3:
+                    frame_sr = sr_tbl[ver][sr_idx]
+                    frame_br = (br_v1 if ver == 3 else br_v2)[br_idx]
+                    spf = 1152 if ver == 3 else 576
+                    flen = int((144 if ver == 3 else 72) * frame_br * 1000 / frame_sr) + pad
+                    if flen > 0 and off + flen <= len(raw):
+                        if sr is None:
+                            sr = frame_sr
+                            first_br = frame_br
+                        chunk = raw[off:off + flen]
+                        if b'Xing' in chunk[:64] or b'Info' in chunk[:64]:
+                            xing_frames += 1
+                        else:
+                            audio_frames += 1
+                            total_samples += spf
+                            bitrates_seen.add(frame_br)
+                        off += flen
+                        continue
             off += 1
-        est_dur = round((len(raw) * 8) / (bitrate_kbps * 1000.0), 3) if bitrate_kbps else None
+        exact_dur = round(total_samples / float(sr), 3) if (sr and total_samples > 0) else None
+        avg_kbps = round((len(raw) * 8) / (exact_dur * 1000.0), 1) if exact_dur else first_br
         info.update({
             'format': 'mp3',
             'sampleRate': sr,
-            'bitrateKbps': bitrate_kbps,
-            'durationSec': est_dur,
-            'valid': sr is not None and len(raw) > 512,
+            'bitrateKbps': avg_kbps,
+            'isVbr': len(bitrates_seen) > 1,
+            'audioFrames': audio_frames,
+            'xingInfoFrames': xing_frames,
+            'durationSec': exact_dur,
+            'valid': sr is not None and audio_frames > 0 and len(raw) > 512,
         })
     return info
 

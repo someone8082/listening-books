@@ -33,7 +33,7 @@ def dump_state():
         r.onsuccess = () => {
           const db = r.result;
           const out = {};
-          const stores = ['books', 'chapters', 'characters'];
+          const stores = ['books', 'chapters', 'characters', 'clonedVoices', 'audioCache'];
           let left = stores.length;
           for (const s of stores) {
             const q = db.transaction(s, 'readonly').objectStore(s).getAll();
@@ -45,12 +45,17 @@ def dump_state():
       const diag = await window.__qingguReadDiagnostics();
       const verLine = (diag.split('\\n').find(l => l.startsWith('版本：')) || '').trim();
       const backupLine = (diag.split('\\n').find(l => l.startsWith('加密状态：')) || '').trim();
+      const settings = JSON.parse(localStorage.getItem('qinggu_tts_settings_v1') || '{}');
       return JSON.stringify({
         versionLabel: verLine,
         backupStatusLine: backupLine,
-        books: idb.books.map(b => ({ id: b.id, title: b.title, chapterCount: b.chapterCount, lastChapterIndex: b.lastChapterIndex, lastLineIndex: b.lastLineIndex })),
+        books: idb.books.map(b => ({ id: b.id, title: b.title, chapterCount: b.chapterCount, lastChapterIndex: b.lastChapterIndex, lastLineIndex: b.lastLineIndex })).sort((a,b) => a.id.localeCompare(b.id)),
         chapterCount: idb.chapters.length,
-        characters: idb.characters.map(c => ({ id: c.id, name: c.name, engine: c.engine, presetVoice: c.presetVoice })),
+        characters: idb.characters.map(c => ({ id: c.id, name: c.name, engine: c.engine, presetVoice: c.presetVoice })).sort((a,b) => a.id.localeCompare(b.id)),
+        clonedVoiceCount: idb.clonedVoices.length,
+        audioCacheCount: idb.audioCache.length,
+        readingFont: settings.readingFont || '',
+        theme: settings.theme || '',
       });
     })()"""
     return json.loads(qg.cdp(js, timeout=60))
@@ -88,12 +93,19 @@ def phase_seed(apk_path):
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('章节目录')); b?.click(); })()")
     time.sleep(0.5)
     qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[1]) els[1].click(); })()")
-    time.sleep(0.6)
-    # Trigger immediate backup in Settings
+    time.sleep(0.5)
+    # Pause immediately so auto-play does not mutate lastLineIndex while switching to Settings!
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); b?.click(); })()")
+    time.sleep(0.3)
+    qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"2\"] .script-line__text-btn'); b?.click(); })()")
+    time.sleep(0.3)
+    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); b?.click(); })()")
+    time.sleep(0.5)
+    # Trigger immediate backup in Settings (2 generations for dual-gen verification)
     qg.click_tab('设置')
     time.sleep(0.7)
     qg.cdp("(() => { const s=document.querySelector('[data-testid=\"data-protection-section\"]'); const b=[...(s?.querySelectorAll('button')||[])].find(x=>(x.textContent||'').includes('立即备份')); b?.click(); })()")
-    time.sleep(2.5)
+    time.sleep(3.0)
 
     snap = dump_state()
     with open(os.path.join(OUT_DIR, 'preview-upgrade-before.json'), 'w', encoding='utf-8') as f:
@@ -114,6 +126,9 @@ def phase_verify(new_apk_path):
         and before['books'] == after['books']
         and before['chapterCount'] == after['chapterCount']
         and before['characters'] == after['characters']
+        and before.get('clonedVoiceCount') == after.get('clonedVoiceCount')
+        and before.get('audioCacheCount') == after.get('audioCacheCount')
+        and before.get('theme') == after.get('theme')
         and 'AES-GCM-Keystore' in after['backupStatusLine']
         and '密钥健康：是' in after['backupStatusLine']
     )
@@ -125,6 +140,7 @@ def phase_verify(new_apk_path):
         'booksRetained': before['books'] == after['books'],
         'chaptersRetained': before['chapterCount'] == after['chapterCount'],
         'charactersRetained': before['characters'] == after['characters'],
+        'settingsRetained': before.get('theme') == after.get('theme'),
         'keystoreHealthy': '密钥健康：是' in after['backupStatusLine'],
     }
     with open(os.path.join(OUT_DIR, 'preview-upgrade-report.json'), 'w', encoding='utf-8') as f:

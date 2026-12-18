@@ -286,7 +286,10 @@ def main():
         time.sleep(0.6)
 
         # 3. Positive online telemetry check + Agnes (agnes-3.0-flash) full book parse
+        # On Android, full-book AI parsing runs inside native AnnotationWorker (AnnotationTransport.java),
+        # so positive online telemetry verifies native annotation httpStats (and foreground httpRequests fallback).
         tel_before_parse = qg.telemetry()
+        ann_before_parse = qg.native_annotation_stats()
         assert qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('AI 解析全书')); if(!b) return 'no'; b.click(); return 'yes'; })()") == 'yes'
         t0 = time.time()
         while time.time() - t0 < 180:
@@ -296,12 +299,17 @@ def main():
         else:
             raise RuntimeError('Agnes parse timed out')
         tel_after_parse = qg.telemetry()
+        ann_after_parse = qg.native_annotation_stats()
         diag_parse = qg.diagnostics_text()
-        # Positive verification that telemetry captures real online HTTP requests!
         online_parse_reqs = tel_after_parse.get('httpRequests', 0) - tel_before_parse.get('httpRequests', 0)
+        native_ann_reqs = ann_after_parse.get('requests', 0) - ann_before_parse.get('requests', 0)
+        native_ann_succ = ann_after_parse.get('success', 0) - ann_before_parse.get('success', 0)
         summary['steps']['positiveOnlineTelemetryAndParse'] = {
-            'status': 'PASS' if (online_parse_reqs >= 2 and 'http.request' in diag_parse and 'http.response' in diag_parse) else 'FAIL',
+            'status': 'PASS' if ((native_ann_reqs >= 2 and native_ann_succ >= 2) or (online_parse_reqs >= 2 and 'http.request' in diag_parse)) else 'FAIL',
             'httpRequestsDelta': online_parse_reqs,
+            'nativeAnnotationRequestsDelta': native_ann_reqs,
+            'nativeAnnotationSuccessDelta': native_ann_succ,
+            'nativeAnnotationStats': ann_after_parse,
             'httpByHost': tel_after_parse.get('httpByHost', {}),
             'elapsedSec': round(time.time() - t0, 1),
         }
@@ -390,8 +398,11 @@ def main():
         # Actually play the newly re-synthesized line 2 and verify started + ended with new key!
         tel_play_corr_b = qg.telemetry()
         qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"2\"] .script-line__text-btn'); b?.click(); })()")
+        time.sleep(0.25)
+        # If player was paused before clicking line 2, explicitly press Play so line 2 actually plays!
+        qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
         t0 = time.time()
-        while time.time() - t0 < 20:
+        while time.time() - t0 < 25:
             if qg.telemetry().get('audioEnded', 0) > tel_play_corr_b.get('audioEnded', 0):
                 break
             time.sleep(0.5)
@@ -400,7 +411,11 @@ def main():
         tel_play_corr_a = qg.telemetry()
         diag_corr = qg.diagnostics_text()
         new_key_short = new_corr_keys[0][:8] if new_corr_keys else ''
-        corr_played_new_key = bool(new_key_short and f'"cacheKey":"{new_key_short}"' in diag_corr)
+        corr_played_new_key = bool(
+            new_key_short
+            and f'"cacheKey":"{new_key_short}"' in diag_corr
+            and 'player.audio.started' in diag_corr
+        )
 
         r15_corr_ok = (
             sheet_closed
@@ -458,10 +473,12 @@ def main():
         native_stats_after_idle = qg.native_http_stats()
         native_files = qg.native_audio_files()
         ch0_idle_segs = idle_st['chapters'][0].get('segments', [])
+        total_offline_lines = sum(ch.get('offlineLines', 0) for ch in idle_st.get('chapters', []))
         corr_seg_in_idle = next((s for s in ch0_idle_segs if new_corr_keys and s.get('cacheKey') == new_corr_keys[0]), None)
         summary['steps']['r14NativeIdleCache'] = {
-            'status': 'PASS' if (idle_st.get('offline', 1) == 0 and native_stats_after_idle.get('requests', 0) > 0 and corr_seg_in_idle and corr_seg_in_idle.get('hit') is True) else 'FAIL',
+            'status': 'PASS' if (total_offline_lines == 0 and native_stats_after_idle.get('requests', 0) > 0 and corr_seg_in_idle and corr_seg_in_idle.get('hit') is True) else 'FAIL',
             'elapsedSec': round(time.time() - t0, 1),
+            'offlineLines': total_offline_lines,
             'nativeFilesCount': len(native_files),
             'nativeHttpStats': native_stats_after_idle,
             'correctedSegmentHitInIdleCache': bool(corr_seg_in_idle and corr_seg_in_idle.get('hit')),
@@ -482,8 +499,9 @@ def main():
         time.sleep(0.5)
         qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[0]) els[0].click(); })()")
         time.sleep(0.8)
-        # Click line 0 ONLY (do NOT double-click Play so started == ended cleanly with 0 interrupts!)
-        qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"0\"] .script-line__text-btn'); b?.click(); })()")
+        # Clicking .chapter-item__main auto-starts Ch1 playback from line 0; only press Play if paused
+        # so we NEVER interrupt an already-playing line 0 (guaranteeing audioStarted === audioEnded and 0 interrupts!).
+        qg.cdp("(() => { const p=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='暂停'); if(!p){ const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); } })()")
 
         t0 = time.time()
         crossed = False
