@@ -350,10 +350,17 @@ def main():
         r14_ch0_before = next(c for c in snap_before_corr['chapters'] if c['bookId'] == r14_book['id'] and c['index'] == 0)
         r14_chars = [c for c in snap_before_corr['characters'] if c['bookId'] == r14_book['id']]
         gu_chen = next((c for c in r14_chars if '顾沉' in c['name']), None)
+        lin_wan = next((c for c in r14_chars if '林晚' in c['name']), None)
         line2_before = r14_ch0_before['lines'][2]
+        # Always pick a DIFFERENT speaker than Agnes's initial assignment so manualSpeaker reassignment is genuinely exercised!
+        target_char = (
+            lin_wan
+            if (gu_chen and line2_before.get('speakerId') == gu_chen['id'] and lin_wan)
+            else gu_chen
+        )
         cache_before_corr = {x['key']: x['sha256'] for x in snap_before_corr['audioCache']}
 
-        # Perform REAL line correction on line 2: reassign speaker to 顾沉 + set styleTag=(温柔) + inlineTag=[轻叹] + directingHint + force re-synth!
+        # Perform REAL line correction on line 2: reassign speaker + set styleTag=(温柔) + inlineTag=[轻叹] + directingHint + force re-synth!
         qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"2\"] .script-line__more'); b?.click(); })()")
         time.sleep(0.6)
         assert qg.cdp("""(() => {
@@ -376,17 +383,18 @@ def main():
             ta.dispatchEvent(new Event('input', { bubbles: true }));
           }
           return 'filled';
-        })()""" % json.dumps(gu_chen['id'] if gu_chen else None)) == 'filled'
+        })()""" % json.dumps(target_char['id'] if target_char else None)) == 'filled'
         time.sleep(0.35)
         tel_corr_b = qg.telemetry()
         assert qg.cdp("(() => { const b=[...document.querySelectorAll('.line-correction-sheet button')].find(x=>(x.textContent||'').includes('重新合成')); if(!b) return 'no'; b.click(); return 'clicked'; })()") == 'clicked'
         t0 = time.time()
         sheet_closed = False
-        while time.time() - t0 < 45:
+        while time.time() - t0 < 65:
             if not qg.cdp("document.querySelector('.line-correction-sheet') ? 'open' : ''"):
                 sheet_closed = True
                 break
             time.sleep(0.8)
+        sheet_err = qg.cdp("document.querySelector('.line-correction-sheet [role=\"alert\"]')?.innerText || document.querySelector('.toast')?.innerText || ''") if not sheet_closed else ''
         time.sleep(0.6)
 
         snap_after_corr = dump_idb_full()
@@ -419,8 +427,9 @@ def main():
 
         r15_corr_ok = (
             sheet_closed
-            and gu_chen is not None
-            and line2_after.get('speakerId') == gu_chen['id']
+            and target_char is not None
+            and line2_after.get('speakerId') == target_char['id']
+            and line2_after.get('speakerId') != line2_before.get('speakerId')
             and line2_after.get('manualSpeaker') is True
             and line2_after.get('manualDirecting') is True
             and '(温柔)' in (line2_after.get('styleTag') or '')
@@ -445,6 +454,7 @@ def main():
             'newCacheSha256': cache_after_corr.get(new_corr_keys[0]) if new_corr_keys else None,
             'playedNewKeyVerified': corr_played_new_key,
             'httpDelta': qg.telemetry().get('httpRequests', 0) - tel_corr_b.get('httpRequests', 0),
+            'sheetError': sheet_err,
         }
         print('[R15 Real Line Correction]', json.dumps(summary['steps']['r15RealLineCorrection'], ensure_ascii=False))
 

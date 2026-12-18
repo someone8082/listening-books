@@ -101,7 +101,14 @@ def mock_stats():
 
 
 def mock_reset():
-    return _admin('/__admin/reset', {})
+    for attempt in range(12):
+        try:
+            return _admin('/__admin/reset', {})
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and attempt < 11:
+                time.sleep(0.5)
+                continue
+            raise
 
 
 def mock_config(llm=None, tts=None, custom_tts=None, timeout_sec=None):

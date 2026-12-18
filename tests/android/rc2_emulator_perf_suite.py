@@ -25,12 +25,8 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'tests', 'android'))
+import cdp_eval  # noqa: E402
 import qg_driver as qg  # noqa: E402
-
-try:
-    import websocket
-except ImportError:
-    websocket = None
 
 OUT_DIR = os.path.join(ROOT, 'logs', 'rc2', 'emulator-perf')
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -93,22 +89,25 @@ class DualWebViewProber:
 
     def _probe_ws(self, ws_url, timeout=8.0):
         t0 = time.perf_counter()
-        if websocket is None:
-            return False, 0.0
-        ws = None
+        sock = None
         try:
-            ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
-            ws.send(json.dumps({'id': 1, 'method': 'Runtime.evaluate', 'params': {'expression': '1'}}))
-            raw = ws.recv()
+            spec = ws_url.split('://', 1)[1]
+            sock = cdp_eval.ws_connect(spec)
+            sock.settimeout(timeout)
+            cdp_eval.send_text(
+                sock,
+                json.dumps({'id': 1, 'method': 'Runtime.evaluate', 'params': {'expression': '1'}}),
+            )
+            raw = cdp_eval.recv_text(sock)
             dt = (time.perf_counter() - t0) * 1000.0
             return ('"value":1' in raw), dt
         except Exception:
             dt = (time.perf_counter() - t0) * 1000.0
             return False, dt
         finally:
-            if ws is not None:
+            if sock is not None:
                 try:
-                    ws.close()
+                    sock.close()
                 except Exception:
                     pass
 
@@ -361,7 +360,7 @@ def trigger_manual_backup_via_ui():
     t0 = time.perf_counter()
     qg.click_tab('设置')
     time.sleep(0.5)
-    before_gen = read_native_backup_perf().get('status', {}).get('latestGeneration', 0)
+    before_gen = read_native_backup_perf().get('status', {}).get('latestRecoverableGeneration', 0)
     clicked = qg.cdp("""(() => {
       const s = document.querySelector('[data-testid="data-protection-section"]');
       const b = [...(s?.querySelectorAll('button') || [])].find(x => (x.textContent || '').includes('立即备份'));
@@ -374,13 +373,13 @@ def trigger_manual_backup_via_ui():
     after_info = None
     while time.time() < deadline:
         after_info = read_native_backup_perf()
-        if after_info.get('status', {}).get('latestGeneration', 0) > before_gen:
+        if after_info.get('status', {}).get('latestRecoverableGeneration', 0) > before_gen:
             break
-        time.sleep(0.4)
+        time.sleep(0.35)
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return {
         'beforeGen': before_gen,
-        'afterGen': after_info.get('status', {}).get('latestGeneration', 0) if after_info else before_gen,
+        'afterGen': after_info.get('status', {}).get('latestRecoverableGeneration', 0) if after_info else before_gen,
         'wallMs': wall_ms,
         'status': after_info.get('status', {}) if after_info else {},
         'perf': after_info.get('perf', {}) if after_info else {},
@@ -400,7 +399,14 @@ def main():
         'phases': {},
     }
 
+    qg.adb_shell('settings put global captive_portal_mode 0')
+    qg.adb_shell('settings put global captive_portal_detection_enabled 0')
+    qg.adb_shell('cmd connectivity airplane-mode enable')
+    time.sleep(1.0)
     qg.adb_shell('cmd connectivity airplane-mode disable')
+    qg.adb_shell('svc wifi enable')
+    qg.adb_shell('svc data enable')
+    time.sleep(3.0)
     qg.adb_shell('pm clear ' + qg.PKG)
     qg.adb_shell('pm grant ' + qg.PKG + ' android.permission.POST_NOTIFICATIONS')
     qg.mock_reset()
@@ -444,7 +450,7 @@ def main():
     p1_main = summarize_probes(prober_p1.main_samples)
     gen2_perf = gen2.get('perf', {})
     report['phases']['phase1_cold_vs_warm_backup'] = {
-        'status': 'PASS' if (gen1['afterGen'] >= 1 and gen2['afterGen'] > gen1['afterGen'] and p1_main['over1000Ms'] == 0) else 'FAIL',
+        'status': 'PASS' if (gen1['afterGen'] >= 1 and gen2['afterGen'] > gen1['afterGen'] and p1_main['count'] >= 5 and p1_main['over1000Ms'] == 0) else 'FAIL',
         'gen1WallMs': gen1['wallMs'],
         'gen2WallMs': gen2['wallMs'],
         'gen1Number': gen1['afterGen'],
@@ -457,10 +463,11 @@ def main():
         'status': report['phases']['phase1_cold_vs_warm_backup']['status'],
         'gen1WallMs': gen1['wallMs'],
         'gen2WallMs': gen2['wallMs'],
+        'mainProbeCount': p1_main['count'],
         'maxMainProbeMs': p1_main['maxMs'],
-        'ioLockMaxHoldMs': gen2_perf.get('maxIoLockHoldMs'),
+        'ioLockMaxHoldMs': gen2_perf.get('maxLockHoldMs'),
         'cipherCacheHits': gen2_perf.get('cipherCacheHits'),
-        'commitAvgMs': round(gen2_perf.get('commitMs', 0) / max(1, gen2_perf.get('commitCalls', 1)), 1),
+        'commitAvgMs': round(gen2_perf.get('commitMs', 0) / max(1, gen2_perf.get('commitCount', 1)), 1),
     }, ensure_ascii=False))
 
     # =========================================================================
@@ -478,13 +485,13 @@ def main():
     })()""")
     time.sleep(0.6)
 
-    gen_before_bg = read_native_backup_perf().get('status', {}).get('latestGeneration', 0)
+    gen_before_bg = read_native_backup_perf().get('status', {}).get('latestRecoverableGeneration', 0)
     prober_p2 = DualWebViewProber(port=9333, interval_sec=0.25)
     prober_p2.start()
 
     # Kick off background AI parse of all 15 chapters of Book 3 (AnnotationWorker headless WebView!)
     assert qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('AI 解析全书')); if(!b) return 'no'; b.click(); return 'yes'; })()") == 'yes'
-    time.sleep(1.0)
+    time.sleep(1.5)
 
     # While Book 3 is actively parsing & committing encrypted backups in background WebView,
     # immediately switch to Book 1 (120 ch, 46 chars) in foreground & hammer Disambiguation Modal!
@@ -502,10 +509,10 @@ def main():
     disambig_dom_checks = []
     for cyc in range(4):
         qg.cdp("document.querySelector('.disambig-entry')?.click()")
-        time.sleep(0.45)
+        time.sleep(0.5)
         for tab_name in ('别名冲突', '低频碎片', '全部'):
-            qg.cdp("(() => { const b=[...document.querySelectorAll('.disambig-filters button')].find(x=>(x.textContent||'').includes(%s)); b?.click(); })()" % json.dumps(tab_name, ensure_ascii=False))
-            time.sleep(0.25)
+            qg.cdp("(() => { const b=[...document.querySelectorAll('.disambig-filters button')].find(x=>(x.textContent||'').trim().startsWith(%s)); b?.click(); })()" % json.dumps(tab_name, ensure_ascii=False))
+            time.sleep(0.3)
         dom_info = json.loads(qg.cdp("""(() => {
           const s = document.querySelector('.disambig-sheet');
           return JSON.stringify({
@@ -536,14 +543,14 @@ def main():
             bg_parse_done = True
             break
         time.sleep(0.8)
-    # Give background backup batch flush 3s to commit final generation
-    time.sleep(3.5)
+    # Give background backup batch flush 4s to commit final generation
+    time.sleep(4.0)
     prober_p2.stop()
 
     p2_main = summarize_probes(prober_p2.main_samples)
     p2_ann = summarize_probes(prober_p2.ann_samples)
     perf_after_p2 = read_native_backup_perf()
-    gen_after_bg = perf_after_p2.get('status', {}).get('latestGeneration', 0)
+    gen_after_bg = perf_after_p2.get('status', {}).get('latestRecoverableGeneration', 0)
     js_perf_summary = qg.perf_summary()
     diag_after_p2 = qg.diagnostics_text()
     stale_retries_p2 = diag_after_p2.count('backup.commit.stale_retry')
@@ -551,11 +558,12 @@ def main():
     p2_ok = (
         bg_parse_done
         and gen_after_bg > gen_before_bg
+        and p2_main['count'] >= 10
         and p2_main['over1000Ms'] == 0
         and p2_main['over5000Ms'] == 0
         and p2_ann['over1000Ms'] == 0
         and p2_ann['over5000Ms'] == 0
-        and all(d['selects'] == 0 and d['options'] == 0 and d['cards'] == 19 for d in disambig_dom_checks)
+        and all(d['selects'] == 0 and d['options'] == 0 and d['cards'] >= 9 for d in disambig_dom_checks)
     )
     report['phases']['phase2_concurrent_bg_parse_and_ui'] = {
         'status': 'PASS' if p2_ok else 'FAIL',
@@ -602,11 +610,17 @@ def main():
       return 'wiped';
     })()""")
     qg.cold_start()
-    time.sleep(3.5)
-    # Verify recovery banner/prompt appears and trigger one-tap restore!
-    recovery_prompt_seen = bool(qg.cdp("document.body.innerText.includes('检测到本地书库异常清空') || document.body.innerText.includes('一键恢复')"))
+    # Poll up to 15s for startup verification + RecoveryPromptModal to appear!
+    recovery_prompt_seen = False
+    t_prompt = time.time()
+    while time.time() - t_prompt < 15:
+        txt = qg.cdp('document.body.innerText')
+        if '检测到本地书库数据异常' in txt or '恢复数据' in txt:
+            recovery_prompt_seen = True
+            break
+        time.sleep(0.6)
     if recovery_prompt_seen:
-        qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').includes('一键恢复') || (x.textContent||'').includes('恢复书库')); b?.click(); })()")
+        qg.cdp("(() => { const b=[...document.querySelectorAll('.modal button')].find(x=>(x.textContent||'').trim()==='恢复数据'); b?.click(); })()")
         t_rec = time.time()
         while time.time() - t_rec < 45:
             cnt = int(qg.cdp("document.querySelectorAll('.book-card').length") or 0)

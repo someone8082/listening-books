@@ -298,11 +298,9 @@ def main():
     subprocess.run([sys.executable, 'tests/android/cdp_book.py', 'open', '--title', 'testbook_A_3ch', '--expect-chapters', '3'], check=True, cwd=ROOT)
     time.sleep(0.6)
 
-    # Open Player Chapter 1 (all lines default to bingtang -> lines 0..N merge into 1 segment!)
-    qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[0]) els[0].click(); })()")
-    time.sleep(0.8)
-
-    # Play briefly (0.6s) to populate initial merged-segment cache on Ch1
+    # Open Player Chapter 1 paused before resetting mock stats so no in-flight TTS causes 409
+    open_chapter_paused(0, 3)
+    time.sleep(0.5)
     qg.mock_reset()
     tel0 = qg.telemetry()
     qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
@@ -528,26 +526,21 @@ def main():
     time.sleep(0.5)
     subprocess.run([sys.executable, 'tests/android/cdp_book.py', 'open', '--title', 'testbook_A_3ch', '--expect-chapters', '3'], check=True, cwd=ROOT)
     time.sleep(0.5)
-    # Set 4500ms delay BEFORE opening Ch3 so Ch3 segment 0 stays uncached and actively in-flight on line 0
-    # while we open line 3, select (温柔), and click "仅保存修改"!
-    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 4500})
-    open_chapter_paused(2, 3)
-
     # =====================================================================
     # X05: Original semantic — Save-only ("仅保存修改") during active playback
     #      does NOT jump, does NOT interrupt playback, issues 0 new TTS requests!
     # =====================================================================
-    tts_pre_play_x05 = qg.mock_brief()['tts']
-    qg.cdp("(() => { const b=document.querySelector('.script-line[data-line-index=\"0\"] .script-line__text-btn'); b?.click(); })()")
-    time.sleep(0.2)
-    qg.cdp("(() => { const b=[...document.querySelectorAll('button')].find(x=>x.getAttribute('aria-label')==='播放'); b?.click(); })()")
-    # Wait until line 0's initial synthesis request has actually arrived at Mock Server (still sleeping 4.5s)
-    # so we do NOT race with line 0's own startup HTTP request when snapshotting tts_b_x05!
+    # Set 12000ms delay BEFORE opening Ch3 so clicking Ch3 issues EXACTLY ONE in-flight TTS request
+    # on line 0 (no pause/restart race), holding playback active on line 0 throughout "仅保存修改"!
+    tts_before_ch3 = qg.mock_brief()['tts']
+    qg.mock_config(tts={'scenario': 'normal', 'delayMs': 12000})
+    qg.cdp("(() => { const els=[...document.querySelectorAll('.chapter-item__main')]; if(els[2]) els[2].click(); })()")
     t_wait = time.time()
-    while time.time() - t_wait < 4.0:
-        if qg.mock_brief()['tts'] > tts_pre_play_x05:
+    while time.time() - t_wait < 6.0:
+        if qg.mock_brief()['tts'] > tts_before_ch3:
             break
         time.sleep(0.15)
+    time.sleep(0.4)
     tts_b_x05 = qg.mock_brief()['tts']
     req_count_b_x05 = len(qg.mock_stats().get('requests', []))
     active_b_x05 = qg.cdp("document.querySelector('.script-line.is-active')?.getAttribute('data-line-index')")
