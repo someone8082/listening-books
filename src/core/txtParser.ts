@@ -40,9 +40,9 @@ const CHAPTER_TITLE_PATTERNS: readonly RegExp[] = [
 /** 标题行长度上限：超过视为正文 */
 const MAX_TITLE_LENGTH = 60;
 /** 首个章节标题之前的内容达到该字数才单独成「前言」章 */
-const PREFACE_MIN_CHARS = 24;
+export const PREFACE_MIN_CHARS = 24;
 /** 兜底切分的目标单章字数 */
-const FALLBACK_CHAPTER_CHARS = 3000;
+export const FALLBACK_CHAPTER_CHARS = 3000;
 /** 单句 TTS 文本长度上限 */
 export const MAX_LINE_LENGTH = 180;
 
@@ -83,7 +83,7 @@ export function decodeTxtBuffer(buffer: ArrayBuffer): DecodedText {
   }
 }
 
-function isChapterTitle(line: string): boolean {
+export function isChapterTitle(line: string): boolean {
   if (!line || line.length > MAX_TITLE_LENGTH) return false;
   return CHAPTER_TITLE_PATTERNS.some((re) => re.test(line));
 }

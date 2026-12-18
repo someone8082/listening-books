@@ -8,10 +8,10 @@ import type { Book, Chapter, LlmSettings } from '../types/models';
 import {
   answerReading,
   buildBm25Index,
-  searchBm25,
   type Bm25Index,
   type ChatMessage,
 } from '../core/aiService';
+import { selectReaderContextBlocks, type ReaderDocChunk } from '../core/aiReaderContext';
 import { getAiHistory, putAiHistory } from '../storage/db';
 
 interface AiReaderModalProps {
@@ -21,12 +21,6 @@ interface AiReaderModalProps {
   llm: LlmSettings;
   currentChapterIndex?: number;
   onClose: () => void;
-}
-
-interface DocRef {
-  text: string;
-  chapterIndex: number;
-  chapterTitle: string;
 }
 
 export function AiReaderModal({
@@ -41,12 +35,14 @@ export function AiReaderModal({
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
   const [history, setHistory] = useState<ChatMessage[]>([]);
-  const [store, setStore] = useState<{ docs: DocRef[]; index: Bm25Index } | null>(null);
+  const [store, setStore] = useState<{ docs: ReaderDocChunk[]; index: Bm25Index } | null>(null);
 
   useEffect(() => {
     if (!open || !book) return;
+    let cancelled = false;
+    const activeBookId = book.id;
     // 按 ~300 字聚合为检索块（长书逐句建索引过碎且打开卡顿）
-    const docs: DocRef[] = [];
+    const docs: ReaderDocChunk[] = [];
     for (let ci = 0; ci < chapters.length; ci += 1) {
       const chapter = chapters[ci];
       let buffer = '';
@@ -64,13 +60,17 @@ export function AiReaderModal({
     setAnswer('');
     setQuestion('');
     setHistory([]); // 先清空，避免换书串历史
-    void getAiHistory(book.id).then((record) => {
+    void getAiHistory(activeBookId).then((record) => {
+      if (cancelled) return;
       setHistory(
         record?.messages
           ? record.messages.map((m) => ({ role: m.role, content: m.content }))
           : [],
       );
     });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, book?.id]);
 
@@ -79,19 +79,18 @@ export function AiReaderModal({
     if (!q || !store || busy) return;
     setBusy(true);
     try {
-      const hits = searchBm25(store.index, q, 12);
-      // 当前章节片段加权，长书里优先本卷上下文
-      const ranked = hits
-        .map((hit) => ({
-          hit,
-          score: hit.score + (store.docs[hit.index]?.chapterIndex === currentChapterIndex ? 0.6 : 0),
-        }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 8);
-      const blocks = ranked.map(({ hit }) => {
-        const doc = store.docs[hit.index];
-        return `第 ${doc.chapterIndex + 1} 章《${doc.chapterTitle}》\n${doc.text}`;
+      // M4：单独保留当前章节上下文，再结合全书 BM25 去重补齐，避免本章未入前 12 名而缺席
+      const selectedDocs = selectReaderContextBlocks({
+        docs: store.docs,
+        index: store.index,
+        query: q,
+        currentChapterIndex,
+        maxBlocks: 8,
+        minCurrentChapterBlocks: 2,
       });
+      const blocks = selectedDocs.map(
+        (doc) => `第 ${doc.chapterIndex + 1} 章《${doc.chapterTitle}》\n${doc.text}`,
+      );
       const recent = history.filter((m) => m.role !== 'system').slice(-8);
       const result = await answerReading(llm, q, blocks, recent);
       setAnswer(result);

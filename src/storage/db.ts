@@ -184,6 +184,46 @@ export async function saveBookWithChapters(
   });
 }
 
+/** 分批写入章节（供百万字流式导入复用，避免单事务内存峰值） */
+export async function putChaptersBatch(chapters: readonly Chapter[]): Promise<void> {
+  if (chapters.length === 0) return;
+  return trackDbWrite(async () => {
+    const db = await openDb();
+    const tx = db.transaction('chapters', 'readwrite');
+    const chapterStore = tx.objectStore('chapters');
+    for (const chapter of chapters) chapterStore.put(chapter);
+    await wrapTransaction(tx);
+  });
+}
+
+/** 流式导入终提交：全部章节分批落盘完成后，最后写入 Book（及可选角色）使书籍对外可见 */
+export async function commitStreamedBook(
+  book: Book,
+  characters: readonly CharacterProfile[] = [],
+): Promise<void> {
+  return trackDbWrite(async () => {
+    const db = await openDb();
+    const stores: StoreName[] = characters.length > 0 ? ['books', 'characters'] : ['books'];
+    const tx = db.transaction(stores, 'readwrite');
+    tx.objectStore('books').put(book);
+    if (characters.length > 0) {
+      const characterStore = tx.objectStore('characters');
+      for (const character of characters) characterStore.put(character);
+    }
+    await wrapTransaction(tx);
+  });
+}
+
+/** 清理流式导入中途失败残留的孤儿章节（此时 Book 尚未写入） */
+export async function deleteOrphanBookChapters(bookId: string): Promise<void> {
+  return trackDbWrite(async () => {
+    const db = await openDb();
+    const tx = db.transaction('chapters', 'readwrite');
+    await deleteByIndex(tx.objectStore('chapters').index('by_bookId'), bookId);
+    await wrapTransaction(tx);
+  });
+}
+
 export async function listChapters(bookId: string): Promise<Chapter[]> {
   const db = await openDb();
   const index = db.transaction('chapters').objectStore('chapters').index('by_bookId');
@@ -599,6 +639,31 @@ export async function getStoreStats(): Promise<StoreStat[]> {
       count: await wrapRequest(db.transaction(name).objectStore(name).count()),
     })),
   );
+}
+
+/** 统计 IndexedDB 音频缓存总字节数（游标逐条累加 sizeBytes，避免一次拉起全部 Blob） */
+export async function getAudioCacheTotalBytes(): Promise<number> {
+  const db = await openDb();
+  return new Promise<number>((resolve, reject) => {
+    const tx = db.transaction('audioCache', 'readonly');
+    const req = tx.objectStore('audioCache').openCursor();
+    let total = 0;
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve(total);
+        return;
+      }
+      const entry = cursor.value as Partial<AudioCacheEntry> | undefined;
+      const size =
+        typeof entry?.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes)
+          ? entry.sizeBytes
+          : entry?.blob?.size ?? 0;
+      total += Math.max(0, size);
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error ?? new Error('统计音频缓存大小失败'));
+  });
 }
 
 export async function clearAudioCache(): Promise<void> {
