@@ -1,0 +1,812 @@
+{
+  "schemaVersion": "1.0",
+  "taskId": "ext-demo-wugang-1",
+  "bookId": "book-demo-wugang",
+  "chapters": [
+    {
+      "chapterId": "book-demo-wugang:0",
+      "chapterDigest": "cd37c993039fbc8bffd2d9ee9cbe89321993e91cf0771ead408519348d55a729",
+      "characters": [],
+      "annotations": [
+        {
+          "lineId": "c1-l0",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l1",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l2",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l3",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l4",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l5",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l6",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l7",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l8",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l9",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l10",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l11",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l12",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l13",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l14",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l15",
+          "speakerId": "narrator",
+          "emotion": "轻声"
+        },
+        {
+          "lineId": "c1-l16",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l17",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l18",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l19",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l20",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l21",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l22",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "轻声"
+        },
+        {
+          "lineId": "c1-l23",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l24",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c1-l25",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c1-l26",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        }
+      ]
+    },
+    {
+      "chapterId": "book-demo-wugang:1",
+      "chapterDigest": "1b28d77a73242b12f69b00445e2634fff7f85fe74d320e463b0763c318fdab2b",
+      "characters": [
+        {
+          "id": "new:shenmo",
+          "name": "沈默",
+          "gender": "male",
+          "ageGroup": "youth",
+          "aliases": [
+            "沈先生"
+          ],
+          "voiceDescription": "三十岁上下的男子，声音低沉平静，略带沙哑"
+        }
+      ],
+      "annotations": [
+        {
+          "lineId": "c2-l0",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l1",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l2",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l3",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l4",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l5",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l6",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l7",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l8",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l9",
+          "speakerId": "unknown",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c2-l10",
+          "speakerId": "unknown",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c2-l11",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l12",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l13",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l14",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l15",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l16",
+          "speakerId": "unknown",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l17",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l18",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l19",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l20",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l21",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l22",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l23",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l24",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l25",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l26",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l27",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l28",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l29",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l30",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c2-l31",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        }
+      ]
+    },
+    {
+      "chapterId": "book-demo-wugang:2",
+      "chapterDigest": "728846a6b8b955cdcdfa1749a6fd422457aec6e3c9be85b867cb441d84f57262",
+      "characters": [],
+      "annotations": [
+        {
+          "lineId": "c3-l0",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l1",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l2",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l3",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l4",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l5",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l6",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l7",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l8",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l9",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c3-l10",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l11",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l12",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l13",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l14",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l15",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l16",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c3-l17",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l18",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c3-l19",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        }
+      ]
+    },
+    {
+      "chapterId": "book-demo-wugang:3",
+      "chapterDigest": "48c1490cef3f53fe17f6851900ecd282ed188597b08584d88df93197244ccbb8",
+      "characters": [],
+      "annotations": [
+        {
+          "lineId": "c4-l0",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l1",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l2",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l3",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l4",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l5",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l6",
+          "speakerId": "narrator",
+          "emotion": "轻声"
+        },
+        {
+          "lineId": "c4-l7",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l8",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l9",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l10",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l11",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l12",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l13",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l14",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l15",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c4-l16",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l17",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l18",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l19",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l20",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l21",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l22",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l23",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l24",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l25",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "轻声"
+        },
+        {
+          "lineId": "c4-l26",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l27",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l28",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c4-l29",
+          "speakerId": "unknown",
+          "emotion": "平静"
+        }
+      ]
+    },
+    {
+      "chapterId": "book-demo-wugang:4",
+      "chapterDigest": "13c28c0a4a725061c73da8ecfd80f07068c4026fd824a896d3abb5199114cea9",
+      "characters": [
+        {
+          "id": "new:chuanjia",
+          "name": "船家",
+          "gender": "male",
+          "ageGroup": "elder",
+          "aliases": [],
+          "voiceDescription": "年迈的船家，声音沙哑而和气"
+        }
+      ],
+      "annotations": [
+        {
+          "lineId": "c5-l0",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l1",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l2",
+          "speakerId": "book-demo-wugang:char:chenbo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l3",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l4",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l5",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l6",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l7",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l8",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l9",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l10",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l11",
+          "speakerId": "new:shenmo",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l12",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l13",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l14",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l15",
+          "speakerId": "unknown",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c5-l16",
+          "speakerId": "unknown",
+          "emotion": "激动"
+        },
+        {
+          "lineId": "c5-l17",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l18",
+          "speakerId": "book-demo-wugang:char:zhou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l19",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l20",
+          "speakerId": "new:chuanjia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l21",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l22",
+          "speakerId": "book-demo-wugang:char:adou",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l23",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l24",
+          "speakerId": "book-demo-wugang:char:linxia",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l25",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l26",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l27",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l28",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l29",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l30",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l31",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l32",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l33",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l34",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l35",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l36",
+          "speakerId": "narrator",
+          "emotion": "轻声"
+        },
+        {
+          "lineId": "c5-l37",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l38",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l39",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        },
+        {
+          "lineId": "c5-l40",
+          "speakerId": "narrator",
+          "emotion": "平静"
+        }
+      ]
+    }
+  ]
+}

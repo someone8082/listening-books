@@ -37,6 +37,7 @@ import {
 } from '../state/aiAnnotation';
 import { idleCacheProgress, pendingOpenIdleCacheDialogBookId } from '../state/idleCache';
 import { play } from '../state/player';
+import { requestOpenSettingsRoute } from '../state/settingsRouter';
 import {
   addCharacter,
   appStore,
@@ -754,6 +755,13 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               <h2 class="section-head__title">角色与音色</h2>
               <span class="section-head__meta">{characters.length} 个</span>
             </div>
+            <button
+              type="button"
+              class="btn btn--ghost btn--block"
+              onClick={() => requestOpenSettingsRoute({ id: 'external-annotation', title: '外部解析工具' })}
+            >
+              外部解析（网页版大模型）
+            </button>
 
             <button
               type="button"

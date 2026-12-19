@@ -164,3 +164,12 @@ export function tryGoBackFromSettings(confirmFn?: (message: string) => boolean):
   stackStore.set(stack.slice(0, -1));
   return true;
 }
+
+
+/** 供非设置 Tab 页面（如 BookDetailPage）请求打开某个设置子页：App 监听后切到设置 Tab */
+export const settingsOpenRequestStore = createStore<SettingsRoute | null>(null);
+
+export function requestOpenSettingsRoute(route: SettingsRoute): void {
+  pushSettingsRoute(route);
+  settingsOpenRequestStore.set(route);
+}

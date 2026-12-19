@@ -29,6 +29,7 @@ import {
   popSettingsRoute,
   resetSettingsRoutes,
   setSettingsDirty,
+  settingsOpenRequestStore,
 } from './state/settingsRouter';
 
 const TAB_META: Record<TabKey, { title: string; sub: string }> = {
@@ -77,6 +78,16 @@ export function App() {
   useEffect(() => {
     if (tab !== 'settings') resetSettingsRoutes();
   }, [tab]);
+
+  // 非设置 Tab 页面请求打开设置子页（如 本书 → 外部解析）
+  useEffect(() => {
+    return settingsOpenRequestStore.subscribe(() => {
+      if (settingsOpenRequestStore.get()) {
+        setTab('settings');
+        settingsOpenRequestStore.set(null);
+      }
+    });
+  }, []);
 
   // 回到书架时刷新一次，让句级进度反映刚才听到的位置
   useEffect(() => {

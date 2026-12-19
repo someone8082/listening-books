@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qinggu.local/schemas/external-annotation-1.0.json",
+  "title": "轻咕听书 外部解析结果 Schema (schemaVersion 1.0)",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "bookId",
+    "chapters"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0"
+    },
+    "taskId": {
+      "type": "string"
+    },
+    "bookId": {
+      "type": "string"
+    },
+    "chapters": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/ChapterResult"
+      }
+    }
+  },
+  "$defs": {
+    "ChapterResult": {
+      "type": "object",
+      "required": [
+        "chapterId",
+        "chapterDigest",
+        "annotations"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "chapterId": {
+          "type": "string"
+        },
+        "chapterDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "characters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CharacterInput"
+          }
+        },
+        "annotations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Annotation"
+          }
+        }
+      }
+    },
+    "CharacterInput": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gender": {
+          "enum": [
+            "male",
+            "female",
+            "child",
+            "neutral"
+          ]
+        },
+        "ageGroup": {
+          "enum": [
+            "child",
+            "teen",
+            "youth",
+            "middle",
+            "elder"
+          ]
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "voiceDescription": {
+          "type": "string"
+        }
+      }
+    },
+    "Annotation": {
+      "type": "object",
+      "required": [
+        "lineId",
+        "speakerId"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "lineId": {
+          "type": "string"
+        },
+        "speakerId": {
+          "type": "string"
+        },
+        "emotion": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "directingHint": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -349,6 +349,7 @@ export interface ExternalTaskRecord {
   createdAt: number;
   updatedAt: number;
   /** 导入前章节/角色切片，支持「一键撤销」 */
+  importedDigest?: string;
   undoSnapshot?: {
     chapters: Chapter[];
     characters: CharacterProfile[];

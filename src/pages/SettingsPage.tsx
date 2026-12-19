@@ -16,6 +16,7 @@ import { ParsingSettingsPage } from './settings/ParsingSettingsPage';
 import { ModelProviderOverview } from './settings/ModelProviderOverview';
 import { UsageSettingsPage } from './settings/UsageSettingsPage';
 import { VoiceLibraryPage } from './settings/VoiceLibraryPage';
+import { ExternalAnnotationPage } from './settings/ExternalAnnotationPage';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getAudioCacheTotalBytes, getStoreStats, type StoreStat } from '../storage/db';
 import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
@@ -665,6 +666,7 @@ export function SettingsPage() {
   if (settingsRoute.id === 'parsing') return <ParsingSettingsPage />;
   if (settingsRoute.id === 'usage') return <UsageSettingsPage />;
   if (settingsRoute.id === 'voice-library') return <VoiceLibraryPage />;
+  if (settingsRoute.id === 'external-annotation') return <ExternalAnnotationPage />;
 
   const subpageTitle = settingsRoute.title ?? settingsRoute.id;
   const legacyRouteId: string = settingsRoute.id;
