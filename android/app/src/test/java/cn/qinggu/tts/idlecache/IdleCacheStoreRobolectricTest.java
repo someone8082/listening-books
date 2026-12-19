@@ -134,6 +134,22 @@ public class IdleCacheStoreRobolectricTest {
     }
 
     @Test
+    public void exportOwnerGuardsLateCompletionAndManualStop() throws Exception {
+        writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", false));
+        IdleCacheStore store = IdleCacheStore.getInstance(context);
+        store.pause(false, "export", "first");
+        assertTrue(store.isPaused());
+        assertTrue(store.markRetryWait("late worker") == null);
+        assertTrue(store.resume(null, null, "stale") == null);
+        assertTrue(store.isPaused());
+        assertEquals("running", store.resume(null, null, "first").getString("status"));
+        store.pause(false, "export", "second");
+        store.manualStop(BOOK_ID);
+        assertTrue(store.resume(null, null, "second") == null);
+        assertTrue(store.isManualStopped());
+    }
+
+    @Test
     public void manualStopStripsKeysDeletesRefsAndRejectsResume() throws Exception {
         writeState(runningState(BOOK_ID, ENDPOINT_A, "key-A", false));
         IdleCacheStore store = IdleCacheStore.getInstance(context);

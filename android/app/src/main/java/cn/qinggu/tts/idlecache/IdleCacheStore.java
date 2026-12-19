@@ -321,6 +321,30 @@ public final class IdleCacheStore {
         }
     }
 
+    public JSONArray exportKeys(String owner) throws JSONException {
+        synchronized (lock) {
+            JSONObject state = loadStateLocked();
+            JSONArray keys = new JSONArray();
+            if (state == null || !owner.equals(state.optString("exportOwner"))) return keys;
+            JSONArray chapters = state.getJSONArray("chapters");
+            for (int i = 0; i < chapters.length(); i++) {
+                JSONArray segments = chapters.getJSONObject(i).getJSONArray("segments");
+                for (int n = 0; n < segments.length(); n++) {
+                    JSONObject seg = segments.getJSONObject(n);
+                    if (!seg.optBoolean("done")) keys.put(seg.getString("cacheKey"));
+                }
+            }
+            return keys;
+        }
+    }
+
+    public boolean isPaused() {
+        synchronized (lock) {
+            JSONObject state = loadStateLocked();
+            return state != null && "paused".equals(state.optString("status"));
+        }
+    }
+
     public boolean isPausedForPlayback() {
         synchronized (lock) {
             JSONObject state = loadStateLocked();
@@ -448,6 +472,9 @@ public final class IdleCacheStore {
         EnqueueOutcome outcome;
         synchronized (lock) {
             JSONObject existing = loadStateLocked();
+            if (existing != null && existing.has("exportOwner")) {
+                throw new IllegalStateException("导出期间暂不能追加缓存");
+            }
             boolean appendToSameBook = false;
             if (isActiveQueue(existing)) {
                 String existingBookId = existing.optString("bookId", "");
@@ -728,7 +755,7 @@ public final class IdleCacheStore {
         JSONObject snapshotToEmit = null;
         synchronized (lock) {
             JSONObject state = loadStateLocked();
-            if (state == null || state.optBoolean("manualStopped", false) || state.optBoolean("pausedForPlayback", false)) {
+            if (state == null || state.optBoolean("manualStopped", false) || "paused".equals(state.optString("status")) || state.optBoolean("pausedForPlayback", false)) {
                 return null;
             }
             if (state.optBoolean("pendingEndpointDecision", false)) {
@@ -941,7 +968,7 @@ public final class IdleCacheStore {
                         ch.put("state", "done");
                     }
                     state.put("cooldownUntil", 0L);
-                    if (!state.optBoolean("pendingEndpointDecision", false)) {
+                    if (!state.optBoolean("pendingEndpointDecision", false) && !"paused".equals(state.optString("status"))) {
                         state.put("message", "");
                     }
                 } catch (JSONException ignored) {
@@ -961,7 +988,7 @@ public final class IdleCacheStore {
         synchronized (lock) {
             JSONObject state = loadStateLocked();
             if (state == null || state.optBoolean("manualStopped", false)
-                || state.optBoolean("pausedForPlayback", false) || state.optBoolean("pendingEndpointDecision", false)) {
+                || "paused".equals(state.optString("status")) || state.optBoolean("pausedForPlayback", false) || state.optBoolean("pendingEndpointDecision", false)) {
                 return null;
             }
             try {
@@ -1028,7 +1055,7 @@ public final class IdleCacheStore {
                 // 不可恢复错误：不结算、不resurrect为 running，交回 Worker 结束
                 return new FinishOutcome(true, buildSanitizedSnapshotLocked(state));
             }
-            if (state.optBoolean("manualStopped", false) || state.optBoolean("pausedForPlayback", false)) {
+            if (state.optBoolean("manualStopped", false) || "paused".equals(state.optString("status")) || state.optBoolean("pausedForPlayback", false)) {
                 return new FinishOutcome(true, buildSanitizedSnapshotLocked(state));
             }
             if (hasUndoneSegmentsLocked(state)) {
@@ -1168,17 +1195,27 @@ public final class IdleCacheStore {
 
     @Nullable
     public JSONObject pause(boolean forPlayback, @NonNull String reason) throws IOException {
+        return pause(forPlayback, reason, null);
+    }
+
+    @Nullable
+    public JSONObject pause(boolean forPlayback, @NonNull String reason, @Nullable String owner) throws IOException {
         JSONObject snapshot;
         synchronized (lock) {
             JSONObject state = loadStateLocked();
             if (state == null || state.optBoolean("manualStopped", false)) {
                 return state == null ? null : buildSanitizedSnapshotLocked(state);
             }
+            if (owner != null && (!"running".equals(state.optString("status"))
+                || state.optBoolean("pendingEndpointDecision") || !hasPendingSegmentsLocked(state))) {
+                return buildSanitizedSnapshotLocked(state);
+            }
             if (!isActiveQueue(state)) {
                 return buildSanitizedSnapshotLocked(state);
             }
             revertRunningChaptersLocked(state);
             try {
+                state.put("exportOwner", owner);
                 state.put("pausedForPlayback", forPlayback);
                 state.put("status", "paused");
                 state.put("phase", "paused");
@@ -1201,7 +1238,7 @@ public final class IdleCacheStore {
         synchronized (lock) {
             JSONObject state = loadStateLocked();
             if (state == null || state.optBoolean("manualStopped", false)
-                || state.optBoolean("pausedForPlayback", false) || state.optBoolean("pendingEndpointDecision", false)) {
+                || "paused".equals(state.optString("status")) || state.optBoolean("pausedForPlayback", false) || state.optBoolean("pendingEndpointDecision", false)) {
                 return null;
             }
             revertRunningChaptersLocked(state);
@@ -1223,10 +1260,22 @@ public final class IdleCacheStore {
 
     @Nullable
     public JSONObject resume(@Nullable JSONObject optionalMimo, @Nullable JSONObject optionalVoices) throws IOException {
+        return resume(optionalMimo, optionalVoices, null);
+    }
+
+    @Nullable
+    public JSONObject resume(@Nullable JSONObject optionalMimo, @Nullable JSONObject optionalVoices,
+                             @Nullable String owner) throws IOException {
         JSONObject snapshot;
         synchronized (lock) {
             JSONObject state = loadStateLocked();
-            if (state == null || state.optBoolean("manualStopped", false) || !hasPendingSegmentsLocked(state)) {
+            if (owner != null && (state == null || !owner.equals(state.optString("exportOwner"))
+                || !"paused".equals(state.optString("status")) || state.optBoolean("pendingEndpointDecision")
+                || state.optBoolean("manualStopped"))) return null;
+            if (owner == null && state != null && state.has("exportOwner")) {
+                throw new IllegalStateException("导出尚未结束，请稍后继续");
+            }
+            if (state == null || state.optBoolean("manualStopped", false) || (owner == null && !hasPendingSegmentsLocked(state))) {
                 throw new IllegalStateException("当前没有可恢复的后台缓存队列");
             }
             if ("error".equals(state.optString("status", "")) && !state.optBoolean("recoverable", false)) {
@@ -1285,6 +1334,7 @@ public final class IdleCacheStore {
                     cfg.put("rateLimitCooldownSec", optionalMimo.optInt("rateLimitCooldownSec", 60));
                     configs.put(resumeEndpoint, cfg);
                 }
+                state.remove("exportOwner");
                 state.put("manualStopped", false);
                 state.put("pausedForPlayback", false);
                 state.put("status", "running");
@@ -1326,6 +1376,7 @@ public final class IdleCacheStore {
                 return buildSanitizedSnapshotLocked(state);
             }
             try {
+                state.remove("exportOwner");
                 state.put("manualStopped", true);
                 state.put("pausedForPlayback", false);
                 state.put("pendingEndpointDecision", false);
@@ -1478,6 +1529,7 @@ public final class IdleCacheStore {
             out.put("recoverable", state.optBoolean("recoverable", false));
             out.put("manualStopped", state.optBoolean("manualStopped", false));
             out.put("pausedForPlayback", state.optBoolean("pausedForPlayback", false));
+            if (state.has("exportOwner")) out.put("exportOwner", state.getString("exportOwner"));
             out.put("nativeBackground", true);
             out.put("chapters", outChapters);
         } catch (JSONException ignored) {

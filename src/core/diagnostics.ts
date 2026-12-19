@@ -25,7 +25,7 @@ export interface DiagEntry {
   detail?: unknown;
 }
 
-const MAX_ENTRIES = 200;
+const MAX_ENTRIES = 1500;
 const MAX_TEXT_LENGTH = 800;
 
 export interface TelemetryCounters {

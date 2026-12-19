@@ -1,3 +1,4 @@
+import { formatTaskRate } from '../core/exportQueue';
 /**
  * 应用级 AI 角色解析队列（单章 / 全书续跑 / 重跑全书续跑）
  *
@@ -35,6 +36,7 @@ import { isDbWritesBlocked } from '../storage/db';
 
 export interface AiAnnotationProgress {
   retryMessage?: string;
+  batchMessage?: string;
   status: 'running' | 'paused' | 'done' | 'cancelled' | 'error';
   mode: 'chapter' | 'book';
   bookId: string;
@@ -162,10 +164,18 @@ async function runSingleChapter(
 }> {
   const startEpoch = getRestoreEpoch();
   const liveCharacters = await loadLatestCharacters(bookId);
+  const started = Date.now();
   const result = await annotateChapter(
     boundLlm,
     {
       lines: chapter.lines.map((l) => l.text),
+      onBatchProgress: (done, total) => {
+        if (signal.aborted) return;
+        const message = `第 ${chapter.index + 1} 章 · 本章已处理 ${done}/${total} 句` +
+          (done === total ? ' · 正在校验' : formatTaskRate(done, total, Date.now() - started));
+        aiAnnotationProgress.set(old => old?.bookId === bookId && old.status === 'running'
+          ? { ...old, message, batchMessage: message, retryMessage: undefined } : old);
+      },
       lineIsDialogue: chapter.lines.map((l) => l.isDialogue),
       manualSpeakerFlags: chapter.lines.map((l) => Boolean(l.manualSpeaker)),
       // 读实时角色表（含别名与性别年龄），避免全书连跑沿用旧闭包导致角色分裂或性别漂移

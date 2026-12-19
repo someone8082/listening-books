@@ -199,7 +199,7 @@ public final class IdleCacheForegroundService extends Service {
         boolean terminal;
         try {
             terminal = !store.hasPendingSegments() || store.isManualStopped()
-                || store.isPausedForPlayback() || store.isPendingEndpointDecision() || store.isUnrecoverableError();
+                || store.isPaused() || store.isPendingEndpointDecision() || store.isUnrecoverableError();
         } catch (Exception e) {
             terminal = true;
         }

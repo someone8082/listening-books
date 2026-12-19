@@ -1,3 +1,4 @@
+import { formatTaskRate } from '../core/exportQueue';
 import { useEffect, useState } from 'preact/hooks';
 import {
   MIMO_PRESET_VOICES,
@@ -202,6 +203,10 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
   const retryWait = progress?.status === 'error' && Boolean(progress.recoverable);
   const activeQueue = running || paused || retryWait;
   const result = activeQueue || showResult ? progress : null;
+  const [baseline, setBaseline] = useState({ ready: 0, at: 0 });
+  useEffect(() => {
+    setBaseline({ ready: result?.ready ?? 0, at: Date.now() });
+  }, [open, result?.bookId, result?.status, result?.cacheableTotal]);
   const sameBookQueue = result?.bookId === input.book.id;
   // 进度严格按可缓存 MiMo 句数计算，不把跳过的系统离线句算进已完成
   const percent =
@@ -365,7 +370,7 @@ export function IdleCacheDialog({ activeIndex, onClose, ...input }: IdleCacheDia
 
             <p>
               可缓存音频已就绪 {result.ready}/{result.cacheableTotal} 句（{percent}%）· 复用已有缓存{' '}
-              {result.hits} 句
+              {result.hits} 句{running && baseline.at > 0 && formatTaskRate(result.ready - baseline.ready, result.cacheableTotal - baseline.ready, Date.now() - baseline.at)}
             </p>
             {result.offline > 0 ? (
               <p class="field__hint">

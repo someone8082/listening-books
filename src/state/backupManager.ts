@@ -520,7 +520,14 @@ async function uploadBookBundleChunks(
 
   const allKeys = Object.keys(expectedHashes);
   // 传入 expectedHashes：损坏或摘要不符的分片不会命中 existing，迫使重新上传自愈（P1-5）
-  const existing = await bridge.hasChunks('books', allKeys, expectedHashes);
+  // Bound each native lock hold and yield between batches without skipping verification.
+  const existing = new Set<string>();
+  for (let i = 0; i < allKeys.length; i += 48) {
+    const batch = allKeys.slice(i, i + 48);
+    const hashes = Object.fromEntries(batch.map(key => [key, expectedHashes[key]]));
+    for (const key of await bridge.hasChunks('books', batch, hashes)) existing.add(key);
+    if (i + 48 < allKeys.length) await new Promise(resolve => setTimeout(resolve, 0));
+  }
 
   if (!existing.has(metaKey)) {
     await bridge.putChunk({ category: 'books', key: metaKey, text: metaJson, sha256: metaSha });

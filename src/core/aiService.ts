@@ -1263,6 +1263,7 @@ export interface AnnotateChapterInput {
   signal?: AbortSignal;
   /** 每批句数，默认 80；遇截断自动折半重试 */
   batchSize?: number;
+  onBatchProgress?: (done: number, total: number) => void;
 }
 
 const MIN_SPLIT_BATCH_SIZE = 10;
@@ -1574,6 +1575,7 @@ export async function annotateChapter(
     const end = Math.min(input.lines.length, cursor + Math.max(1, step));
     await processBatch(cursor, end, 0, false);
     cursor = end;
+    input.onBatchProgress?.(cursor, input.lines.length);
   }
 
   // 覆盖率检查与限次定向补试（最多 2 轮 × 20 句）：

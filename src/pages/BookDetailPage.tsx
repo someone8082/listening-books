@@ -154,9 +154,14 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeTarget, setMergeTarget] = useState('');
   const [detailedDirecting, setDetailedDirectingView] = useState(aiDetailedDirectingStore.get);
+  const [pendingSwitch, setPendingSwitch] = useState<{ from: string; to: string } | null>(null);
   const [switchBusy, setSwitchBusy] = useState(false);
   const [matchBusy, setMatchBusy] = useState(false);
   const [aiSnap, setAiSnap] = useState(aiAnnotationProgress.get);
+  useEffect(() => {
+    if (pendingSwitch && (aiSnap?.bookId !== pendingSwitch.from || aiSnap.status !== 'running'
+      || book?.id !== pendingSwitch.to)) setPendingSwitch(null);
+  }, [aiSnap?.bookId, aiSnap?.status, book?.id, pendingSwitch]);
   const [cacheSnap, setCacheSnap] = useState(idleCacheProgress.get);
 
   useEffect(() => {
@@ -267,7 +272,8 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
 
   const switchToHere = async (): Promise<void> => {
     if (!otherTask || switchBusy || aiAnnotationProgress.get()?.bookId !== otherTask.bookId) return;
-    if (!window.confirm(`暂停《${otherTask.bookTitle}》并解析《${book.title}》？已完成章节会保留，当前未完成章节可能需要重新请求。`)) return;
+    if (pendingSwitch?.from !== otherTask.bookId || pendingSwitch.to !== book.id) return;
+    setPendingSwitch(null);
     setSwitchBusy(true);
     try {
       await switchAnnotation(
@@ -390,6 +396,19 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   return (
     <>
       <div class="stack">
+        {pendingSwitch && otherTask?.bookId === pendingSwitch.from && book.id === pendingSwitch.to && (
+          <div class="scrim" onClick={() => setPendingSwitch(null)}>
+            <div class="modal stack" role="alertdialog" aria-modal="true" aria-labelledby="switch-heading"
+              onClick={e => e.stopPropagation()}>
+              <h3 id="switch-heading">切换解析任务？</h3>
+              <p>暂停《{otherTask.bookTitle}》，继续解析《{book.title}》。已完成章节会保留，当前未完成章节可能需要重新请求。</p>
+              <div class="pill-row">
+                <button type="button" class="btn btn--ghost" onClick={() => setPendingSwitch(null)}>取消</button>
+                <button type="button" class="btn btn--primary" onClick={() => void switchToHere()}>确认切换</button>
+              </div>
+            </div>
+          </div>
+        )}
         <section class="book-hero">
           <div class="book-hero__cover" aria-hidden="true">
             {initial}
@@ -550,7 +569,7 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
                     </button>
                     {bookPendingReparse || unparsedCount > 0 ? (
                       <button type="button" class="btn btn--primary" disabled={switchBusy || matchBusy}
-                        onClick={() => void switchToHere()}>
+                        onClick={() => setPendingSwitch({ from: otherTask.bookId, to: book.id })}>
                         {switchBusy ? '正在暂停原书…' : '暂停原书并切换'}
                       </button>
                     ) : null}

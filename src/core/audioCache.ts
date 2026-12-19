@@ -75,14 +75,18 @@ export function notifyAudioCacheChanged(): void {
 }
 
 /** 只读缓存元数据（不读取 Blob 内容），供整章缓存徽章批量查询。 */
+export async function indexedAudioKeys(): Promise<Set<string>> {
+  const db = await openDb();
+  const keys = await wrapRequest(db.transaction('audioCache').objectStore('audioCache').getAllKeys());
+  return new Set(keys.filter((key): key is string => typeof key === 'string'));
+}
+
 export async function getCachedAudioPresenceBatch(
   keys: readonly string[],
 ): Promise<Record<string, CachedAudioPresence>> {
   const result: Record<string, CachedAudioPresence> = {};
   if (keys.length === 0) return result;
-  const db = await openDb();
-  const idbKeys = await wrapRequest(db.transaction('audioCache').objectStore('audioCache').getAllKeys());
-  const idbSet = new Set(idbKeys.filter((key): key is string => typeof key === 'string'));
+  const idbSet = await indexedAudioKeys();
   const native = await hasNativeCachedAudioBatch([...keys]);
   for (const key of keys) {
     result[key] = idbSet.has(key)

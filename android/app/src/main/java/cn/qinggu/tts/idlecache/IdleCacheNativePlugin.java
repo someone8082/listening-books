@@ -315,6 +315,50 @@ public final class IdleCacheNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void beginExport(PluginCall call) {
+        runIo(call, () -> {
+            String owner = java.util.UUID.randomUUID().toString();
+            IdleCacheStore store = IdleCacheStore.getInstance(getContext());
+            JSONObject snap = store.pause(false, "正在导出，稍后自动继续缓存", owner);
+            if (snap != null && owner.equals(snap.optString("exportOwner"))) {
+                IdleCacheDiagnostics.record(getContext(), "export.hold", "drain");
+                IdleCacheWorker.awaitDrain();
+                resolveWithState(call, store.getSnapshot());
+            } else {
+                resolveWithState(call, null);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void exportKeys(PluginCall call) {
+        runIo(call, () -> {
+            JSObject result = new JSObject();
+            result.put("keys", IdleCacheStore.getInstance(getContext()).exportKeys(call.getString("owner", "")));
+            call.resolve(result);
+        });
+    }
+
+    @PluginMethod
+    public void endExport(PluginCall call) {
+        runIo(call, () -> {
+            IdleCacheStore store = IdleCacheStore.getInstance(getContext());
+            String owner = call.getString("owner", "");
+            if (owner.isEmpty()) throw new IllegalArgumentException("缺少导出任务标识");
+            JSONObject snap = store.resume(null, null, owner);
+            if (snap != null) {
+                if (!store.hasPendingSegments()) {
+                    store.finishIfDrained();
+                } else if (!IdleCacheForegroundService.start(getContext())) {
+                    IdleCacheController.scheduleWork(getContext(), true);
+                }
+                IdleCacheDiagnostics.record(getContext(), "export.release", "resumed");
+            }
+            resolveWithState(call, store.getSnapshot());
+        });
+    }
+
+    @PluginMethod
     public void pause(PluginCall call) {
         final boolean forPlayback = Boolean.TRUE.equals(call.getBoolean("forPlayback", false));
         final String reason = call.getString("reason", "已暂停缓存，待办章节与已缓存音频均已保留。");

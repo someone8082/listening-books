@@ -9,7 +9,7 @@
  */
 
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
-import { getCachedAudio, hashKey } from '../core/audioCache';
+import { getCachedAudio, hashKey, indexedAudioKeys } from '../core/audioCache';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
 import { logDiag } from '../core/diagnostics';
 import { isTimeoutError } from '../core/httpClient';
@@ -545,6 +545,10 @@ export async function syncIdleCacheFromNative(): Promise<IdleCacheProgress | nul
       bridge.getNotificationPermissionStatus().catch(() => ({ state: 'granted' as const })),
     ]);
     setNotificationPermissionState(perm.state);
+    if (isFirstInit && state?.exportOwner && !exportActive) {
+      await finishExport(state);
+      return idleCacheProgress.get();
+    }
     return applyNativeSnapshot(state, { fromInit: isFirstInit });
   } catch {
     return idleCacheProgress.get();
@@ -652,7 +656,12 @@ async function importIndexedDbAudioToNative(input: IdleCacheInput): Promise<numb
   const payload = buildNativeEnqueuePayload(input);
   const keys: string[] = [];
   for (const ch of payload.chapters) for (const seg of ch.segments) keys.push(seg.cacheKey);
-  if (keys.length === 0) return 0;
+  return importAudioKeys(keys, input.book.id);
+}
+
+async function importAudioKeys(keys: string[], bookId: string): Promise<number> {
+  const bridge = getNativeIdleCacheBridge();
+  if (!bridge?.importCachedAudio || keys.length === 0) return 0;
   const inNative = await hasNativeCachedAudioBatch(keys);
   const importedKeys: string[] = [];
   const failures: Array<{ key: string; message: string }> = [];
@@ -665,7 +674,7 @@ async function importIndexedDbAudioToNative(input: IdleCacheInput): Promise<numb
       if (bytes.byteLength === 0) continue;
       const result = await bridge.importCachedAudio({
         key,
-        bookId: entry.bookId || input.book.id,
+        bookId: entry.bookId || bookId,
         mimeType: entry.mimeType === 'audio/wav' ? 'audio/wav' : 'audio/mpeg',
         base64: bytesToBase64(bytes),
       });
@@ -1317,4 +1326,60 @@ export function resetIdleCacheForTest(): void {
   setNotificationPermissionState('prompt');
   savePersistedIdleQueue(null);
   idleCacheProgress.set(null);
+}
+
+
+let exportActive = false;
+
+async function finishExport(state: NativeIdleCacheStateSnapshot): Promise<void> {
+  const bridge = getNativeIdleCacheBridge();
+  const owner = state.exportOwner;
+  if (!owner || !bridge?.endExport || !bridge.exportKeys) return;
+  try {
+    const { keys } = await bridge.exportKeys({ owner });
+    const local = await indexedAudioKeys();
+    const imported = await importAudioKeys(keys.filter(key => local.has(key)), state.bookId);
+    if (playerEngine.getSnapshot().status === 'playing') {
+      await pauseIdleCache('播放优先，暂停缓存并保留进度', { forPlayback: true });
+      return;
+    }
+    const result = await bridge.endExport({ owner });
+    applyNativeSnapshot(result.state);
+    logDiag('info', 'export.cache_released', { imported, status: result.state?.status });
+  } catch (error) {
+    logDiag('error', 'export.cache_release_failed', { reason: String(error) });
+    if ((await bridge.getState()).state?.exportOwner === owner) {
+      await pauseIdleCache('同步缓存失败，进度已保存，请稍后继续缓存');
+    }
+  }
+}
+
+/** Only the task which suspended this queue may release it. */
+export async function holdCacheForExport(): Promise<() => Promise<void>> {
+  const bridge = getNativeIdleCacheBridge();
+  if (bridge?.beginExport) {
+    exportActive = true;
+    try {
+      const { state } = await bridge.beginExport();
+      if (state?.exportOwner) {
+        applyNativeSnapshot(state);
+        logDiag('info', 'export.cache_held');
+      }
+      return async () => {
+        try { if (state?.exportOwner) await finishExport(state); }
+        finally { exportActive = false; }
+      };
+    } catch (error) {
+      exportActive = false;
+      throw error;
+    }
+  }
+  const current = session;
+  const reason = '正在导出，稍后自动继续缓存';
+  const running = current && idleCacheProgress.get()?.status === 'running';
+  if (running) await pauseIdleCache(reason);
+  return async () => {
+    if (running && current === session && !current.manualStop && current.pauseReason === reason &&
+        playerEngine.getSnapshot().status !== 'playing') resumeIdleCache();
+  };
 }

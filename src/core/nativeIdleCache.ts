@@ -93,6 +93,7 @@ export interface NativeIdleCacheStateSnapshot {
   recoverable?: boolean;
   manualStopped?: boolean;
   pausedForPlayback?: boolean;
+  exportOwner?: string;
   nativeBackground?: boolean;
   chapters: NativeIdleCacheChapterItem[];
 }
@@ -135,6 +136,9 @@ export interface NativeIdleCacheBridge {
     skippedDuplicates: number;
     state: NativeIdleCacheStateSnapshot;
   }>;
+  beginExport?(): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  exportKeys?(options: { owner: string }): Promise<{ keys: string[] }>;
+  endExport?(options: { owner: string }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
   pause(options: { forPlayback?: boolean; reason?: string }): Promise<{
     state: NativeIdleCacheStateSnapshot | null;
   }>;
@@ -193,6 +197,9 @@ interface CapacitorIdleCachePlugin {
     skippedDuplicates: number;
     state: NativeIdleCacheStateSnapshot;
   }>;
+  beginExport(): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
+  exportKeys(options: { owner: string }): Promise<{ keys: string[] }>;
+  endExport(options: { owner: string }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
   pause(options: { forPlayback?: boolean; reason?: string }): Promise<{
     state: NativeIdleCacheStateSnapshot | null;
   }>;
@@ -265,6 +272,9 @@ function createAndroidBridge(): NativeIdleCacheBridge {
     getNotificationPermissionStatus: () => holder.plugin.getNotificationPermissionStatus(),
     requestNotificationPermission: () => holder.plugin.requestNotificationPermission(),
     enqueueChapters: (payload) => holder.plugin.enqueueChapters(payload),
+    beginExport: () => holder.plugin.beginExport(),
+    exportKeys: (options) => holder.plugin.exportKeys(options),
+    endExport: (options) => holder.plugin.endExport(options),
     pause: (options) => holder.plugin.pause(options),
     resume: (options) => holder.plugin.resume(options),
     stop: (options) => holder.plugin.stop(options),

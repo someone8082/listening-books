@@ -100,11 +100,12 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
         : undefined;
     lastProgressCompleted = completedChapters;
     lastProgressChapterId = nextCurrentId;
-    const label = state.retryMessage ?? `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
+    const label = state.retryMessage ?? state.batchMessage ?? `正在解析第 ${currentChapterNumber} / ${bookChapterCount} 章`;
     host.progress(
       JSON.stringify({
         mode,
         retryMessage: state.retryMessage,
+        batchMessage: state.batchMessage,
         currentChapterNumber,
         bookChapterCount,
         completedChapters,

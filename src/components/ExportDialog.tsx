@@ -19,6 +19,8 @@ import {
   synthesizeSegmentAudio,
   type ChapterExportabilityReport,
 } from '../state/player';
+import { runExport, formatTaskRate } from '../core/exportQueue';
+import { holdCacheForExport } from '../state/idleCache';
 import { useAppStore } from '../state/store';
 
 interface ExportDialogProps {
@@ -53,6 +55,7 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
   const [cooldownSec, setCooldownSec] = useState(0);
   const [precheck, setPrecheck] = useState<ChapterExportabilityReport | null>(null);
   const [artifact, setArtifact] = useState<ExportedArtifact | null>(null);
+  const started = useRef(0);
   const aborterRef = useRef<AbortController | null>(null);
 
   const total = chapter?.lines.length ?? 0;
@@ -128,6 +131,7 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
     const aborter = new AbortController();
     aborterRef.current = aborter;
     setStatus('running');
+    started.current = Date.now();
     setDone(0);
     setCached(0);
     setMessage('');
@@ -140,8 +144,8 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
       skipOfflineLines,
     });
 
-    void (async () => {
-      try {
+    void runExport(holdCacheForExport, async release => {
+        if (aborter.signal.aborted) return;
         const chunks: Array<{ bytes: Uint8Array; mimeType: string }> = [];
         const segments = planChapterExportSegments(targetChapter);
         let cachedCount = 0;
@@ -217,7 +221,8 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
             cachedLines: art.cachedCount,
             sha256: art.sha256.slice(0, 16),
           });
-          await invokeNativeShare(art);
+          await release();
+          if (!aborter.signal.aborted) await invokeNativeShare(art);
         } else {
           const digest = await sha256Hex(result.bytes);
           const art: ExportedArtifact = {
@@ -253,16 +258,15 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
           setStatus('done');
           setMessage(formatDoneSummary(art));
         }
-      } catch (error) {
+    }).catch((error: unknown) => {
         if (aborter.signal.aborted) return;
         const msg = error instanceof Error ? error.message : '导出失败';
         logDiag('error', 'export.failed', { ...describeError(error), chapter: targetChapter.title });
         setStatus('error');
         setMessage(msg);
-      } finally {
-        if (aborterRef.current === aborter) aborterRef.current = null;
-      }
-    })();
+    }).finally(() => {
+      if (aborterRef.current === aborter) aborterRef.current = null;
+    });
   };
 
   useEffect(() => {
@@ -293,7 +297,7 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
       aborterRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, chapter, bookTitle]);
+  }, [open, chapter?.id, bookTitle]);
 
   if (!open || !chapter) return null;
 
@@ -343,7 +347,7 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
         ) : (
           <p class="modal__body">
             {status === 'running'
-              ? `正在合成 ${done} / ${total} 句 · 命中缓存 ${cached} 句${
+              ? `正在合成 ${done} / ${total} 句 · 命中缓存 ${cached} 句${formatTaskRate(done, total, Date.now() - started.current)}${
                   cooldownSec > 0 ? ` · 限流冷却 ${cooldownSec}s` : ''
                 }`
               : message}

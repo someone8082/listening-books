@@ -60,6 +60,12 @@ public final class IdleCacheWorker extends Worker {
     /** 当前正在合成的段级缓存键（供播放端交接，避免前后台对同一段重复合成）。 */
     private static volatile String currentInFlightCacheKey = null;
 
+    // Called only from the plugin IO executor after durable pause. Let the current HTTP finish.
+    static void awaitDrain() {
+        EXECUTOR_LOCK.lock();
+        EXECUTOR_LOCK.unlock();
+    }
+
     public IdleCacheWorker(@NonNull Context context, @NonNull WorkerParameters workerParams) {
         super(context, workerParams);
     }
@@ -97,7 +103,7 @@ public final class IdleCacheWorker extends Worker {
 
         EXECUTOR_LOCK.lock();
         try {
-            if (isStopped() || store.isManualStopped() || store.isPausedForPlayback()
+            if (isStopped() || store.isManualStopped() || store.isPaused()
                 || store.isPendingEndpointDecision() || store.isUnrecoverableError() || !store.hasPendingSegments()) {
                 IdleCacheNotifier.cancel(appContext);
                 return Result.success();
@@ -111,7 +117,7 @@ public final class IdleCacheWorker extends Worker {
             }
 
             while (!isStopped()) {
-                if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()
+                if (store.isManualStopped() || store.isPaused() || store.isPendingEndpointDecision()
                     || store.isUnrecoverableError()) {
                     IdleCacheNotifier.cancel(appContext);
                     return Result.success();
@@ -125,7 +131,7 @@ public final class IdleCacheWorker extends Worker {
                 }
 
                 if (task == null) {
-                    if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()
+                    if (store.isManualStopped() || store.isPaused() || store.isPendingEndpointDecision()
                         || store.isUnrecoverableError()) {
                         IdleCacheNotifier.cancel(appContext);
                         return Result.success();
@@ -243,7 +249,7 @@ public final class IdleCacheWorker extends Worker {
         @NonNull IdleCacheStore store,
         @NonNull String message
     ) {
-        if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()) {
+        if (store.isManualStopped() || store.isPaused() || store.isPendingEndpointDecision()) {
             IdleCacheNotifier.cancel(appContext);
             return Result.success();
         }
@@ -263,13 +269,17 @@ public final class IdleCacheWorker extends Worker {
         if (!IdleCacheForegroundService.isRunning()) {
             IdleCacheNotifier.cancel(appContext);
         }
-        if (store.isManualStopped() || store.isPausedForPlayback() || store.isPendingEndpointDecision()) {
+        if (store.isManualStopped() || store.isPaused() || store.isPendingEndpointDecision()) {
             return Result.success();
         }
         int reason = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             ? getStopReason()
             : WorkInfo.STOP_REASON_UNKNOWN;
         IdleCacheDiagnostics.record(appContext, "worker.stop", "reason=" + reason);
+        if (reason == WorkInfo.STOP_REASON_CANCELLED_BY_APP) {
+            // A replacement or explicit cancellation owns the next state.
+            return Result.success();
+        }
         if (reason == WorkInfo.STOP_REASON_FOREGROUND_SERVICE_TIMEOUT) {
             try {
                 store.markRetryWait(
@@ -282,7 +292,7 @@ public final class IdleCacheWorker extends Worker {
         }
         try {
             store.markRetryWait(
-                "后台缓存被系统暂停（网络变化或后台配额限制），已保存进度，系统允许后自动只补缺段。"
+                "后台任务中断（原因码 " + reason + "），已保留进度。若未自动恢复，请点「重试继续」。"
             );
         } catch (IOException ignored) {
             // ignore
@@ -512,7 +522,7 @@ public final class IdleCacheWorker extends Worker {
     }
 
     private boolean shouldAbort(@NonNull IdleCacheStore store) {
-        return isStopped() || store.isManualStopped() || store.isPausedForPlayback()
+        return isStopped() || store.isManualStopped() || store.isPaused()
             || store.isPendingEndpointDecision();
     }
 

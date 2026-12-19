@@ -104,12 +104,12 @@ describe('诊断日志脱敏', () => {
     expect(JSON.stringify(summary)).not.toContain('demoValue12345');
   });
 
-  it('环形缓冲只保留最近 200 条', () => {
-    for (let i = 0; i < 205; i += 1) logDiag('info', `e${i}`);
+  it('环形缓冲只保留最近 1500 条', () => {
+    for (let i = 0; i < 1505; i += 1) logDiag('info', `e${i}`);
     const entries = getDiagnostics();
-    expect(entries).toHaveLength(200);
+    expect(entries).toHaveLength(1500);
     expect(entries[0].event).toBe('e5');
-    expect(entries[199].event).toBe('e204');
+    expect(entries[1499].event).toBe('e1504');
   });
 
   it('installGlobalDiagnostics 幂等，且捕获未处理异常', () => {
