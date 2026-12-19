@@ -861,7 +861,7 @@ export async function applyAnnotation(
       ...existing,
       gender: keepGender ? existing.gender : (ac.gender ?? existing.gender),
       ageGroup: keepAge ? existing.ageGroup : (ac.ageGroup ?? existing.ageGroup),
-      voiceDescription: ac.voiceDescription || existing.voiceDescription,
+      // 声音描述参与整本书的合成与缓存键。只在建角时采纳 AI 建议，已有空值也保留。
       aliases: mergedAliases,
     };
     characters[idx] = updated;

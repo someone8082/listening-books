@@ -30,7 +30,7 @@ interface ExportDialogProps {
   onClose: () => void;
 }
 
-type ExportStatus = 'idle' | 'confirm' | 'running' | 'sharing' | 'done' | 'error';
+type ExportStatus = 'idle' | 'confirm' | 'running' | 'sharing' | 'done' | 'cancelled' | 'error';
 
 interface ExportedArtifact {
   fileName: string;
@@ -326,7 +326,9 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
                 ? '正在打开系统分享'
                 : status === 'done'
                   ? '导出完成'
-                  : '导出失败'}
+                  : status === 'cancelled'
+                    ? '已取消导出'
+                    : '导出失败'}
         </h2>
 
         {status === 'confirm' && precheck ? (
@@ -383,8 +385,8 @@ export function ExportDialog({ open, chapter, bookTitle, onClose }: ExportDialog
               onClick={() => {
                 aborterRef.current?.abort();
                 logDiag('info', 'export.canceled_by_user', { chapter: chapter.title, done, total });
-                setStatus('error');
-                setMessage('已取消导出');
+                setStatus('cancelled');
+                setMessage('本次导出已停止，已缓存的音频会保留。');
               }}
             >
               取消

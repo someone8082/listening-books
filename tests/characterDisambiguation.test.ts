@@ -16,7 +16,9 @@ import {
   detectDisambiguationCandidates,
   previewDisambiguationImpact,
 } from '../src/core/characterDisambiguation';
-import { makeNarratorCharacter } from '../src/core/characterBinding';
+import { makeNarratorCharacter, resolveVoiceForLine } from '../src/core/characterBinding';
+import { DEFAULT_SETTINGS } from '../src/storage/settings';
+import { buildCacheKey } from '../src/core/audioCache';
 import {
   appStore,
   applyAnnotation,
@@ -214,6 +216,39 @@ function buildDisambiguationFixture(): {
 
 beforeEach(async () => {
   await clearAllStores();
+});
+
+it('后章解析保留前章旁白、人工空描述及已绑定音色的缓存键，新角色仍采用初始描述', async () => {
+  const { book, chapters, characters } = buildDisambiguationFixture();
+  const narrator = characters.find(c => c.isNarrator)!;
+  const actor = characters.find(c => c.name === '顾队')!;
+  narrator.engine = 'mimo_preset';
+  narrator.presetVoice = '冰糖';
+  narrator.voiceDescription = '沉稳';
+  actor.voiceDescription = '清亮';
+  const manual = characters.find(c => c.name === '顾沉')!;
+  manual.manualProfile = true;
+  const key = (c: CharacterProfile) => {
+    const line = { ...chapters[0].lines[0], speakerId: c.id };
+    const settings = { ...DEFAULT_SETTINGS, mimo: { ...DEFAULT_SETTINGS.mimo, apiKey: 'fixture' } };
+    const plan = resolveVoiceForLine({ line, book, characters: [c], clonedVoices: [], settings });
+    if (c.engine === 'mimo_preset') expect(plan.engine).toBe('mimo_preset');
+    return buildCacheKey({ ...plan, style: plan.styleKey, text: line.text });
+  };
+  await saveBookWithChapters(book, chapters, characters);
+  await openBook(BOOK_ID);
+  await applyAnnotation(BOOK_ID, chapters[1].id, {
+    characters: ['旁白', '顾队', '顾沉', '陆禾'].map(name => ({ name, voiceDescription: '急促' })),
+    lines: [{ i: 0, speaker: '陆禾' }], omitPlainNarrator: false,
+  });
+  const after = await listCharacters(BOOK_ID);
+  for (const initial of [narrator, actor, manual]) {
+    const saved = after.find(c => c.id === initial.id)!;
+    expect(saved.voiceDescription).toBe(initial.voiceDescription);
+    expect(key(saved)).toBe(key(initial));
+  }
+  expect(after.find(c => c.name === '陆禾')?.voiceDescription).toBe('急促');
+  expect(key({ ...actor, voiceDescription: '用户改声' })).not.toBe(key(actor));
 });
 
 describe('M1-2 模糊人物消歧检测引擎（纯逻辑）', () => {
