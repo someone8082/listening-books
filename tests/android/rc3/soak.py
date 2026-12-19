@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 from time import monotonic as clock
 M=json.loads((O/'apk-identity.json').read_text(encoding='utf8'))['files']['mocktest']
-assert M['versionCode']==31 and M['package']==q.PKG=='cn.qinggu.tts.mocktest'
+assert M['versionCode']==({Path('logs/rc4'):32,Path('logs/rc4/build33'):33,Path('logs/rc4/build34'):34}.get(O,31)) and M['package']==q.PKG=='cn.qinggu.tts.mocktest'
 def check():
  assert q.PKG==M['package']
  verify(M['fileSha256'])

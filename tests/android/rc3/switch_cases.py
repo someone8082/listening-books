@@ -67,6 +67,7 @@ def switches():
   select(k)
   wait(lambda:visible('暂停原书并切换'))
   click('暂停原书并切换')
+  if visible('确认切换'):click('确认切换')
   wait(lambda:visible('暂停解析') and not visible('暂停原书并切换'))
   time.sleep(3.8)
   rows=snap()
