@@ -17,6 +17,7 @@ import type {
 } from '../types/models';
 import { MIMO_PRESET_VOICES } from './mimoTts';
 import { openDb } from '../storage/db';
+import { hashKey } from './audioCache';
 
 export const SYSTEM_DEFAULT_VOICE_ID = 'voice:system:default';
 export const MIMO_DEFAULT_PROVIDER_ID = 'provider-mimo-default';
@@ -362,3 +363,11 @@ export const VOICE_CATEGORY_LABEL: Record<VoiceCategory, string> = {
   custom_tts: '自定义',
   lan_tts: '局域网',
 };
+
+
+/** M3 统一试听机制：内置短试听句 + 独立试听缓存键（同参数复用，零重复请求） */
+export const VOICE_PREVIEW_DEFAULT_TEXT = '窗外的雨渐渐停了，远处的灯火映在青石板上。';
+
+export function buildVoicePreviewCacheKey(voiceId: string, text: string, paramsVersion = 1): string {
+  return hashKey(`voice-preview|${voiceId}|${paramsVersion}|${text.trim()}`);
+}

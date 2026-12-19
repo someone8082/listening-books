@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { useCurrentSettingsRoute } from '../state/settingsRouter';
+import { pushSettingsRoute, useCurrentSettingsRoute } from '../state/settingsRouter';
 import { SettingsSubPage } from './settings/SettingsSubPage';
 import { SettingsHomePage } from './settings/SettingsHomePage';
 import { AppearanceSettingsPage } from './settings/AppearanceSettingsPage';
@@ -15,6 +15,7 @@ import { PlaybackSettingsPage } from './settings/PlaybackSettingsPage';
 import { ParsingSettingsPage } from './settings/ParsingSettingsPage';
 import { ModelProviderOverview } from './settings/ModelProviderOverview';
 import { UsageSettingsPage } from './settings/UsageSettingsPage';
+import { VoiceLibraryPage } from './settings/VoiceLibraryPage';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getAudioCacheTotalBytes, getStoreStats, type StoreStat } from '../storage/db';
 import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
@@ -663,6 +664,7 @@ export function SettingsPage() {
   if (settingsRoute.id === 'playback') return <PlaybackSettingsPage />;
   if (settingsRoute.id === 'parsing') return <ParsingSettingsPage />;
   if (settingsRoute.id === 'usage') return <UsageSettingsPage />;
+  if (settingsRoute.id === 'voice-library') return <VoiceLibraryPage />;
 
   const subpageTitle = settingsRoute.title ?? settingsRoute.id;
   const legacyRouteId: string = settingsRoute.id;
@@ -671,6 +673,17 @@ export function SettingsPage() {
       <div class="stack settings-stack">
         {legacyRouteId === 'voices' ? (
           <>
+        <div class="settings-card">
+          <div class="settings-card__head">
+            <div>
+              <h2 class="settings-card__title">音色管理库（V2.0）</h2>
+              <p class="settings-card__sub">全局独立音色资产 · 分类筛选 / 搜索 / 收藏 / 引用审计 / 安全删除</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn--primary btn--block" onClick={() => pushSettingsRoute({ id: 'voice-library', title: '音色管理库' })}>
+            打开音色管理库
+          </button>
+        </div>
         {/* 1. 我的克隆音色库 */}
         <section class="settings-card">
           <div class="settings-card__head">
