@@ -19,6 +19,9 @@ import { base64ToBytes, bytesToBase64 } from './voiceRecorder';
 
 export const BACKUP_FORMAT = 'qinggu-tts-backup';
 export const BACKUP_VERSION = 1;
+/** V2.0 手动口令加密备份信封格式版本（兼容导入 v1 备份） */
+export const BACKUP_VERSION_V2 = 2;
+const SUPPORTED_BACKUP_VERSIONS = new Set<number>([BACKUP_VERSION, BACKUP_VERSION_V2]);
 export const MIN_PASSPHRASE_LENGTH = 6;
 const PBKDF2_ITERATIONS = 100_000;
 
@@ -31,7 +34,7 @@ export interface BackupPayload {
 
 export interface PlainBackupEnvelope {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION;
+  version: number;
   encrypted: false;
   includesApiKeys: false;
   exportedAt: number;
@@ -40,7 +43,7 @@ export interface PlainBackupEnvelope {
 
 export interface EncryptedBackupEnvelope {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION;
+  version: number;
   encrypted: true;
   includesApiKeys: boolean;
   exportedAt: number;
@@ -208,7 +211,7 @@ export async function serializeBackup(
     );
     const envelope: EncryptedBackupEnvelope = {
       format: BACKUP_FORMAT,
-      version: BACKUP_VERSION,
+      version: BACKUP_VERSION_V2,
       encrypted: true,
       includesApiKeys: sanitizedPayload.includesApiKeys,
       exportedAt: sanitizedPayload.exportedAt,
@@ -229,7 +232,7 @@ export async function serializeBackup(
 
   const envelope: PlainBackupEnvelope = {
     format: BACKUP_FORMAT,
-    version: BACKUP_VERSION,
+    version: BACKUP_VERSION_V2,
     encrypted: false,
     includesApiKeys: false,
     exportedAt: sanitizedPayload.exportedAt,
@@ -251,7 +254,7 @@ export function inspectBackupFile(rawText: string): {
     throw new Error('备份文件不是有效的 JSON');
   }
   const env = parsed as Partial<BackupEnvelope>;
-  if (env?.format !== BACKUP_FORMAT || env?.version !== BACKUP_VERSION) {
+  if (env?.format !== BACKUP_FORMAT || typeof env?.version !== 'number' || !SUPPORTED_BACKUP_VERSIONS.has(env.version)) {
     throw new Error('不支持的备份文件格式或版本');
   }
   return {

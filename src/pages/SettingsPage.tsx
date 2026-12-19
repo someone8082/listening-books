@@ -13,6 +13,8 @@ import { SettingsHomePage } from './settings/SettingsHomePage';
 import { AppearanceSettingsPage } from './settings/AppearanceSettingsPage';
 import { PlaybackSettingsPage } from './settings/PlaybackSettingsPage';
 import { ParsingSettingsPage } from './settings/ParsingSettingsPage';
+import { ModelProviderOverview } from './settings/ModelProviderOverview';
+import { UsageSettingsPage } from './settings/UsageSettingsPage';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getAudioCacheTotalBytes, getStoreStats, type StoreStat } from '../storage/db';
 import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
@@ -660,6 +662,7 @@ export function SettingsPage() {
   if (settingsRoute.id === 'appearance') return <AppearanceSettingsPage />;
   if (settingsRoute.id === 'playback') return <PlaybackSettingsPage />;
   if (settingsRoute.id === 'parsing') return <ParsingSettingsPage />;
+  if (settingsRoute.id === 'usage') return <UsageSettingsPage />;
 
   const subpageTitle = settingsRoute.title ?? settingsRoute.id;
   const legacyRouteId: string = settingsRoute.id;
@@ -1004,6 +1007,7 @@ export function SettingsPage() {
 
         {legacyRouteId === 'models' ? (
           <>
+        <ModelProviderOverview />
         {/* 2. 小米 MiMo 三模型配置 */}
         <section class="settings-card">
           <div class="settings-card__head">

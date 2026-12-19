@@ -6,6 +6,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import cn.qinggu.tts.backup.NativeBackupPlugin;
+import cn.qinggu.tts.credentials.SecureCredentialPlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNativePlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNotifier;
 import com.getcapacitor.BridgeActivity;
@@ -21,6 +22,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(IdleCacheNativePlugin.class);
         registerPlugin(AnnotationPlugin.class);
         registerPlugin(NativeBackupPlugin.class);
+        registerPlugin(SecureCredentialPlugin.class);
         BuildVariantPlugins.register(this);
         super.onCreate(savedInstanceState);
         captureOpenAction(getIntent());

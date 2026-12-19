@@ -81,6 +81,7 @@ export interface Book {
   castMode: 'multi' | 'single';
   /** 书籍级默认克隆音色（覆盖全局默认） */
   defaultClonedVoiceId?: string;
+  defaultVoiceId?: string;
   /** 已完成 AI 解析的章节数 */
   aiParsedChapters: number;
   /** 未完成的「全书解析 / 重跑全书」断点（进行中/暂停/中断时写入，完成或放弃后清除） */
@@ -139,6 +140,7 @@ export interface CharacterProfile {
   gender?: GenderTag;
   ageGroup?: AgeTag;
   engine: TtsEngine;
+  voiceId?: string;
   clonedVoiceId?: string;
   presetVoice?: string;
   /** mimo_design 专用：1-4 句白描声音本身 */
@@ -240,4 +242,191 @@ export interface AppSettings {
   mimo: MimoSettings;
   customTts: CustomTtsSettings;
   llm: LlmSettings;
+}
+
+// ---------------------------------------------------------------------------
+// V2.0 M2：统一模型供应商与模型配置（供应商与模型解耦）
+// ---------------------------------------------------------------------------
+
+export type ProviderKind =
+  | 'mimo'
+  | 'agnes'
+  | 'deepseek'
+  | 'gemini'
+  | 'openai_compatible'
+  | 'custom_tts'
+  | 'lan_service'
+  | 'local_device';
+
+export type ModelCapability =
+  | 'ai_parse'
+  | 'ai_reader'
+  | 'tts_preset'
+  | 'tts_clone'
+  | 'tts_design'
+  | 'tts_local';
+
+export type ModelDeployment = 'cloud' | 'lan' | 'local';
+export type PricingTier = 'verified_free' | 'paid_byok' | 'local_free' | 'unknown';
+
+export interface ModelEndpointSpec {
+  id: string;
+  modelName: string;
+  displayName: string;
+  capabilities: ModelCapability[];
+  deployment: ModelDeployment;
+  pricingTier?: PricingTier;
+  supportsTemperature?: boolean;
+  outputFormats?: Array<'mp3' | 'wav'>;
+  enabled: boolean;
+}
+
+export interface ModelProviderConfig {
+  id: string;
+  displayName: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  authHeader: 'bearer' | 'api-key' | 'none';
+  /** 仅保存凭据引用句柄，绝不直接存明文 Key（Android 映射到 Keystore vault） */
+  credentialRef?: string;
+  /** 脱敏展示掩码（只读态展示用，无需解密） */
+  maskedKeyHint?: string;
+  models: ModelEndpointSpec[];
+  defaultModelByCapability: Partial<Record<ModelCapability, string>>;
+  enabled: boolean;
+  timeoutMs: number;
+  maxRetries: number;
+  minIntervalMs?: number;
+  cloneMinIntervalMs?: number;
+  rateLimitCooldownSec?: number;
+  lastTestResult?: {
+    kind: 'connectivity' | 'synthesis';
+    ok: boolean;
+    modelName: string;
+    testedAt: number;
+    latencyMs?: number;
+    message: string;
+  };
+  updatedAt: number;
+}
+
+export interface ActiveModelBinding {
+  providerId: string;
+  modelId: string;
+}
+
+export interface ActiveModelBindings {
+  aiParse?: ActiveModelBinding;
+  aiReader?: ActiveModelBinding;
+  ttsPreset?: ActiveModelBinding;
+  ttsClone?: ActiveModelBinding;
+  ttsDesign?: ActiveModelBinding;
+  ttsLocal?: ActiveModelBinding;
+}
+
+/** V2.0 新表 localModels 的记录（M5–M7 本地模型阶段前仅空表结构） */
+export interface LocalModelRecord {
+  id: string;
+  name: string;
+  capability: ModelCapability;
+  version?: string;
+  sha256?: string;
+  filePath?: string;
+  sizeBytes?: number;
+  status: 'not_downloaded' | 'downloading' | 'ready' | 'broken';
+  lastVerifiedAt?: number;
+}
+
+/** V2.0 新表 externalTasks 的记录（外部解析任务批次 + 最近导入撤销快照） */
+export interface ExternalTaskRecord {
+  id: string;
+  bookId: string;
+  mode: 'normal' | 'detailed';
+  batchIndex: number;
+  batchTotal: number;
+  chapterIds: string[];
+  status: 'generated' | 'imported' | 'undone' | 'error';
+  createdAt: number;
+  updatedAt: number;
+  /** 导入前章节/角色切片，支持「一键撤销」 */
+  undoSnapshot?: {
+    chapters: Chapter[];
+    characters: CharacterProfile[];
+    takenAt: number;
+  };
+}
+
+export interface MigrationMetaRecord {
+  key: string;
+  schemaVersion?: number;
+  lastMigrationAt?: number;
+  v1BackupGeneration?: number;
+  status: 'idle' | 'migrating' | 'done' | 'failed';
+  error?: string;
+  detail?: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// V2.0 M3：全局独立音色管理库（VoiceAsset 与角色彻底解耦）
+// ---------------------------------------------------------------------------
+
+export type VoiceCategory =
+  | 'cloud_preset'
+  | 'cloud_clone'
+  | 'cloud_design'
+  | 'local_preset'
+  | 'local_clone'
+  | 'local_design'
+  | 'system_tts'
+  | 'custom_tts'
+  | 'lan_tts';
+
+export interface VoiceAsset {
+  id: string;
+  /** 纯展示元数据（修改以下字段绝不使音频缓存失效） */
+  name: string;
+  notes: string;
+  tags: string[];
+  favorite: boolean;
+  gender: GenderTag;
+  ageGroup: AgeTag;
+
+  /** 归属与合成定义 */
+  category: VoiceCategory;
+  providerId: string;
+  modelId?: string;
+  externalVoiceId?: string;
+  refClonedVoiceId?: string;
+  designSpec?: {
+    prompt: string;
+    seed?: number;
+    params?: {
+      pitch?: number;
+      brightness?: number;
+      warmth?: number;
+      speed?: number;
+      emotion?: string;
+      accent?: string;
+    };
+  };
+  defaultSceneMode?: CloneSceneMode;
+  defaultStyle?: string;
+  version: number;
+  history?: Array<{
+    version: number;
+    savedAt: number;
+    externalVoiceId?: string;
+    refClonedVoiceId?: string;
+    designSpec?: VoiceAsset['designSpec'];
+    defaultStyle?: string;
+  }>;
+  /** V1.0 兼容标记：维持 V1 缓存键公式不失效 */
+  legacyV1?: {
+    engine: TtsEngine;
+    clonedVoiceId?: string;
+    presetVoice?: string;
+    designPromptSource?: 'voiceDescription';
+  };
+  createdAt: number;
+  updatedAt: number;
 }

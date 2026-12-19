@@ -10,13 +10,18 @@ import type {
   Chapter,
   ClonedVoice,
   CharacterProfile,
+  ExternalTaskRecord,
+  LocalModelRecord,
+  MigrationMetaRecord,
+  ModelProviderConfig,
   ScriptLine,
+  VoiceAsset,
 } from '../types/models';
 import { validateBackupDbSnapshot } from '../core/backupValidation';
 import { nowMs, recordPerfSpan } from '../core/perfMonitor';
 
 export const DB_NAME = 'qinggu_tts_db';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 
 export type StoreName =
   | 'books'
@@ -94,7 +99,7 @@ function wrapTransaction(tx: IDBTransaction): Promise<void> {
   });
 }
 
-function upgrade(db: IDBDatabase): void {
+function upgrade(db: IDBDatabase, oldVersion = 0): void {
   if (!db.objectStoreNames.contains('books')) {
     db.createObjectStore('books', { keyPath: 'id' });
   }
@@ -116,13 +121,39 @@ function upgrade(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains('aiHistory')) {
     db.createObjectStore('aiHistory', { keyPath: 'bookId' });
   }
+  // V2.0 v1 -> v2：仅执行幂等建表（绝不删除旧表，也不在 upgrade 内做数据重写）
+  if (oldVersion < 2) {
+    if (!db.objectStoreNames.contains('voices')) {
+      const store = db.createObjectStore('voices', { keyPath: 'id' });
+      store.createIndex('by_category', 'category', { unique: false });
+      store.createIndex('by_providerId', 'providerId', { unique: false });
+      store.createIndex('by_favorite', 'favorite', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('providers')) {
+      const store = db.createObjectStore('providers', { keyPath: 'id' });
+      store.createIndex('by_kind', 'kind', { unique: false });
+      store.createIndex('by_enabled', 'enabled', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('localModels')) {
+      const store = db.createObjectStore('localModels', { keyPath: 'id' });
+      store.createIndex('by_capability', 'capability', { unique: false });
+      store.createIndex('by_status', 'status', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('externalTasks')) {
+      const store = db.createObjectStore('externalTasks', { keyPath: 'id' });
+      store.createIndex('by_bookId', 'bookId', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('migrationMeta')) {
+      db.createObjectStore('migrationMeta', { keyPath: 'key' });
+    }
+  }
 }
 
 export function openDb(factory: IDBFactory = globalThis.indexedDB): Promise<IDBDatabase> {
   if (!dbPromise) {
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
       const request = factory.open(DB_NAME, DB_VERSION);
-      request.onupgradeneeded = () => upgrade(request.result);
+      request.onupgradeneeded = (event) => upgrade(request.result, event.oldVersion);
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error ?? new Error('无法打开本地数据库'));
       request.onblocked = () => reject(new Error('数据库升级被其他页面阻塞，请关闭其他标签页'));
@@ -1084,4 +1115,115 @@ export async function inspectDatabaseIntegrityFast(): Promise<DbIntegrityReport>
   } catch {
     return inspectDatabaseIntegrity();
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// V2.0 新表：voices / providers / localModels / externalTasks / migrationMeta
+// ---------------------------------------------------------------------------
+
+export type V2StoreName = 'voices' | 'providers' | 'localModels' | 'externalTasks' | 'migrationMeta';
+
+export async function listProviders(): Promise<ModelProviderConfig[]> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('providers').objectStore('providers').getAll() as IDBRequest<ModelProviderConfig[]>);
+}
+
+export async function getProvider(id: string): Promise<ModelProviderConfig | undefined> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('providers').objectStore('providers').get(id) as IDBRequest<ModelProviderConfig | undefined>);
+}
+
+export async function putProvider(provider: ModelProviderConfig): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('providers', 'readwrite');
+  tx.objectStore('providers').put(provider);
+  await wrapTransaction(tx);
+}
+
+export async function deleteProvider(id: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('providers', 'readwrite');
+  tx.objectStore('providers').delete(id);
+  await wrapTransaction(tx);
+}
+
+export async function listVoices(): Promise<VoiceAsset[]> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('voices').objectStore('voices').getAll() as IDBRequest<VoiceAsset[]>);
+}
+
+export async function getVoice(id: string): Promise<VoiceAsset | undefined> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('voices').objectStore('voices').get(id) as IDBRequest<VoiceAsset | undefined>);
+}
+
+export async function putVoice(voice: VoiceAsset): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('voices', 'readwrite');
+  tx.objectStore('voices').put(voice);
+  await wrapTransaction(tx);
+}
+
+export async function deleteVoiceRecord(id: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('voices', 'readwrite');
+  tx.objectStore('voices').delete(id);
+  await wrapTransaction(tx);
+}
+
+export async function listLocalModels(): Promise<LocalModelRecord[]> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('localModels').objectStore('localModels').getAll() as IDBRequest<LocalModelRecord[]>);
+}
+
+export async function putLocalModel(record: LocalModelRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('localModels', 'readwrite');
+  tx.objectStore('localModels').put(record);
+  await wrapTransaction(tx);
+}
+
+export async function listExternalTasks(bookId?: string): Promise<ExternalTaskRecord[]> {
+  const db = await openDb();
+  if (bookId) {
+    const index = db.transaction('externalTasks').objectStore('externalTasks').index('by_bookId');
+    return wrapRequest(index.getAll(bookId) as IDBRequest<ExternalTaskRecord[]>);
+  }
+  return wrapRequest(db.transaction('externalTasks').objectStore('externalTasks').getAll() as IDBRequest<ExternalTaskRecord[]>);
+}
+
+export async function getExternalTask(id: string): Promise<ExternalTaskRecord | undefined> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('externalTasks').objectStore('externalTasks').get(id) as IDBRequest<ExternalTaskRecord | undefined>);
+}
+
+export async function putExternalTask(record: ExternalTaskRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('externalTasks', 'readwrite');
+  tx.objectStore('externalTasks').put(record);
+  await wrapTransaction(tx);
+}
+
+export async function getMigrationMeta(key: string): Promise<MigrationMetaRecord | undefined> {
+  const db = await openDb();
+  return wrapRequest(db.transaction('migrationMeta').objectStore('migrationMeta').get(key) as IDBRequest<MigrationMetaRecord | undefined>);
+}
+
+export async function putMigrationMeta(record: MigrationMetaRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('migrationMeta', 'readwrite');
+  tx.objectStore('migrationMeta').put(record);
+  await wrapTransaction(tx);
+}
+
+export async function getV2StoreStats(): Promise<Array<{ name: V2StoreName; count: number }>> {
+  const db = await openDb();
+  const names: V2StoreName[] = ['voices', 'providers', 'localModels', 'externalTasks', 'migrationMeta'];
+  return Promise.all(
+    names.map(async (name) => ({
+      name,
+      count: await wrapRequest(db.transaction(name).objectStore(name).count()),
+    })),
+  );
 }
