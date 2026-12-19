@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaultHttpTransport, resetNativeSlotsForTest } from '../src/core/httpClient';
+import { defaultHttpTransport, resetNativeSlotsForTest, drainAbandonedNativeRequests } from '../src/core/httpClient';
 
 interface NativeResponse {
   status: number;
@@ -209,4 +209,23 @@ describe('CapacitorHttp 原生传输', () => {
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(request).not.toHaveBeenCalled();
   });
+});
+
+it('取消立即返回，移交原生缓存前等待真实 HTTP 请求结束', async () => {
+  let finish!: (response: NativeResponse) => void;
+  const started = new Promise<void>(resolve => {
+    installNative({ request: () => new Promise<NativeResponse>(done => { finish = done; resolve(); }) });
+  });
+  const abort = new AbortController();
+  const request = defaultHttpTransport({ url: 'https://api.example.com/tts', signal: abort.signal });
+  await started;
+  abort.abort();
+  await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+  const resume = vi.fn();
+  const pending = drainAbandonedNativeRequests().then(resume);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  expect(resume).not.toHaveBeenCalled();
+  finish({ status: 200, data: 'late' });
+  await pending;
+  expect(resume).toHaveBeenCalledTimes(1);
 });

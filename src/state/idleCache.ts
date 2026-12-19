@@ -12,7 +12,7 @@ import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngi
 import { getCachedAudio, hashKey, indexedAudioKeys } from '../core/audioCache';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
 import { logDiag } from '../core/diagnostics';
-import { isTimeoutError } from '../core/httpClient';
+import { drainAbandonedNativeRequests, isTimeoutError } from '../core/httpClient';
 import {
   MimoApiError,
   MimoNetworkError,
@@ -1339,6 +1339,7 @@ async function finishExport(state: NativeIdleCacheStateSnapshot): Promise<void> 
     const { keys } = await bridge.exportKeys({ owner });
     const local = await indexedAudioKeys();
     const imported = await importAudioKeys(keys.filter(key => local.has(key)), state.bookId);
+    await drainAbandonedNativeRequests();
     if (playerEngine.getSnapshot().status === 'playing') {
       await pauseIdleCache('播放优先，暂停缓存并保留进度', { forPlayback: true });
       return;

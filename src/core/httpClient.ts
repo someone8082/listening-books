@@ -249,6 +249,12 @@ function withAbortAndTimeout<T>(
  * 因此：取消只结束调用方的等待，槽位等原生真正 settle 后才释放。
  */
 const nativeSlots = new Map<string, Promise<void>>();
+const abandonedNativeRequests = new Set<Promise<void>>();
+
+/** 原生 Worker 不经过 JS 串行槽。移交前只等已取消或超时、底层尚未结束的请求。 */
+export async function drainAbandonedNativeRequests(): Promise<void> {
+  await Promise.all([...abandonedNativeRequests]);
+}
 
 /** 原生请求彻底失联时的兜底放行时间，避免槽位永久占住 */
 const NATIVE_SLOT_MAX_MS = 300_000;
@@ -256,6 +262,7 @@ const NATIVE_SLOT_MAX_MS = 300_000;
 /** 测试用：清空槽位状态，避免用例之间互相阻塞 */
 export function resetNativeSlotsForTest(): void {
   nativeSlots.clear();
+  abandonedNativeRequests.clear();
 }
 
 function originKey(url: string): string {
@@ -373,7 +380,12 @@ async function capacitorTransport(req: HttpRequest, plugin: CapacitorHttpPluginL
   // 槽位只看原生是否真的结束，与调用方是否已取消无关
   void nativePromise.then(releaseSlot, releaseSlot);
 
-  const response = await withAbortAndTimeout(nativePromise, req.signal, timeoutMs);
+  const response = await withAbortAndTimeout(nativePromise, req.signal, timeoutMs).catch(error => {
+    // 复用已有槽位的失联超时，既不延迟前台取消，也不让后台抢跑。
+    abandonedNativeRequests.add(gate);
+    void gate.then(() => abandonedNativeRequests.delete(gate));
+    throw error;
+  });
   // 超时/取消后原生请求仍可能返回，这里只是不再有调用方在等它
   if (req.signal?.aborted) {
     throw new DOMException('请求已取消', 'AbortError');
