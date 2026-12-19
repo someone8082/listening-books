@@ -24,6 +24,8 @@ import {
 import {
   getNativeIdleCacheBridge,
   hasNativeCachedAudioBatch,
+  holdPlaybackHandoff,
+  playbackHandoff,
   isNativeIdleCacheAvailable,
   type NotificationPermissionState,
   type NativeIdleCacheChapterPayload,
@@ -518,15 +520,17 @@ async function ensureNativeListeners(): Promise<void> {
   if (!nativePlayerWatcherCleanup) {
     nativePlayerWatcherCleanup = playerEngine.subscribe((snap) => {
       const current = idleCacheProgress.get();
-      if (snap.status === 'playing' && current?.nativeBackground && current.status === 'running') {
+      if (snap.status === 'playing' && !playbackHandoff() && current?.nativeBackground && current.status === 'running') {
         logDiag('info', 'idle_cache.pause_for_playback', {
           bookId: current.bookId,
           pendingChapters: current.chapters.filter((c) => c.state !== 'done').length,
           nativeBackground: true,
         });
-        void pauseIdleCache('正在播放，已自动暂停后台缓存并保留剩余队列（已缓存音频可直接试听）。', {
-          forPlayback: true,
-        });
+        holdPlaybackHandoff(pauseIdleCache('正在播放，已自动暂停后台缓存并保留剩余队列（已缓存音频可直接试听）。', {
+          forPlayback: true, drain: true,
+        }).catch(error => {
+          logDiag('error', 'idle_cache.playback_handoff_failed', { reason: String(error) });
+        }));
       }
     });
   }
@@ -815,11 +819,11 @@ function detachPlayerWatcher(current: ActiveSession): void {
 /** 暂停闲时缓存：中断当前在途等待，但保留剩余待办章节队列（供试听已缓存段或稍后继续） */
 export async function pauseIdleCache(
   reason = '已暂停缓存，待办章节与已缓存音频均已保留。',
-  options?: { forPlayback?: boolean },
+  options?: { forPlayback?: boolean; drain?: boolean },
 ): Promise<void> {
   const bridge = getNativeIdleCacheBridge();
   if (bridge && idleCacheProgress.get()?.nativeBackground) {
-    const res = await bridge.pause({ forPlayback: Boolean(options?.forPlayback), reason });
+    const res = await bridge.pause({ forPlayback: Boolean(options?.forPlayback), drain: options?.drain, reason });
     applyNativeSnapshot(res.state);
     return;
   }
@@ -1361,6 +1365,7 @@ export async function holdCacheForExport(): Promise<() => Promise<void>> {
   if (bridge?.beginExport) {
     exportActive = true;
     try {
+      await playbackHandoff();
       const { state } = await bridge.beginExport();
       if (state?.exportOwner) {
         applyNativeSnapshot(state);

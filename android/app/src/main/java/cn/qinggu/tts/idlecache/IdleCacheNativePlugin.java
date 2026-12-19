@@ -322,8 +322,7 @@ public final class IdleCacheNativePlugin extends Plugin {
             JSONObject snap = store.pause(false, "正在导出，稍后自动继续缓存", owner);
             if (snap != null && owner.equals(snap.optString("exportOwner"))) {
                 IdleCacheDiagnostics.record(getContext(), "export.hold", "drain");
-                IdleCacheWorker.awaitDrain();
-                resolveWithState(call, store.getSnapshot());
+                resolveAfterDrain(call, store);
             } else {
                 resolveWithState(call, null);
             }
@@ -358,11 +357,25 @@ public final class IdleCacheNativePlugin extends Plugin {
         });
     }
 
+    // Keep the plugin IO queue available for explicit stop and cached playback.
+    private void resolveAfterDrain(PluginCall call, IdleCacheStore store) {
+        java.util.concurrent.CompletableFuture.runAsync(() -> {
+            IdleCacheWorker.awaitDrain();
+            runIo(call, () -> resolveWithState(call, store.getSnapshot()));
+        });
+    }
+
     @PluginMethod
     public void pause(PluginCall call) {
         final boolean forPlayback = Boolean.TRUE.equals(call.getBoolean("forPlayback", false));
         final String reason = call.getString("reason", "已暂停缓存，待办章节与已缓存音频均已保留。");
         runIo(call, () -> {
+            if (forPlayback && Boolean.TRUE.equals(call.getBoolean("drain", false))) {
+                IdleCacheStore store = IdleCacheStore.getInstance(getContext());
+                store.pause(true, reason != null ? reason : "播放优先，已暂停缓存");
+                resolveAfterDrain(call, store);
+                return;
+            }
             JSONObject snap = IdleCacheController.pause(
                 getContext(),
                 forPlayback,

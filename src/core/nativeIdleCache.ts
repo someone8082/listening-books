@@ -139,7 +139,7 @@ export interface NativeIdleCacheBridge {
   beginExport?(): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
   exportKeys?(options: { owner: string }): Promise<{ keys: string[] }>;
   endExport?(options: { owner: string }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
-  pause(options: { forPlayback?: boolean; reason?: string }): Promise<{
+  pause(options: { forPlayback?: boolean; drain?: boolean; reason?: string }): Promise<{
     state: NativeIdleCacheStateSnapshot | null;
   }>;
   resume(options: {
@@ -200,7 +200,7 @@ interface CapacitorIdleCachePlugin {
   beginExport(): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
   exportKeys(options: { owner: string }): Promise<{ keys: string[] }>;
   endExport(options: { owner: string }): Promise<{ state: NativeIdleCacheStateSnapshot | null }>;
-  pause(options: { forPlayback?: boolean; reason?: string }): Promise<{
+  pause(options: { forPlayback?: boolean; drain?: boolean; reason?: string }): Promise<{
     state: NativeIdleCacheStateSnapshot | null;
   }>;
   resume(options: {
@@ -427,4 +427,16 @@ export async function getNativeAudioCacheStats(bookId?: string): Promise<NativeA
   } catch {
     return { count: 0, sizeBytes: 0 };
   }
+}
+
+let handoff: Promise<void> | undefined;
+
+export function playbackHandoff(): Promise<void> | undefined {
+  return handoff;
+}
+
+export function holdPlaybackHandoff(task: Promise<void>): void {
+  handoff = task;
+  const clear = () => { if (handoff === task) handoff = undefined; };
+  void task.then(clear, clear);
 }

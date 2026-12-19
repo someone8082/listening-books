@@ -40,7 +40,7 @@ import { bumpTelemetry, describeError, logDiag } from '../core/diagnostics';
 import { validateAudioBlobPlayable } from '../core/audioBackend';
 import { synthesizeCustomTts } from '../core/customTts';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
-import { deleteNativeCachedAudioStrict, getNativeIdleCacheBridge } from '../core/nativeIdleCache';
+import { deleteNativeCachedAudioStrict, getNativeIdleCacheBridge, playbackHandoff } from '../core/nativeIdleCache';
 import {
   coalesceLines,
   lineAtRatio,
@@ -539,6 +539,12 @@ export async function waitForNativeInFlightSegment(
         signal.addEventListener('abort', onAbort, { once: true });
       }
     });
+  const handoff = playbackHandoff();
+  if (handoff) {
+    await handoff;
+    signal?.throwIfAborted();
+    return getCachedAudioWithSource(key);
+  }
   const first = await readInFlightResult(deadline);
   if (first.timedOut || first.value !== key) return undefined;
   while (Date.now() < deadline) {

@@ -25,3 +25,14 @@ it('estimates only after progress', () => {
   expect(formatTaskRate(0, 12, 5000)).toBe('');
   expect(formatTaskRate(3, 12, 6000)).toContain('18 秒');
 });
+
+it('播放交接只等待已经发出的原生请求，结束后移除屏障', async () => {
+  const { holdPlaybackHandoff, playbackHandoff } = await import('../src/core/nativeIdleCache');
+  let finish!: () => void;
+  const request = new Promise<void>(resolve => { finish = resolve; });
+  holdPlaybackHandoff(request);
+  expect(playbackHandoff()).toBe(request);
+  finish();
+  await request;
+  expect(playbackHandoff()).toBeUndefined();
+});
