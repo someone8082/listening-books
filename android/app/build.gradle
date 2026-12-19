@@ -70,10 +70,21 @@ android {
             signingConfig signingConfigs.qingguMockTest
         }
         release {
+            debuggable false
+            if (hasTestKeystore && requireFixedSigning) {
+                signingConfig signingConfigs.qingguTest
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
+        // 同签名、同应用 ID，供已有预览版用户原地升级。保持 release 的安全配置。
+        continuity {
+            initWith release
+            applicationIdSuffix ".preview"
+            matchingFallbacks = ['release']
+        }
     }
+    sourceSets.continuity.java.srcDir 'src/release/java'
 
     testOptions {
         unitTests {

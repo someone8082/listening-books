@@ -33,6 +33,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      MAKE_RELEASE: ${{ github.ref == 'refs/heads/master' && github.event_name != 'pull_request' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -93,9 +95,14 @@ jobs:
       - name: Build web assets
         env:
           QINGGU_VERSION_CODE: ${{ github.run_number }}
-          QINGGU_VERSION_NAME: 1.0.${{ github.run_number }}
           QINGGU_GIT_SHA: ${{ github.sha }}
-        run: npm run build
+        run: |
+          if [ "$MAKE_RELEASE" = true ]; then
+            export QINGGU_VERSION_NAME="$(node -p "require('./package.json').version")"
+          else
+            export QINGGU_VERSION_NAME="1.0.$GITHUB_RUN_NUMBER"
+          fi
+          npm run build
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
@@ -149,7 +156,7 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Build debug and side-by-side preview APKs
+      - name: Build Android variants
         working-directory: android
         env:
           QINGGU_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
@@ -170,6 +177,10 @@ jobs:
           else
             echo "mockTest keystore absent (PR): build debug+preview only"
             ./gradlew assembleDebug assemblePreview --no-daemon --stacktrace
+          fi
+          if [ "$MAKE_RELEASE" = true ]; then
+            export QINGGU_VERSION_NAME="$(node -p "require('../package.json').version")"
+            ./gradlew :app:assembleRelease :app:assembleContinuity --no-daemon --stacktrace
           fi
 
       - name: Verify merged manifests and signing certificates
@@ -359,7 +370,20 @@ jobs:
 
           # debug / preview 不含测试 CA：必须独立核验，不能依赖 mockTest APK 是否存在
           echo "--- debug/preview must not carry test CA (independent of mockTest) ---"
-          for AP in "android/app/build/outputs/apk/debug/app-debug.apk" "android/app/build/outputs/apk/preview/app-preview.apk"; do
+          clean_apks=(android/app/build/outputs/apk/{debug/app-debug,preview/app-preview}.apk)
+          if [ "$MAKE_RELEASE" = true ]; then
+            version=$(node -p "require('./package.json').version")
+            for variant in release continuity; do
+              path="android/app/build/outputs/apk/$variant/app-$variant.apk"
+              pkg=cn.qinggu.tts
+              if [ "$variant" = continuity ]; then pkg+=.preview; fi
+              verify_apk "$path" "$pkg"
+              [[ "$BADGING" != *application-debuggable* ]]
+              [[ "$BADGING" == *"versionCode='$GITHUB_RUN_NUMBER' versionName='$version'"* ]]
+              clean_apks+=("$path")
+            done
+          fi
+          for AP in "${clean_apks[@]}"; do
             if "$AAPT2" dump xmltree --file AndroidManifest.xml "$AP" | grep -qi "networkSecurityConfig"; then
               echo "::error::$AP 不应包含 networkSecurityConfig（测试 CA 仅 mockTest）"
               exit 1
@@ -406,6 +430,16 @@ jobs:
             echo "::error::mockTest keystore was not available for a non-PR build"
             exit 1
           fi
+
+      - name: Upload signed production APKs
+        if: env.MAKE_RELEASE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qinggu-tts-production
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/continuity/app-continuity.apk
+          if-no-files-found: error
 
       - name: Upload preview APK (side-by-side)
         uses: actions/upload-artifact@v4
