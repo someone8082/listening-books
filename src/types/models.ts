@@ -8,6 +8,18 @@ export type TtsEngine = 'mimo_clone' | 'mimo_design' | 'mimo_preset' | 'custom_t
 export type AudioMimeType = 'audio/wav' | 'audio/mpeg';
 /** 全局字号档位 */
 export type FontScale = 'compact' | 'standard' | 'comfortable' | 'large';
+/** 主题模式（V2.0）：跟随系统 / 浅色 / 深色 */
+export type ThemeMode = 'system' | 'light' | 'dark';
+/** 阅读行间距档位：紧凑 1.55 / 标准 1.75 / 宽松 2.0 */
+export type LineHeightScale = 'compact' | 'standard' | 'relaxed';
+
+/** V2.0 外观设置（themeMode / 字体 / 字号 / 行间距） */
+export interface AppearanceSettings {
+  themeMode: ThemeMode;
+  readingFont: 'sans' | 'serif';
+  fontScale: FontScale;
+  lineHeightScale: LineHeightScale;
+}
 
 /**
  * 克隆音色的默认演出场景。
@@ -219,6 +231,8 @@ export interface AppSettings {
   theme: 'dark' | 'light';
   readingFont: 'sans' | 'serif';
   fontScale: FontScale;
+  /** V2.0 统一外观设置（与上面的旧字段保持同步，旧字段保留向后兼容） */
+  appearance: AppearanceSettings;
   globalDefaultClonedVoiceId?: string;
   /** 全局默认 MiMo 预置音色 Voice ID（与克隆音色互斥，供新书旁白与单音色通读使用） */
   globalDefaultPresetVoice?: string;

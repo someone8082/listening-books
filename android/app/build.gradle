@@ -61,6 +61,14 @@ android {
             versionNameSuffix "-preview"
             matchingFallbacks = ['debug']
         }
+        // V2.0 独立并存测试变体：包名 cn.qinggu.tts.v2preview，无测试 CA、无 MockTestFaultPlugin，
+        // 复用 qingguTest 固定签名；与手机上的 cn.qinggu.tts / cn.qinggu.tts.preview 彻底并存不覆盖。
+        v2Preview {
+            initWith debug
+            applicationIdSuffix ".v2preview"
+            versionNameSuffix "-v2preview"
+            matchingFallbacks = ['debug']
+        }
         // 自动化验收专用变体：包名 cn.qinggu.tts.mocktest，仅它信任本地测试 CA（src/mockTest/）
         mockTest {
             initWith debug

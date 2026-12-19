@@ -7,6 +7,12 @@
  */
 
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { useCurrentSettingsRoute } from '../state/settingsRouter';
+import { SettingsSubPage } from './settings/SettingsSubPage';
+import { SettingsHomePage } from './settings/SettingsHomePage';
+import { AppearanceSettingsPage } from './settings/AppearanceSettingsPage';
+import { PlaybackSettingsPage } from './settings/PlaybackSettingsPage';
+import { ParsingSettingsPage } from './settings/ParsingSettingsPage';
 import type { CloneSceneMode, ClonedVoice } from '../types/models';
 import { getAudioCacheTotalBytes, getStoreStats, type StoreStat } from '../storage/db';
 import { getNativeAudioCacheStats } from '../core/nativeIdleCache';
@@ -649,9 +655,19 @@ export function SettingsPage() {
     setSheetOpen(true);
   };
 
+  const settingsRoute = useCurrentSettingsRoute();
+  if (settingsRoute === null) return <SettingsHomePage />;
+  if (settingsRoute.id === 'appearance') return <AppearanceSettingsPage />;
+  if (settingsRoute.id === 'playback') return <PlaybackSettingsPage />;
+  if (settingsRoute.id === 'parsing') return <ParsingSettingsPage />;
+
+  const subpageTitle = settingsRoute.title ?? settingsRoute.id;
+  const legacyRouteId: string = settingsRoute.id;
   return (
-    <>
+    <SettingsSubPage title={subpageTitle}>
       <div class="stack settings-stack">
+        {legacyRouteId === 'voices' ? (
+          <>
         {/* 1. 我的克隆音色库 */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -983,7 +999,11 @@ export function SettingsPage() {
             })}
           </div>
         </section>
+          </>
+        ) : null}
 
+        {legacyRouteId === 'models' ? (
+          <>
         {/* 2. 小米 MiMo 三模型配置 */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -1451,7 +1471,11 @@ export function SettingsPage() {
             </div>
           </div>
         </section>
+          </>
+        ) : null}
 
+        {legacyRouteId === 'appearance' ? (
+          <>
         {/* 3. 外观与播放偏好 */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -1565,7 +1589,11 @@ export function SettingsPage() {
             </label>
           </div>
         </section>
+          </>
+        ) : null}
 
+        {legacyRouteId === 'storage' ? (
+          <>
         {/* 4. 本地存储概览 */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -1878,7 +1906,11 @@ export function SettingsPage() {
             ) : null}
           </div>
         </section>
+          </>
+        ) : null}
 
+        {legacyRouteId === 'about' ? (
+          <>
         {/* 5. 诊断与日志 */}
         <section class="settings-card">
           <div class="settings-card__head">
@@ -1898,6 +1930,8 @@ export function SettingsPage() {
             </button>
           </div>
         </section>
+          </>
+        ) : null}
       </div>
 
       <VoiceCloneSheet
@@ -1950,6 +1984,6 @@ export function SettingsPage() {
           若你确认不需要恢复之前消失的书籍或音色，可以继续以当前健康书库创建新备份并解除冻结；否则请取消并优先从上方历史版本恢复。
         </ConfirmDialog>
       ) : null}
-    </>
+    </SettingsSubPage>
   );
 }

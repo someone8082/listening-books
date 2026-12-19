@@ -3,7 +3,7 @@
  * 对齐设计规格书 §4.1 AppSettings
  */
 
-import type { AppSettings } from '../types/models';
+import type { AppSettings, AppearanceSettings, LineHeightScale, ThemeMode } from '../types/models';
 
 const STORAGE_KEY = 'qinggu_tts_settings_v1';
 
@@ -11,6 +11,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   readingFont: 'serif',
   fontScale: 'comfortable',
+  appearance: {
+    themeMode: 'dark',
+    readingFont: 'serif',
+    fontScale: 'comfortable',
+    lineHeightScale: 'standard',
+  },
   // 显式声明可选键，否则 mergeDeep 的「只合并已知键」规则会把该设置静默丢弃
   globalDefaultClonedVoiceId: undefined,
   globalDefaultPresetVoice: undefined,
@@ -166,11 +172,29 @@ export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return cloneDefaults();
-    const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, JSON.parse(raw));
-    return migrateSettings(merged as unknown as AppSettings);
+    const parsed = JSON.parse(raw) as unknown;
+    const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, parsed);
+    return migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
   } catch {
     return cloneDefaults();
   }
+}
+
+/**
+ * V1.0 → V2.0 外观迁移：旧版只有 theme / readingFont / fontScale 三个顶层字段。
+ * 若存储里没有 appearance 对象，则以旧字段生成；若有，则以 appearance 为准。
+ */
+function syncAppearanceFromLegacy(settings: AppSettings, raw: unknown): AppSettings {
+  if (isRecord(raw) && isRecord(raw.appearance)) return settings;
+  return {
+    ...settings,
+    appearance: {
+      ...settings.appearance,
+      themeMode: settings.theme === 'light' ? 'light' : 'dark',
+      readingFont: settings.readingFont,
+      fontScale: settings.fontScale,
+    },
+  };
 }
 
 export function saveSettings(settings: AppSettings): void {
@@ -245,12 +269,42 @@ export function patchSettings(patch: DeepPartial<AppSettings>): AppSettings {
   return next;
 }
 
+export const DEFAULT_APPEARANCE: AppearanceSettings = {
+  themeMode: 'dark',
+  readingFont: 'serif',
+  fontScale: 'comfortable',
+  lineHeightScale: 'standard',
+};
+
+/** 当前系统是否偏好深色（无 matchMedia 的环境返回 false） */
+export function systemPrefersDark(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** 把 themeMode 解析为实际明暗：'system' 跟随 prefers-color-scheme */
+export function resolveThemeMode(
+  mode: ThemeMode,
+  prefersDark: boolean = systemPrefersDark(),
+): 'dark' | 'light' {
+  if (mode === 'system') return prefersDark ? 'dark' : 'light';
+  return mode;
+}
+
 /** 把主题写入 <html data-theme="...">，同时同步 address bar 主题色 */
-export function applyTheme(theme: 'dark' | 'light'): void {
+export function applyTheme(theme: ThemeMode | 'dark' | 'light'): void {
   if (typeof document === 'undefined') return;
-  document.documentElement.dataset.theme = theme;
+  const resolved = theme === 'system' ? resolveThemeMode('system') : theme;
+  document.documentElement.dataset.theme = resolved;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', theme === 'dark' ? '#1C1B19' : '#FAF9F5');
+  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#1C1B19' : '#FAF9F5');
 }
 
 /** 把阅读字体偏好写入 <html data-font="..."> */
@@ -263,4 +317,38 @@ export function applyReadingFont(font: 'sans' | 'serif'): void {
 export function applyFontScale(scale: 'compact' | 'standard' | 'comfortable' | 'large'): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.fontScale = scale;
+}
+
+/** 把阅读行间距档位写入 <html data-line-height="...">（驱动 tokens.css 的 --lh-body） */
+export function applyLineHeightScale(scale: LineHeightScale): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.lineHeight = scale;
+}
+
+/** 一次性应用整套外观设置（主题模式 / 字体 / 字号 / 行间距） */
+export function applyAppearance(appearance: AppearanceSettings): void {
+  if (!appearance) return;
+  applyTheme(appearance.themeMode);
+  applyReadingFont(appearance.readingFont);
+  applyFontScale(appearance.fontScale);
+  applyLineHeightScale(appearance.lineHeightScale);
+}
+
+/**
+ * 监听系统 prefers-color-scheme 变化：仅当当前 themeMode === 'system' 时实时更新 data-theme。
+ * 返回清理函数。无 matchMedia 环境为空操作。
+ */
+export function installSystemThemeWatcher(getMode: () => ThemeMode): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+  const query = window.matchMedia('(prefers-color-scheme: dark)');
+  const onChange = (): void => {
+    if (getMode() === 'system') applyTheme('system');
+  };
+  if (typeof query.addEventListener === 'function') {
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }
+  // 旧 WebView 回退
+  query.addListener(onChange);
+  return () => query.removeListener(onChange);
 }

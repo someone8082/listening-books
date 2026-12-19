@@ -2,7 +2,7 @@
  * 应用外壳：TopBar + 主内容区 + 4-Tab 导航 + 悬浮播放球 + Toast
  */
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { BookshelfPage } from './pages/BookshelfPage';
 import { BookDetailPage } from './pages/BookDetailPage';
 import { PlayerPage } from './pages/PlayerPage';
@@ -19,6 +19,17 @@ import {
   subscribeIdleCacheOpenAction,
 } from './state/idleCache';
 import { next, playerEngine, prev, setRate, skipBy, toggle } from './state/player';
+import {
+  installAndroidBackBridge,
+  registerAndroidBackHandler,
+  tryCloseTopModal,
+} from './state/androidBack';
+import {
+  isSettingsDirty,
+  popSettingsRoute,
+  resetSettingsRoutes,
+  setSettingsDirty,
+} from './state/settingsRouter';
 
 const TAB_META: Record<TabKey, { title: string; sub: string }> = {
   shelf: { title: '轻咕听书', sub: 'LOCAL FIRST' },
@@ -31,6 +42,41 @@ export function App() {
   const [tab, setTab] = useState<TabKey>('shelf');
   const theme = useAppStore((state) => state.theme);
   const meta = TAB_META[tab];
+  const tabRef = useRef<TabKey>(tab);
+  tabRef.current = tab;
+
+  // Android 系统返回键/手势：弹窗 → 设置路由栈（未保存草稿先确认）→ 非书架 Tab 回书架 → 系统退回后台
+  useEffect(() => {
+    const unregister = registerAndroidBackHandler(() => {
+      if (tryCloseTopModal()) return true;
+      if (tabRef.current === 'settings') {
+        if (isSettingsDirty()) {
+          const ok =
+            typeof window !== 'undefined' && typeof window.confirm === 'function'
+              ? window.confirm('有未保存的配置修改，是否放弃？')
+              : true;
+          if (!ok) return true;
+          setSettingsDirty(false);
+        }
+        if (popSettingsRoute()) return true;
+      }
+      if (tabRef.current !== 'shelf') {
+        setTab('shelf');
+        return true;
+      }
+      return false;
+    });
+    const removeBridge = installAndroidBackBridge();
+    return () => {
+      unregister();
+      removeBridge();
+    };
+  }, []);
+
+  // 离开设置 Tab 时回到设置一级首页（重新进入时展示一级入口）
+  useEffect(() => {
+    if (tab !== 'settings') resetSettingsRoutes();
+  }, [tab]);
 
   // 回到书架时刷新一次，让句级进度反映刚才听到的位置
   useEffect(() => {

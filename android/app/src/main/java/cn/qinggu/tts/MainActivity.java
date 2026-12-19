@@ -2,6 +2,9 @@ package cn.qinggu.tts;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.webkit.ValueCallback;
+import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import cn.qinggu.tts.backup.NativeBackupPlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNativePlugin;
 import cn.qinggu.tts.idlecache.IdleCacheNotifier;
@@ -21,6 +24,35 @@ public class MainActivity extends BridgeActivity {
         BuildVariantPlugins.register(this);
         super.onCreate(savedInstanceState);
         captureOpenAction(getIntent());
+        installBackCallback();
+    }
+
+    /**
+     * 系统返回键 / 手势返回（V2.0 M1）：
+     * 先问前端 window.__qgHandleAndroidBack()（弹窗 → 设置路由栈 → 非书架 Tab 回书架），
+     * 前端返回 false 时 moveTaskToBack(true) 退回后台 —— 不杀播放/解析/闲时缓存。
+     */
+    private void installBackCallback() {
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                if (webView == null) {
+                    moveTaskToBack(true);
+                    return;
+                }
+                webView.evaluateJavascript(
+                    "(window.__qgHandleAndroidBack && window.__qgHandleAndroidBack()) === true",
+                    new ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String value) {
+                            if (!"true".equals(value)) {
+                                moveTaskToBack(true);
+                            }
+                        }
+                    });
+            }
+        });
     }
 
     @Override

@@ -128,15 +128,18 @@ def main():
 
     paths = {
         'preview': os.path.join(args.dir, 'qinggu-tts-preview-apk', 'app-preview.apk'),
+        'v2preview': os.path.join(args.dir, 'qinggu-tts-v2preview-apk', 'app-v2Preview.apk'),
         'mocktest': os.path.join(args.dir, 'qinggu-tts-mocktest-apk', 'app-mockTest.apk'),
         'debug': os.path.join(args.dir, 'qinggu-tts-debug-apk', 'app-debug.apk'),
     }
     files = {k: inspect_one(k, p) for k, p in paths.items()}
     checks = {
         'preview.package': files['preview']['package'] == 'cn.qinggu.tts.preview',
+        'v2preview.package': files['v2preview']['package'] == 'cn.qinggu.tts.v2preview',
         'mocktest.package': files['mocktest']['package'] == 'cn.qinggu.tts.mocktest',
         'debug.package': files['debug']['package'] == 'cn.qinggu.tts',
         'preview.certSha': (files['preview']['certSha'] or '').replace(':', '').lower() == STABLE_CERT.replace(':', '').lower(),
+        'v2preview.certSha': (files['v2preview']['certSha'] or '').replace(':', '').lower() == STABLE_CERT.replace(':', '').lower(),
         'debug.certSha': (files['debug']['certSha'] or '').replace(':', '').lower() == STABLE_CERT.replace(':', '').lower(),
         'mocktest.certSha': (files['mocktest']['certSha'] or '').replace(':', '').lower() == MOCK_CERT.replace(':', '').lower(),
         'sameVersionCode': len({str(files[k]['versionCode']) for k in files}) == 1,
@@ -147,6 +150,9 @@ def main():
         'preview.noNetworkSecurityConfigAttr': files['preview']['hasNetworkSecurityConfigAttr'] is False,
         'preview.noMockCa': not files['preview']['mockCaEntries'],
         'preview.noMockTestFaultPlugin': files['preview']['hasMockTestFaultPlugin'] is False,
+        'v2preview.noNetworkSecurityConfigAttr': files['v2preview']['hasNetworkSecurityConfigAttr'] is False,
+        'v2preview.noMockCa': not files['v2preview']['mockCaEntries'],
+        'v2preview.noMockTestFaultPlugin': files['v2preview']['hasMockTestFaultPlugin'] is False,
         'debug.noNetworkSecurityConfigAttr': files['debug']['hasNetworkSecurityConfigAttr'] is False,
         'debug.noMockCa': not files['debug']['mockCaEntries'],
         'debug.noMockTestFaultPlugin': files['debug']['hasMockTestFaultPlugin'] is False,

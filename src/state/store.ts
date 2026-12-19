@@ -51,11 +51,11 @@ import {
 } from '../storage/db';
 import {
   DEFAULT_SETTINGS,
-  applyFontScale,
-  applyReadingFont,
-  applyTheme,
+  applyAppearance,
+  installSystemThemeWatcher,
   loadSettings,
   patchSettings,
+  resolveThemeMode,
 } from '../storage/settings';
 import { SAMPLE_BOOK_TEXT, SAMPLE_BOOK_TITLE } from '../core/txtParser';
 import {
@@ -1229,10 +1229,10 @@ export function updateAppSettings(
   patch: Parameters<typeof patchSettings>[0],
 ): AppSettings {
   const next = patchSettings(patch);
-  applyTheme(next.theme);
-  applyReadingFont(next.readingFont);
-  applyFontScale(next.fontScale);
-  appStore.set((prev) => ({ ...prev, theme: next.theme, settings: next }));
+  const appearance = next.appearance;
+  applyAppearance(appearance);
+  const resolvedTheme = resolveThemeMode(appearance.themeMode);
+  appStore.set((prev) => ({ ...prev, theme: resolvedTheme, settings: next }));
   return next;
 }
 
@@ -1245,8 +1245,13 @@ export async function clearAllAudioCache(): Promise<void> {
 }
 
 export function toggleTheme(): void {
-  const next = appStore.get().theme === 'dark' ? 'light' : 'dark';
-  updateAppSettings({ theme: next });
+  const current = appStore.get();
+  // 跟随系统时：按当前实际明暗切到对立态（显式设置 themeMode），避免与系统偏好纠缠
+  const currentResolved = current.settings.appearance?.themeMode === 'system'
+    ? resolveThemeMode('system')
+    : current.theme;
+  const next = currentResolved === 'dark' ? 'light' : 'dark';
+  updateAppSettings({ theme: next, appearance: { themeMode: next } });
 }
 
 /** 应用启动：加载设置 → 应用主题 → 载入书架与音色库 → 接线播放器 */
@@ -1298,10 +1303,14 @@ export async function initApp(): Promise<void> {
   });
 
   const settings = loadSettings();
-  applyTheme(settings.theme);
-  applyReadingFont(settings.readingFont);
-  applyFontScale(settings.fontScale);
-  appStore.set((prev) => ({ ...prev, theme: settings.theme, settings }));
+  applyAppearance(settings.appearance);
+  appStore.set((prev) => ({
+    ...prev,
+    theme: resolveThemeMode(settings.appearance.themeMode),
+    settings,
+  }));
+  // 跟随系统：监听 prefers-color-scheme 变化实时更新 <html data-theme>
+  installSystemThemeWatcher(() => appStore.get().settings.appearance.themeMode);
   await Promise.all([refreshBooks(), refreshClonedVoices(), syncIdleCacheFromNative()]);
   await checkStartupRecovery();
 }

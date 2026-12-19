@@ -5,7 +5,7 @@ name: build-android-apk
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, 'feat/**']
+    branches: [main, master, 'feat/**', 'codex/**']
     paths:
       - 'src/**'
       - 'public/**'
@@ -173,10 +173,10 @@ jobs:
             export QINGGU_REQUIRE_FIXED_SIGNING=1
           fi
           if [ -f app/qinggu-mocktest.keystore ]; then
-            ./gradlew assembleDebug assemblePreview assembleMockTest --no-daemon --stacktrace
+            ./gradlew assembleDebug assemblePreview assembleV2Preview assembleMockTest --no-daemon --stacktrace
           else
             echo "mockTest keystore absent (PR): build debug+preview only"
-            ./gradlew assembleDebug assemblePreview --no-daemon --stacktrace
+            ./gradlew assembleDebug assemblePreview assembleV2Preview --no-daemon --stacktrace
           fi
           if [ "$MAKE_RELEASE" = true ]; then
             export QINGGU_VERSION_NAME="$(node -p "require('../package.json').version")"
@@ -367,10 +367,12 @@ jobs:
 
           verify_apk "android/app/build/outputs/apk/debug/app-debug.apk" "cn.qinggu.tts"
           verify_apk "android/app/build/outputs/apk/preview/app-preview.apk" "cn.qinggu.tts.preview"
+          # V2.0 独立并存测试变体：包名 cn.qinggu.tts.v2preview，无测试 CA / 无 MockTestFaultPlugin，复用固定签名
+          verify_apk "android/app/build/outputs/apk/v2Preview/app-v2Preview.apk" "cn.qinggu.tts.v2preview"
 
           # debug / preview 不含测试 CA：必须独立核验，不能依赖 mockTest APK 是否存在
-          echo "--- debug/preview must not carry test CA (independent of mockTest) ---"
-          clean_apks=(android/app/build/outputs/apk/{debug/app-debug,preview/app-preview}.apk)
+          echo "--- debug/preview/v2Preview must not carry test CA (independent of mockTest) ---"
+          clean_apks=(android/app/build/outputs/apk/{debug/app-debug,preview/app-preview,v2Preview/app-v2Preview}.apk)
           if [ "$MAKE_RELEASE" = true ]; then
             version=$(node -p "require('./package.json').version")
             for variant in release continuity; do
@@ -446,6 +448,14 @@ jobs:
         with:
           name: qinggu-tts-preview-apk
           path: android/app/build/outputs/apk/preview/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload v2Preview APK (V2.0 side-by-side)
+        uses: actions/upload-artifact@v4
+        with:
+          name: qinggu-tts-v2preview-apk
+          path: android/app/build/outputs/apk/v2Preview/*.apk
           if-no-files-found: error
           retention-days: 30
 
