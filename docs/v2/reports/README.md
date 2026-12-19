@@ -1,0 +1,10 @@
+# 轻咕听书 V2.0 阶段报告索引
+
+- `M1-report.md` — M1 设置二级菜单、主题管理、Android 返回键、v2Preview 与 CI
+- `M2-report.md` — M2 模型供应商、API 防误触、Keystore 凭据库、v1→v2 迁移、用量统计
+- `M3-report.md` — M3 TtsProvider 抽象、全局音色管理库、引用审计与安全删除
+- `M4-report.md` — M4 外部解析任务生成、12 道校验导入、原创样本包
+- `V2.0-phase1-summary.md` — V2.0 第一阶段（M1–M4）收口汇总与验收状态
+
+> 统一口径：`PASS`（已实测通过）/ `FAIL` / `PARTIAL` / `NOT RUN`（未执行）/ `BLOCKED`（外部阻塞）。
+> 未经实测的模拟器、真机、云端构建项一律 `NOT RUN`，不以理论分析或单测冒充。
