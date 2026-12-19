@@ -407,6 +407,10 @@ def ann_for(prompt):
             rec["inlinetag"] = ""
         lines.append(rec)
     jchars = [{"name": nm, "aliases": [], "gender": g, "ageGroup": a, "voiceDescription": ""} for nm, g, a in chars]
+    if 'QG35VOICE' in prompt:
+        jchars.append({"name": "旁白", "aliases": []})
+        for character in jchars:
+            character["voiceDescription"] = "急促"
     return json.dumps({"characters": jchars, "lines": lines}, ensure_ascii=False)
 
 

@@ -6,7 +6,7 @@ sys.path.insert(0,'tests/android')
 import rc1_mocktest_suite as x
 q=x.qg
 version=int(os.environ.get('QG_BUILD','32'))
-assert version in (32,33,34)
+assert version in (32,33,34,35)
 out=Path('logs/rc4') if version==32 else Path(f'logs/rc4/build{version}')
 def guard():
  if not __debug__ or q.SERIAL!='emulator-5554' or q.PKG!='cn.qinggu.tts.mocktest' or q.adb_shell('getprop ro.kernel.qemu')!='1' or q.adb_shell('getprop ro.boot.qemu.avd_name')!='qinggu_api36_clean':raise RuntimeError('wrong device')
@@ -24,7 +24,7 @@ def log(label):
 def click(label,sel='button'):
  assert q.cdp("(()=>{const b=[...document.querySelectorAll("+json.dumps(sel)+")].find(x=>x.textContent.includes("+json.dumps(label)+"));if(!b||b.disabled)return false;b.click();return true})()"),label
  time.sleep(.55)
-def setup(v=31,idx=0,delay=2300,second=False,other=False):
+def prepare(v):
  guard()
  identity=json.loads(Path('logs/rc3/build31/apk-identity.json' if v==31 else out/'apk-identity.json').read_text(encoding='utf8'))
  assert identity['allPass']
@@ -40,6 +40,8 @@ def setup(v=31,idx=0,delay=2300,second=False,other=False):
  q.mock_config(tts={'scenario':'normal','delayMs':100})
  q.cold_start()
  x.setup_mock_settings()
+def setup(v=31,idx=0,delay=2300,second=False,other=False):
+ prepare(v)
  q.cdp('location.reload();1');time.sleep(3)
  def tool(script,*args):subprocess.run([sys.executable,'tests/android/'+script+'.py',*args],check=True,stdout=subprocess.DEVNULL)
  if second:
@@ -103,6 +105,8 @@ def run(n,report):
   wait(lambda:q.mock_brief()['tts']>report['start'] and bool((q.native_state() or {}).get('exportOwner')),20)
  if n==3:
   click('取消','.modal button')
+  if version>=35:
+   assert q.cdp("document.querySelector('.modal__title')?.innerText")=='已取消导出'
  elif n==4:
   wait(lambda:'导出失败' in q.cdp('document.body.innerText'))
   report['error']=q.mock_brief()['status']
