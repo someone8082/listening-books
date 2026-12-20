@@ -10,7 +10,7 @@ try {
   if (-not (Test-Path $Apk)) { throw "APK not found: $Apk" }
   $info = Get-ApkManifestInfo $Apk
   if ($info.Pkg -ne $Pkg) { throw "APK package '$($info.Pkg)' != target -Pkg '$Pkg' (refuse to install/verify mismatch)" }
-  if (@('cn.qinggu.tts.preview', 'cn.qinggu.tts.mocktest') -notcontains $Pkg) { throw "target package '$Pkg' not in whitelist (preview/mocktest only)" }
+  if (@('cn.qinggu.tts.preview', 'cn.qinggu.tts.v2preview', 'cn.qinggu.tts.mocktest') -notcontains $Pkg) { throw "target package '$Pkg' not in test whitelist" }
   $expectedCert = Get-ExpectedCertSha $Pkg
   if (-not $expectedCert) { throw "no expected cert fingerprint for $Pkg (mocktest needs QINGGU_MOCKTEST_CERT_SHA)" }
   if ($info.CertSha -ine $expectedCert) { throw "APK cert $($info.CertSha) != expected $expectedCert" }

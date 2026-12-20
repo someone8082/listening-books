@@ -69,7 +69,7 @@ function Get-ApkManifestInfo([string]$ApkPath) {
 $script:ExpectedCertSha = 'FB:2A:E5:C5:67:0A:D4:50:22:D8:C1:09:DA:72:A2:E2:FC:7A:ED:06:EC:E8:25:9B:CD:CC:8F:30:97:14:00:D7'
 
 function Get-ExpectedCertSha([string]$Pkg) {
-  if ($Pkg -eq 'cn.qinggu.tts.preview') { return $script:ExpectedCertSha }
+  if ($Pkg -in @('cn.qinggu.tts.preview','cn.qinggu.tts.v2preview')) { return $script:ExpectedCertSha }
   if ($Pkg -eq 'cn.qinggu.tts.mocktest') { return $env:QINGGU_MOCKTEST_CERT_SHA }
   return $null
 }
