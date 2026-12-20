@@ -38,11 +38,11 @@ final class Benchmark {
         return bytes;
     }
 
-    private static OfflineTtsConfig config(String path, boolean kokoro, int threads) {
+    private static OfflineTtsConfig config(String path, boolean kokoro, int threads, String provider) {
         OfflineTtsConfig config = new OfflineTtsConfig();
         OfflineTtsModelConfig model = config.getModel();
         model.setNumThreads(threads);
-        model.setProvider("cpu");
+        model.setProvider(provider);
         if (kokoro) {
             OfflineTtsKokoroModelConfig k = model.getKokoro();
             k.setModel(path + "model.int8.onnx");
@@ -62,7 +62,7 @@ final class Benchmark {
 
     interface Progress { void show(String status); }
 
-    static void run(Context context, String name, int threads, boolean full, Progress progress) throws Exception {
+    static void run(Context context, String name, int threads, boolean full, String provider, Progress progress) throws Exception {
         File root = context.getFilesDir();
         JSONObject spec = new JSONObject(asset(context, "models.json")).getJSONObject(name);
         File dir = new File(root, name + "-" + spec.getString("sha256").substring(0, 12));
@@ -71,10 +71,13 @@ final class Benchmark {
         JSONArray rows = new JSONArray(asset(context, "corpus.json"));
         int count = full ? rows.length() : 8;
         boolean kokoro = name.equals("kokoro");
-        String tag = name + "-" + threads;
+        String tag = name + "-" + threads + "-" + provider;
         File report = new File(root, tag + ".jsonl");
         long start = SystemClock.elapsedRealtimeNanos();
-        OfflineTts tts = new OfflineTts(null, config(dir + "/", kokoro, threads));
+        if (provider.equals("nnapi") && android.os.Build.VERSION.SDK_INT < 27) {
+            throw new IOException("NNAPI 需要 Android 8.1 或更高版本");
+        }
+        OfflineTts tts = new OfflineTts(null, config(dir + "/", kokoro, threads, provider));
         double init = elapsed(start);
         try (BufferedWriter out = new BufferedWriter(new FileWriter(report))) {
             int voices = tts.numSpeakers();
@@ -82,7 +85,8 @@ final class Benchmark {
             out.write(new JSONObject().put("engine", name).put("runtime", "sherpa-onnx-2.0.4")
                 .put("archiveSha256", spec.getString("sha256")).put("bytes", size)
                 .put("abi", android.os.Build.SUPPORTED_ABIS[0]).put("threads", threads)
-                .put("backend", "cpu").put("speakers", voices).put("initMs", init)
+                .put("backend", provider).put("providerRequested", provider)
+                .put("speakers", voices).put("initMs", init)
                 .put("rows", count).toString());
             out.newLine();
             out.flush();
@@ -119,8 +123,8 @@ final class Benchmark {
             }
             out.write(new JSONObject().put("complete", true).put("generateRtf", ms / (1000 * seconds)).toString());
             out.newLine();
-            progress.show(String.format(Locale.ROOT, "%s · %d 线程 · %d 个音色\n%d 条完成 · %.1f 秒音频\n纯合成 RTF %.3f（不含播放）",
-                name, threads, voices, count, seconds, ms / (1000 * seconds)));
+            progress.show(String.format(Locale.ROOT, "%s · %s · %d 线程 · %d 个音色\n%d 条完成 · %.1f 秒音频\n纯合成 RTF %.3f（不含播放）",
+                name, provider, threads, voices, count, seconds, ms / (1000 * seconds)));
         } finally {
             tts.release();
         }

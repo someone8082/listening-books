@@ -38,11 +38,11 @@ def collect(args):
         return subprocess.check_output([args.adb, '-s', args.serial, 'exec-out', 'run-as',
                                         PACKAGE, 'cat', 'files/' + name], timeout=45)
 
-    tag = f'{args.engine}-{args.threads}'
+    tag = f'{args.engine}-{args.threads}-{args.backend}'
     log = read(tag + '.jsonl')
     header, *rows, end = [json.loads(line) for line in log.splitlines() if line.strip()]
     check(end.get('complete') is True, 'incomplete run')
-    check(header['engine'] == args.engine and header['threads'] == args.threads, 'wrong configuration')
+    check(header['engine'] == args.engine and header['threads'] == args.threads and header['backend'] == args.backend, 'wrong configuration')
     check(header['archiveSha256'] == LOCK[args.engine]['sha256'], 'different model')
     check(header['rows'] in (8, 240), 'unknown corpus size')
     expected = [(r['id'], i, int(args.engine == 'kokoro' and s['voice'] == 'B'))
@@ -75,4 +75,5 @@ if __name__ == '__main__':
     parser.add_argument('--adb', default='adb')
     parser.add_argument('engine', choices=LOCK)
     parser.add_argument('threads', type=int, choices=(2, 4))
+    parser.add_argument('backend', choices=('cpu', 'nnapi'))
     collect(parser.parse_args())
