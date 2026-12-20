@@ -175,27 +175,31 @@ function migrateSettings(settings: AppSettings): AppSettings {
   return settings;
 }
 
+function parseSettings(raw: string | null): AppSettings {
+  if (!raw) return cloneDefaults();
+  const parsed = JSON.parse(raw) as unknown;
+  const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, parsed);
+  const settings = migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
+  if (isRecord(parsed) && isRecord(parsed.credentialRefs)) {
+    for (const service of services) {
+      const ref = parsed.credentialRefs[service];
+      settings[service].apiKey = '';
+      if (typeof ref !== 'string' || !ref.startsWith('cred:' + service + ':')) continue;
+      const record = memory.get(ref);
+      if (record) {
+        const { baseUrl, apiKey } = JSON.parse(record);
+        if (baseUrl === settings[service].baseUrl) settings[service].apiKey = apiKey;
+      }
+    }
+  }
+  return settings;
+}
+
 export function loadSettings(): AppSettings {
   if (!hasStorage()) return cloneDefaults();
   try {
     const raw = localStorage.getItem(V2_KEY) ?? localStorage.getItem(STORAGE_KEY);
-    if (!raw) return cloneDefaults();
-    const parsed = JSON.parse(raw) as unknown;
-    const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, parsed);
-    const settings = migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
-    if (isRecord(parsed) && isRecord(parsed.credentialRefs)) {
-      for (const service of services) {
-        const ref = parsed.credentialRefs[service];
-        settings[service].apiKey = '';
-        if (typeof ref !== 'string' || !ref.startsWith('cred:' + service + ':')) continue;
-        const record = memory.get(ref);
-        if (record) {
-          const { baseUrl, apiKey } = JSON.parse(record);
-          if (baseUrl === settings[service].baseUrl) settings[service].apiKey = apiKey;
-        }
-      }
-    }
-    return settings;
+    return parseSettings(raw);
   } catch {
     return cloneDefaults();
   }
@@ -314,10 +318,7 @@ export async function initializeSettings(): Promise<AppSettings> {
   } else {
     const legacy = localStorage.getItem(STORAGE_KEY);
     if (legacy && !isRecord(JSON.parse(legacy))) throw new Error('旧设置异常');
-    const parsed = JSON.parse(legacy ?? '{}');
-    const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, parsed);
-    const settings = migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
-    await saveSettingsStrict(settings);
+    await saveSettingsStrict(parseSettings(legacy));
   }
   if (localStorage.getItem(STORAGE_KEY)) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ migratedTo: V2_KEY }));

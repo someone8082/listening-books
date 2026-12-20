@@ -98,7 +98,8 @@ jobs:
           QINGGU_GIT_SHA: ${{ github.sha }}
         run: |
           if [ "$MAKE_RELEASE" = true ]; then
-            export QINGGU_VERSION_NAME="$(node -p "require('./package.json').version")"
+            QINGGU_VERSION_NAME="$(node -p "require('./package.json').version")"
+            export QINGGU_VERSION_NAME
           else
             export QINGGU_VERSION_NAME="1.0.$GITHUB_RUN_NUMBER"
           fi
@@ -179,7 +180,8 @@ jobs:
             ./gradlew assembleDebug assemblePreview assembleV2Preview --no-daemon --stacktrace
           fi
           if [ "$MAKE_RELEASE" = true ]; then
-            export QINGGU_VERSION_NAME="$(node -p "require('../package.json').version")"
+            QINGGU_VERSION_NAME="$(node -p "require('../package.json').version")"
+            export QINGGU_VERSION_NAME
             ./gradlew :app:assembleRelease :app:assembleContinuity --no-daemon --stacktrace
           fi
 

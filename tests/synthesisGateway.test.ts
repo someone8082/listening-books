@@ -76,14 +76,15 @@ describe('M4.5 synthesis gateway', () => {
     const controller = new AbortController();
     let receivedSignal: AbortSignal | undefined;
     const result = await synthesizeThroughGateway(
-      { engine: 'custom_tts', presetVoice: 'alloy' },
+      { engine: 'custom_tts', presetVoice: '冰糖' },
       '自定义文本',
       {
-        settings: { ...DEFAULT_SETTINGS },
+        settings: { ...DEFAULT_SETTINGS, customTts: { ...DEFAULT_SETTINGS.customTts, voice: 'alloy' } },
         priority: 'batch',
         signal: controller.signal,
         deps: {
           synthesizeCustom: async (request) => {
+            expect(request.voice).toBe('alloy');
             receivedSignal = request.signal;
             return {
               bytes: new Uint8Array([1, 2, 3]),
