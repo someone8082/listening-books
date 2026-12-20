@@ -2,7 +2,7 @@
 
 ## 判定
 
-**原型已在 Android API 36 x86_64 模拟器跑通。小米 14 ARM64、V233、V234 均为 NOT RUN。** 本轮只验证加载、生成和落盘，尚无候选取得实时或音质准入。未改动主应用、书库或设置入口。
+**原型已在 Android API 36 x86_64 模拟器和小米 14 ARM64 跑通。** 真机完整语料结果见 [小米 14 报告](M52-xiaomi14.md)。V233、V234 仍为 NOT RUN，因为尚未完成听感、实播和资源预算准入。未改动主应用、书库或设置入口。
 
 [GitHub Actions 构建](https://github.com/someone8082/listening-books/actions/runs/50623003001) 对应 96d6e25。使用独立 Gradle 工程、JDK 21、AGP 8.13.0 和 sherpa-onnx 2.0.4 CPU。实验包 cn.qinggu.m52 使用临时调试签名，Android 8 起，含 arm64-v8a 和 x86_64。APK 为 80,072,253 字节，SHA-256 为 `b7e17a46b94ce4c0196237603e20ed8ee7cfe5589ee531650d317a8e46f4e5a0`。未申请权限，禁用备份，包内无模型和词典。实验包体积不能作为主应用集成增量。主应用本轮未引入推理依赖。
 
