@@ -84,7 +84,7 @@ async function trackDbWrite<T>(task: () => Promise<T>, allowDuringRestore = fals
   }
 }
 
-function wrapRequest<T>(request: IDBRequest<T>): Promise<T> {
+export function wrapRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error('IndexedDB 请求失败'));

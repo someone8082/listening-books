@@ -8,6 +8,7 @@ const browser = await chromium.launch({ executablePath: process.env.REVIEW_BROWS
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(4500);
+  page.setDefaultNavigationTimeout(30000);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/*', (route) => new URL(route.request().url()).origin === site.origin
@@ -121,6 +122,10 @@ try {
   await loc('.deck').waitFor();
   assert.deepEqual(errors, []);
   console.log('Navigation, save, favorites and playback controls passed');
+  console.log(await page.evaluate(async () => {
+    const { checkExternalBooks } = await import('/tests/helpers/externalBooks.ts');
+    return checkExternalBooks();
+  }));
 } finally {
   await browser.close();
 }

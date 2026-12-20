@@ -174,6 +174,32 @@ describe('M4 长篇分批规划器', () => {
 });
 
 describe('M4 原子写入 / 幂等 / 一键撤销', () => {
+  it('双书同任务号不覆盖撤销记录，换任务号后可独立导入并交叉撤销', async () => {
+    const bookId = 'book-B';
+    const other = { book: { ...ctx.book, id: bookId },
+      chapters: chapters.map(c => ({ ...c, bookId, id: bookId + ':' + c.index })),
+      characters: characters.map(c => ({ ...c, bookId })) };
+    const payload = structuredClone(standard);
+    payload.bookId = bookId;
+    other.chapters.forEach((c, i) => { payload.chapters[i].chapterId = c.id; });
+    const first = await applyExternalResult(standard, ctx);
+    expect(first.applied).toBe(true);
+    const snapshot = await getExternalTask(first.taskId!);
+    expect((await applyExternalResult(payload, other)).errors?.[0]?.code).toBe('TASK_CONFLICT');
+    expect(await getExternalTask(first.taskId!)).toEqual(snapshot);
+    expect(await getChapter(other.chapters[0]!.id)).toBeUndefined();
+    payload.taskId = 'task-B';
+    expect((await applyExternalResult(payload, other)).applied).toBe(true);
+    const roles = await listCharacters(bookId);
+    expect(roles.length).toBeGreaterThan(0);
+    const before = await getChapter(other.chapters[0]!.id);
+    expect((await undoExternalImport(first.taskId!)).ok).toBe(true);
+    expect(await listCharacters(bookId)).toEqual(roles);
+    expect(await getChapter(other.chapters[0]!.id)).toEqual(before);
+    expect((await undoExternalImport(payload.taskId)).ok).toBe(true);
+    expect(await listCharacters(bookId)).toEqual([]);
+  });
+
   it('apply 两次：第二次幂等；undo 还原原章节', async () => {
     const first = await applyExternalResult(standard, ctx);
     expect(first.ok).toBe(true);

@@ -15,7 +15,7 @@ import type {
   ScriptLine,
 } from '../types/models';
 import { guardChapterLineSpeakers } from './speakerGuard';
-import { openDb, getExternalTask, getChapter } from '../storage/db';
+import { openDb, wrapRequest, getChapter } from '../storage/db';
 
 export const EXTERNAL_SCHEMA_VERSION = '1.0';
 export const EXTERNAL_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -513,6 +513,7 @@ export function validateExternalResult(
         // 用书籍范围的确定性内部 ID 保证同书幂等、跨书隔离。
         const internalId = `ext:${shortHash(`${ctx.book.id}|${id}`)}:${shortHash(`${ctx.book.id}|${id}|character`)}`;
         externalIdToInternalId.set(id, internalId);
+        if (existingCharById.has(internalId)) continue;
         newCharMap.set(id, {
           id: internalId,
           name,
@@ -730,10 +731,6 @@ export async function applyExternalResult(
   const record = asRecord(payload)!;
   const taskId = asString(record.taskId) || `ext-${ctx.book.id}-auto`;
   const digest = sha256HexSync(JSON.stringify(payload));
-  const existing = await getExternalTask(taskId);
-  if (existing?.status === 'imported' && existing.importedDigest === digest) {
-    return { ok: true, applied: false, idempotent: true, preview: validation.preview, taskId };
-  }
 
   // 准备新章节
   const chapterById = new Map(ctx.chapters.map((c) => [c.id, c]));
@@ -786,8 +783,20 @@ export async function applyExternalResult(
   const db = await openDb();
   const tx = db.transaction(['chapters', 'characters', 'externalTasks'], 'readwrite');
   try {
+    // 任务号来自外部。与写入共享事务，避免并发导入覆盖撤销快照。
+    const existing: ExternalTaskRecord | undefined = await wrapRequest(tx.objectStore('externalTasks').get(taskId));
+    if (existing && (existing.bookId !== ctx.book.id || (existing.status === 'imported' && existing.importedDigest !== digest))) {
+      const message = existing.bookId === ctx.book.id
+        ? '此任务已导入不同结果，请先撤销原导入再重试'
+        : '任务编号属于另一本书，请核对任务文件';
+      return { ok: false, applied: false, errors: [{ code: 'TASK_CONFLICT', message }] };
+    }
+    if (existing?.status === 'imported') {
+      return { ok: true, applied: false, idempotent: true, preview: validation.preview, taskId };
+    }
     for (const chapter of updatesToWrite) tx.objectStore('chapters').put(chapter);
-    for (const character of [...newCharacters, ...changedCharacters]) tx.objectStore('characters').put(character);
+    for (const character of newCharacters) tx.objectStore('characters').add(character);
+    for (const character of changedCharacters) tx.objectStore('characters').put(character);
     const rec: ExternalTaskRecord = {
       id: taskId,
       bookId: ctx.book.id,
@@ -799,8 +808,8 @@ export async function applyExternalResult(
       createdAt: existing?.createdAt ?? Date.now(),
       updatedAt: Date.now(),
       undoSnapshot: {
-        chapters: ctx.chapters.filter((c) => validation.normalized!.chapters.some((cu) => cu.chapterId === c.id)).map(cloneChapter),
-        characters: changedCharacters.map((c) => ({ ...c })),
+        chapters: updatesToWrite.map(c => cloneChapter(chapterById.get(c.id)!)),
+        characters: ctx.characters.filter(c => changedCharacters.some(changed => changed.id === c.id)),
         newCharacterIds: newCharacters.map((c) => c.id),
         chapterAfterDigests: Object.fromEntries(updatesToWrite.map((chapter) => [chapter.id, computeChapterStateDigest(chapter)])),
         takenAt: Date.now(),
@@ -825,11 +834,11 @@ export async function applyExternalResult(
 
 /** 一键撤销：从 externalTasks 的 undoSnapshot 恢复章节与角色切片 */
 export async function undoExternalImport(taskId: string): Promise<UndoExternalResult> {
-  const record = await getExternalTask(taskId);
-  if (!record?.undoSnapshot || record.status !== 'imported') return { ok: false, message: '没有可撤销的导入记录' };
-  const snapshot = record.undoSnapshot;
   const db = await openDb();
   const tx = db.transaction(['chapters', 'characters', 'externalTasks'], 'readwrite');
+  const record: ExternalTaskRecord | undefined = await wrapRequest(tx.objectStore('externalTasks').get(taskId));
+  if (!record?.undoSnapshot || record.status !== 'imported') return { ok: false, message: '没有可撤销的导入记录' };
+  const snapshot = record.undoSnapshot;
   const chapterStore = tx.objectStore('chapters');
   const currentChapters = await new Promise<Chapter[]>((resolve, reject) => {
     const request = chapterStore.getAll();
@@ -864,7 +873,10 @@ export async function undoExternalImport(taskId: string): Promise<UndoExternalRe
     }
   }
   for (const chapter of snapshot.chapters) chapterStore.put(chapter);
-  for (const character of snapshot.characters) characterStore.put(character);
+  for (const character of snapshot.characters) {
+    const current = currentBookCharacters.find(c => c.id === character.id)!;
+    characterStore.put({ ...current, aliases: character.aliases });
+  }
   const newCharacterIds = new Set(snapshot.newCharacterIds ?? []);
   const restoredChapterById = new Map(snapshot.chapters.map((chapter) => [chapter.id, chapter]));
   const projectedChapters = currentChapters.map((chapter) => restoredChapterById.get(chapter.id) ?? chapter);
