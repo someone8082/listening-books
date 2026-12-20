@@ -8,6 +8,7 @@
 - [M4.5 回归与 M5.1 基线](M45-M51-regression.md) — Build 39/40、双书撤销、原生缓存、独立包采集
 - [M5.2 本地语音隔离实验](M52-offline-lab.md) — Kokoro 与 MeloTTS 模拟器推理、复测命令和真机待测项
 - [M5.2 小米 14 真机验收](M52-xiaomi14.md) — ARM64 完整语料、RTF、PSS、温度和限制
+- [M5.2 NNAPI 后端改动](M52-nnapi-change.md) — 显式后端选择、失败策略和真机待测项
 
 > 统一口径：`PASS`（已实测通过）/ `FAIL` / `PARTIAL` / `NOT RUN`（未执行）/ `BLOCKED`（外部阻塞）。
 > 未经实测的模拟器、真机、云端构建项一律 `NOT RUN`，不以理论分析或单测冒充。
