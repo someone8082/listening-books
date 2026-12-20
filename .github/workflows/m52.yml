@@ -1,0 +1,46 @@
+name: M52 offline TTS lab
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/**']
+    paths: ['tests/android/m52/**', '.github/workflows/m52.yml', 'tests/android/m51_baseline.py']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Prepare fixed inputs
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+          mkdir -p tmp/m52
+          aar=tmp/m52/sherpa-onnx-2.0.4.aar
+          curl -fLsS --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar" -o "$aar"
+          echo "1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc  $aar" | sha256sum -c -
+          python3 tests/android/m51_baseline.py
+          cp logs/m51/corpus-a76fdf0e4348.json tests/android/m52/src/main/assets/corpus.json
+      - name: Build isolated package without Capacitor
+        run: |
+          bash android/gradlew -p tests/android/m52 assembleDebug --no-daemon
+          apk=tests/android/m52/build/outputs/apk/debug/m52-debug.apk
+          test -f "$apk"
+          unzip -Z1 "$apk" > tmp/m52/entries
+          for abi in x86_64 arm64-v8a; do
+            grep -Fx "lib/$abi/libsherpa-onnx-jni.so" tmp/m52/entries
+          done
+          ! grep -E '([.]onnx|voices[.]bin|[.]fst)$' tmp/m52/entries || exit 1
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$apk" > tmp/m52/permissions
+          if grep -q 'uses-permission' tmp/m52/permissions; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m52-lab
+          path: tests/android/m52/build/outputs/apk/debug/m52-debug.apk
+          if-no-files-found: error
