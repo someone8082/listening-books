@@ -76,7 +76,11 @@ public final class CredentialVault {
 
     public void put(String ref, String value) throws IOException {
         JSONObject map = load();
-        map.put(ref, value);
+        try {
+            map.put(ref, value);
+        } catch (org.json.JSONException e) {
+            throw new IOException("凭据引用无效", e);
+        }
         save(map);
     }
 

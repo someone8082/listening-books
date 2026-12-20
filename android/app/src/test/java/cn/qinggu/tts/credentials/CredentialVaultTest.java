@@ -13,11 +13,16 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.json.JSONObject;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
 
 /**
- * V2.0 M2 SecureCredentialStore 的纯 JVM 单测（不依赖 AndroidKeyStore）：
+ * V2.0 M2 SecureCredentialStore 的Robolectric 单测（不依赖 AndroidKeyStore）：
  * 使用普通 AES-256 密钥验证 CredentialVault 的加密落盘 / 回读 / 删除 / 篡改拒绝。
  */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34)
 public class CredentialVaultTest {
 
     private static SecretKey aesKey() throws Exception {

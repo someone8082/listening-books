@@ -10,6 +10,8 @@ import {
   setSecureCredentialBridgeForTest,
 } from '../src/core/secureCredentials';
 
+import { initializeSettings, loadSettings, patchSettings, saveSettingsStrict } from '../src/storage/settings';
+
 let store = new Map<string, string>();
 
 function installLocalStorageMock(): void {
@@ -92,5 +94,52 @@ describe('redactSecrets 全量脱敏', () => {
     expect(out).not.toContain('secret123');
     expect(out).not.toContain('sk-xyz999');
     expect(out).toContain('[REDACTED]');
+  });
+});
+
+describe('V2 凭据迁移', () => {
+  const legacy = 'qinggu_tts_settings_v1';
+  const v2 = 'qinggu_tts_settings_v2';
+  const fixture = JSON.stringify({
+    mimo: { apiKey: 'first-private-value' },
+    llm: { apiKey: 'second-private-value' },
+    customTts: { apiKey: 'third-private-value', baseUrl: 'https://tts.example.org' },
+  });
+
+  it('迁移后偏好更新和冷启动均使用独立引用，清除密钥不复活', async () => {
+    store.set(legacy, fixture);
+    await initializeSettings();
+    patchSettings({ playback: { rate: 1.5 } });
+    const settings = await initializeSettings();
+    expect(settings.mimo.apiKey).toBe('first-private-value');
+    expect(settings.llm.apiKey).toBe('second-private-value');
+    expect(settings.customTts.apiKey).toBe('third-private-value');
+    expect([...store.values()].join('')).not.toContain('private-value');
+    const ref = JSON.parse(store.get(v2)!).credentialRefs.mimo;
+    await saveSettingsStrict({ ...settings, mimo: { ...settings.mimo, apiKey: '' } });
+    expect(await getCredential(ref)).toBeNull();
+    expect((await initializeSettings()).mimo.apiKey).toBe('');
+    expect(loadSettings().playback.rate).toBe(1.5);
+  });
+
+  it('回读校验失败保留旧配置，不允许写入半套引用', async () => {
+    store.set(legacy, fixture);
+    setSecureCredentialBridgeForTest({
+      get: async () => 'wrong', set: async () => undefined, remove: async () => undefined,
+      status: async () => ({ available: true, source: 'keystore' }),
+    });
+    await expect(initializeSettings()).rejects.toThrow();
+    expect(store.has(v2)).toBe(false);
+    expect(store.get(legacy)).toBe(fixture);
+  });
+
+  it('地址被外部替换时禁止沿用原密钥', async () => {
+    store.set(legacy, fixture);
+    await initializeSettings();
+    const value = JSON.parse(store.get(v2)!);
+    value.mimo.baseUrl = 'https://changed.example.org';
+    store.set(v2, JSON.stringify(value));
+    expect(loadSettings().mimo.apiKey).toBe('');
+    await expect(initializeSettings()).rejects.toThrow('地址');
   });
 });

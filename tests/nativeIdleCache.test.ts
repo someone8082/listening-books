@@ -16,7 +16,8 @@ import {
   resolveVoiceForLine,
 } from '../src/core/characterBinding';
 import { clearDiagnostics } from '../src/core/diagnostics';
-import { mimoTtsClient } from '../src/core/mimoTts';
+import { gatewayMimoRequest } from '../src/core/synthesisGateway';
+import { buildMimoPayload, mimoTtsClient } from '../src/core/mimoTts';
 import {
   registerNativeIdleCacheBridgeForTest,
   type NativeIdleCacheBridge,
@@ -902,4 +903,26 @@ describe('第二批 Android 原生后台闲时缓存桥接与契约', () => {
     expect(hit?.source).toBe('native');
   });
 
+});
+
+it('前台与原生请求复用相同载荷和缓存键，覆盖合并段和带指导语的克隆台词', () => {
+  const lines = ch1.lines.slice(0, 3).map((line, i) => i !== 2 ? line : {
+    ...line, styleTag: '(平静)', inlineTag: '[轻叹]', directingHint: '轻声',
+  });
+  const payload = buildNativeEnqueuePayload({ ...baseInput, chapters: [{ ...ch1, lines }] });
+  const { segments, plans } = planChapterSegments(lines, line => resolveVoiceForLine({ ...baseInput, line }));
+  expect(segments).toHaveLength(2);
+  for (const [i, segment] of segments.entries()) {
+    const plan = plans[segment.startIndex];
+    const line = segment.lines[0];
+    const req = gatewayMimoRequest(plan, segment.text, { styleTag: line.styleTag, inlineTag: line.inlineTag });
+    const expected = buildMimoPayload(req, baseInput.settings.mimo);
+    const native = payload.chapters[0].segments[i];
+    expect(native.cacheKey).toBe(computeSegmentCacheKey(plan, segment));
+    expect(native.messages).toEqual(expected.messages);
+    expect(native.model).toBe(expected.model);
+    expect(native.format).toBe(expected.audio.format);
+    const voice = native.voiceRefId ? payload.voices[native.voiceRefId] : native.presetVoice;
+    expect(voice).toBe(expected.audio.voice);
+  }
 });
