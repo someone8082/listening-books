@@ -275,6 +275,7 @@ public final class IdleCacheStore {
         if (state != null) {
             JSONObject mimo = state.optJSONObject("mimo");
             if (mimo != null) {
+                mimo.remove("credentialRef");
                 mimo.remove("apiKey");
             }
             JSONObject configs = state.optJSONObject("configs");
@@ -283,6 +284,7 @@ public final class IdleCacheStore {
                 while (cit.hasNext()) {
                     JSONObject c = configs.optJSONObject(cit.next());
                     if (c != null) {
+                        c.remove("credentialRef");
                         c.remove("apiKey");
                     }
                 }
@@ -514,7 +516,8 @@ public final class IdleCacheStore {
                     JSONObject legacyCfg = new JSONObject();
                     legacyCfg.put("baseUrl", legacyMimo.optString("baseUrl", ""));
                     legacyCfg.put("authHeader", legacyMimo.optString("authHeader", "api-key"));
-                    legacyCfg.put("apiKey", legacyMimo.optString("apiKey", ""));
+                    legacyCfg.put("credentialRef", legacyMimo.optString("credentialRef", ""));
+                    if (!legacyMimo.optString("apiKey", "").isEmpty()) legacyCfg.put("apiKey", legacyMimo.optString("apiKey"));
                     legacyCfg.put("minIntervalMs", legacyMimo.optLong("minIntervalMs", 2000L));
                     legacyCfg.put("cloneMinIntervalMs", legacyMimo.optLong("cloneMinIntervalMs", 4000L));
                     legacyCfg.put("rateLimitCooldownSec", legacyMimo.optInt("rateLimitCooldownSec", 60));
@@ -537,7 +540,8 @@ public final class IdleCacheStore {
             JSONObject cfg = new JSONObject();
             cfg.put("baseUrl", mimo.optString("baseUrl", ""));
             cfg.put("authHeader", mimo.optString("authHeader", "api-key"));
-            cfg.put("apiKey", mimo.optString("apiKey", ""));
+            cfg.put("credentialRef", mimo.optString("credentialRef", ""));
+            if (!mimo.optString("apiKey", "").isEmpty()) cfg.put("apiKey", mimo.optString("apiKey"));
             cfg.put("minIntervalMs", mimo.optLong("minIntervalMs", 2000L));
             cfg.put("cloneMinIntervalMs", mimo.optLong("cloneMinIntervalMs", 4000L));
             cfg.put("rateLimitCooldownSec", mimo.optInt("rateLimitCooldownSec", 60));
@@ -1301,7 +1305,8 @@ public final class IdleCacheStore {
                         JSONObject legacyCfg = new JSONObject();
                         legacyCfg.put("baseUrl", legacyMimo.optString("baseUrl", ""));
                         legacyCfg.put("authHeader", legacyMimo.optString("authHeader", "api-key"));
-                        legacyCfg.put("apiKey", legacyMimo.optString("apiKey", ""));
+                        legacyCfg.put("credentialRef", legacyMimo.optString("credentialRef", ""));
+                        if (!legacyMimo.optString("apiKey", "").isEmpty()) legacyCfg.put("apiKey", legacyMimo.optString("apiKey"));
                         legacyCfg.put("minIntervalMs", legacyMimo.optLong("minIntervalMs", 2000L));
                         legacyCfg.put("cloneMinIntervalMs", legacyMimo.optLong("cloneMinIntervalMs", 4000L));
                         legacyCfg.put("rateLimitCooldownSec", legacyMimo.optInt("rateLimitCooldownSec", 60));
@@ -1328,7 +1333,8 @@ public final class IdleCacheStore {
                     JSONObject cfg = new JSONObject();
                     cfg.put("baseUrl", optionalMimo.optString("baseUrl", ""));
                     cfg.put("authHeader", optionalMimo.optString("authHeader", "api-key"));
-                    cfg.put("apiKey", optionalMimo.optString("apiKey", ""));
+                    cfg.put("credentialRef", optionalMimo.optString("credentialRef", ""));
+                    if (!optionalMimo.optString("apiKey", "").isEmpty()) cfg.put("apiKey", optionalMimo.optString("apiKey"));
                     cfg.put("minIntervalMs", optionalMimo.optLong("minIntervalMs", 2000L));
                     cfg.put("cloneMinIntervalMs", optionalMimo.optLong("cloneMinIntervalMs", 4000L));
                     cfg.put("rateLimitCooldownSec", optionalMimo.optInt("rateLimitCooldownSec", 60));

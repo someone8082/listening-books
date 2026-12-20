@@ -92,6 +92,7 @@ android {
             matchingFallbacks = ['release']
         }
     }
+    sourceSets.v2Preview.java.srcDir 'src/preview/java'
     sourceSets.continuity.java.srcDir 'src/release/java'
 
     testOptions {

@@ -13,8 +13,12 @@ installGlobalDiagnostics();
 const root = document.getElementById('app');
 
 if (root) {
-  render(<App />, root);
-  void initApp().then(() => syncBackgroundAnnotation(aiAnnotationProgress));
+  void initApp().then(() => {
+    render(<App />, root);
+    return syncBackgroundAnnotation(aiAnnotationProgress);
+  }, () => {
+    root.textContent = '初始化失败，已停止写入。请检查本地存储和凭据库后重试。';
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       void flushAutoBackupOnBackground();

@@ -13,6 +13,7 @@ import type {
 } from '../types/models';
 import { NARRATOR_ID } from '../types/models';
 import { buildBookFromBuffer, streamImportBookFromBlob, type ImportResult } from '../core/bookImporter';
+import { runV2DataMigration } from '../core/v2Migration';
 import type { RestoreBackupSummary } from '../core/backup';
 import type { AnnotatedCharacter, AnnotationResult, CharacterVoiceMatch } from '../core/aiService';
 import { applyAnnotationToLines, isUnknownSpeakerLabel, sanitizeChapterInlineTags } from '../core/aiService';
@@ -53,7 +54,7 @@ import {
   DEFAULT_SETTINGS,
   applyAppearance,
   installSystemThemeWatcher,
-  loadSettings,
+  initializeSettings,
   patchSettings,
   resolveThemeMode,
 } from '../storage/settings';
@@ -85,6 +86,7 @@ import {
   notifyReadingProgressChanged,
   notifyVoiceChanged,
   registerBackupRuntimeHooks,
+  runEncryptedBackupNow,
   runTrackedBookDeletion,
   runTrackedVoiceDeletion,
 } from './backupManager';
@@ -1302,7 +1304,7 @@ export async function initApp(): Promise<void> {
     notify: (text, kind) => showToast(text, kind ?? 'info'),
   });
 
-  const settings = loadSettings();
+  const settings = await initializeSettings();
   applyAppearance(settings.appearance);
   appStore.set((prev) => ({
     ...prev,
@@ -1312,5 +1314,17 @@ export async function initApp(): Promise<void> {
   // 跟随系统：监听 prefers-color-scheme 变化实时更新 <html data-theme>
   installSystemThemeWatcher(() => appStore.get().settings.appearance.themeMode);
   await Promise.all([refreshBooks(), refreshClonedVoices(), syncIdleCacheFromNative()]);
-  await checkStartupRecovery();
+  const recovery = await checkStartupRecovery();
+  if (!recovery) {
+    const migration = await runV2DataMigration({
+      settings,
+      preSnapshot: async () => {
+        if (!getNativeBackupBridge() || !appStore.get().books.length) return;
+        const snapshot = await runEncryptedBackupNow('pre_v2_migration', { fullRefresh: true });
+        if (!snapshot.committed || !snapshot.generation) throw new Error('迁移前备份未完成');
+        return snapshot.generation.generation;
+      },
+    });
+    if (migration.status === 'failed') showToast('书库升级未完成，将在下次启动时重试', 'error');
+  }
 }

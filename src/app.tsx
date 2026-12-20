@@ -26,7 +26,8 @@ import {
 } from './state/androidBack';
 import {
   isSettingsDirty,
-  popSettingsRoute,
+  tryGoBackFromSettings,
+  useCurrentSettingsRoute,
   resetSettingsRoutes,
   setSettingsDirty,
   settingsOpenRequestStore,
@@ -36,13 +37,24 @@ const TAB_META: Record<TabKey, { title: string; sub: string }> = {
   shelf: { title: '轻咕听书', sub: 'LOCAL FIRST' },
   book: { title: '本书', sub: '章节与配音' },
   player: { title: '播放', sub: '剧本与甲板' },
-  settings: { title: '设置', sub: '音色与引擎' },
+  settings: { title: '设置', sub: '' },
 };
 
 export function App() {
   const [tab, setTab] = useState<TabKey>('shelf');
   const theme = useAppStore((state) => state.theme);
   const meta = TAB_META[tab];
+  const route = useCurrentSettingsRoute();
+  const origin = useRef<TabKey | null>(null);
+  const navigate = (nextTab: TabKey): void => {
+    if (tab === 'settings' && isSettingsDirty()) {
+      if (!window.confirm('放弃未保存的配置修改？')) return;
+      setSettingsDirty(false);
+    }
+    origin.current = null;
+    if (nextTab === 'settings') resetSettingsRoutes();
+    setTab(nextTab);
+  };
   const tabRef = useRef<TabKey>(tab);
   tabRef.current = tab;
 
@@ -51,15 +63,7 @@ export function App() {
     const unregister = registerAndroidBackHandler(() => {
       if (tryCloseTopModal()) return true;
       if (tabRef.current === 'settings') {
-        if (isSettingsDirty()) {
-          const ok =
-            typeof window !== 'undefined' && typeof window.confirm === 'function'
-              ? window.confirm('有未保存的配置修改，是否放弃？')
-              : true;
-          if (!ok) return true;
-          setSettingsDirty(false);
-        }
-        if (popSettingsRoute()) return true;
+        if (tryGoBackFromSettings()) return true;
       }
       if (tabRef.current !== 'shelf') {
         setTab('shelf');
@@ -74,15 +78,24 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (tab === 'settings' && !route && origin.current) {
+      setTab(origin.current);
+      origin.current = null;
+    }
+    if (tab !== 'settings') origin.current = null;
+  }, [tab, route]);
+
   // 离开设置 Tab 时回到设置一级首页（重新进入时展示一级入口）
   useEffect(() => {
     if (tab !== 'settings') resetSettingsRoutes();
   }, [tab]);
 
-  // 非设置 Tab 页面请求打开设置子页（如 本书 → 外部解析）
+  // 非设置 Tab 页面请求打开设置子页（如 书架 → 音色库）
   useEffect(() => {
     return settingsOpenRequestStore.subscribe(() => {
       if (settingsOpenRequestStore.get()) {
+        origin.current = tabRef.current;
         setTab('settings');
         settingsOpenRequestStore.set(null);
       }
@@ -174,12 +187,12 @@ export function App() {
 
   return (
     <div class="app-shell">
-      <header class="topbar">
+      {tab === 'settings' && route ? null : <header class="topbar">
         <div class="topbar__brand">
           <span class="topbar__title">{meta.title}</span>
-          <span class="topbar__sub">{meta.sub}</span>
+          {meta.sub && <span class="topbar__sub">{meta.sub}</span>}
         </div>
-        <div class="topbar__actions">
+        {tab !== 'settings' && <div class="topbar__actions">
           <button
             type="button"
             class="icon-btn"
@@ -189,8 +202,8 @@ export function App() {
           >
             {theme === 'dark' ? <SunIcon size={19} /> : <MoonIcon size={19} />}
           </button>
-        </div>
-      </header>
+        </div>}
+      </header>}
 
       <main class="main-area">
         {tab === 'shelf' ? <BookshelfPage onNavigate={setTab} /> : null}
@@ -199,9 +212,9 @@ export function App() {
         {tab === 'settings' ? <SettingsPage /> : null}
       </main>
 
-      <FloatingPlayer hidden={tab === 'player'} onOpen={() => setTab('player')} />
+      <FloatingPlayer hidden={tab === 'player'} onOpen={() => navigate('player')} />
 
-      <TabBar active={tab} onChange={setTab} />
+      <TabBar active={tab} onChange={navigate} />
       <RecoveryPromptModal />
       <ToastHost />
     </div>

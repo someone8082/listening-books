@@ -16,8 +16,9 @@ import {
   type DisambiguationCandidate,
 } from '../core/characterDisambiguation';
 import { matchVoicesToCharacters } from '../core/aiService';
-import { MimoRateLimitError, mimoTtsClient } from '../core/mimoTts';
-import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
+import { MimoRateLimitError } from '../core/mimoTts';
+import { synthesizeThroughGateway } from '../core/synthesisGateway';
+import { createAudioBlob, playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { BookOpenIcon, ChevronRightIcon, PlayIcon, PlusIcon, SoundWaveIcon, SparklesIcon } from '../components/icons';
 import type { TabKey } from '../components/TabBar';
 import {
@@ -37,7 +38,8 @@ import {
 } from '../state/aiAnnotation';
 import { idleCacheProgress, pendingOpenIdleCacheDialogBookId } from '../state/idleCache';
 import { play } from '../state/player';
-import { requestOpenSettingsRoute } from '../state/settingsRouter';
+import { ExternalAnnotationPage } from './settings/ExternalAnnotationPage';
+import { registerAndroidBackHandler } from '../state/androidBack';
 import {
   addCharacter,
   appStore,
@@ -141,6 +143,14 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
   const singleVoice = book ? book.castMode === 'single' || forceSingleVoice : false;
 
   const [view, setView] = useState<'chapters' | 'cast'>('chapters');
+  const [externalBookId, setExternalBookId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!externalBookId) return;
+    return registerAndroidBackHandler(() => {
+      setExternalBookId(null);
+      return true;
+    });
+  }, [externalBookId]);
   const [previewChapter, setPreviewChapter] = useState<Chapter | null>(null);
   const [idleCacheOpen, setIdleCacheOpen] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -206,6 +216,9 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     return map;
   }, [disambiguationCandidates]);
 
+  if (book && externalBookId === book.id) {
+    return <ExternalAnnotationPage onBack={() => setExternalBookId(null)} />;
+  }
   if (!book) {
     return (
       <div class="empty-state">
@@ -353,16 +366,12 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
     }
     setVoicePreviewing(true);
     try {
-      const result = await mimoTtsClient.synthesize(
-        {
-          mode: 'mimo_clone',
-          text: '风轻轻吹过长街，灯影里传来熟悉的声音。',
-          clonedVoice: bookDefaultVoice,
-          priority: 'preview',
-        },
-        settings.mimo,
+      const result = await synthesizeThroughGateway(
+        { engine: 'mimo_clone', clonedVoice: bookDefaultVoice },
+        '风轻轻吹过长街，灯影里传来熟悉的声音。',
+        { priority: 'preview', settings },
       );
-      const handle = playAudioBlob(result.blob);
+      const handle = playAudioBlob(createAudioBlob(result.bytes, result.mimeType));
       voicePreviewRef.current = handle;
       await handle.finished.catch(() => undefined);
     } catch (error) {
@@ -555,7 +564,10 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
           >
           <div class="stack">
             <div class="field">
-              <span class="field__label">AI 角色解析（BYOK）</span>
+              <span class="field__label">角色解析</span>
+              <button type="button" class="btn btn--ghost btn--block" onClick={() => setExternalBookId(book.id)}>
+                外部解析（网页版大模型）
+              </button>
               <progress aria-label="本书已解析章节" value={book.aiParsedChapters} max={Math.max(1, book.chapterCount)}
                 style={{ width: '100%', accentColor: 'var(--success)' }} />
               {otherTask ? (
@@ -755,14 +767,6 @@ export function BookDetailPage({ onNavigate }: BookDetailPageProps) {
               <h2 class="section-head__title">角色与音色</h2>
               <span class="section-head__meta">{characters.length} 个</span>
             </div>
-            <button
-              type="button"
-              class="btn btn--ghost btn--block"
-              onClick={() => requestOpenSettingsRoute({ id: 'external-annotation', title: '外部解析工具' })}
-            >
-              外部解析（网页版大模型）
-            </button>
-
             <button
               type="button"
               class={`disambig-entry${disambiguationCandidates.length > 0 ? ' has-pending' : ''}`}

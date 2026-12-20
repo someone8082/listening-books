@@ -3,7 +3,7 @@ import { logDiag } from './core/diagnostics';
 import type { HttpResponse, HttpTransport } from './core/httpClient';
 import { startPerfMonitor } from './core/perfMonitor';
 import { getBook, listChapters } from './storage/db';
-import { loadSettings } from './storage/settings';
+import { credentialRef, loadSettings } from './storage/settings';
 import { aiAnnotationProgress, resumeBookReparse, startAnnotateChapter } from './state/aiAnnotation';
 import { flushPendingAutoBackup, setBackupExecutionContext } from './state/backupManager';
 import { appStore } from './state/store';
@@ -24,6 +24,12 @@ declare global {
   }
 }
 
+function workerSettings() {
+  const settings = loadSettings();
+  settings.llm.apiKey = credentialRef('llm') ?? settings.llm.apiKey;
+  return settings;
+}
+
 async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
   setBackupExecutionContext('background_worker');
   startPerfMonitor('annotation_worker');
@@ -38,7 +44,7 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
     host.finish('解析任务已结束', false, true);
     return;
   }
-  const settings = loadSettings();
+  const settings = workerSettings();
   const changed = '模型配置已更改，解析已暂停，请确认后继续';
   if (await annotationDigest(settings.llm) !== job.digest) {
     host.finish(changed, false, false);
@@ -52,7 +58,7 @@ async function run(host: NonNullable<Window['AnnotationHost']>): Promise<void> {
       failure = '检测到数据恢复，已暂停后台解析';
       throw new Error(failure);
     }
-    if (await annotationDigest(loadSettings().llm) !== job.digest) {
+    if (await annotationDigest(workerSettings().llm) !== job.digest) {
       failure = changed;
       throw new Error(changed);
     }

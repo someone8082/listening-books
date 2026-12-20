@@ -352,7 +352,12 @@ export interface ExternalTaskRecord {
   importedDigest?: string;
   undoSnapshot?: {
     chapters: Chapter[];
+    /** 本任务修改过的既有角色原值，用于精确恢复 */
     characters: CharacterProfile[];
+    /** 本任务新增的角色内部 ID，只允许在同一本书内按引用安全删除 */
+    newCharacterIds?: string[];
+    /** 导入后章节摘要，用于撤销前的并发/人工编辑冲突检查 */
+    chapterAfterDigests?: Record<string, string>;
     takenAt: number;
   };
 }

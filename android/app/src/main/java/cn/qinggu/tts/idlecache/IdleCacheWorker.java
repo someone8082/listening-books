@@ -355,14 +355,15 @@ public final class IdleCacheWorker extends Worker {
         @NonNull NativeAudioCacheStore audioStore,
         @NonNull IdleCacheStore.NextSegmentTask task
     ) {
-        List<String> keys = parseApiKeys(task.mimo.optString("apiKey", ""));
-        if (keys.isEmpty()) {
-            return SegmentOutcome.waitUserFix("缺少小米 MiMo API Key，请先在设置页填写后点击「重试继续」。");
-        }
         String baseUrl = (task.endpoint != null && !task.endpoint.isEmpty())
             ? task.endpoint
             : task.mimo.optString("baseUrl", "https://api.xiaomimimo.com/v1");
         String endpoint = joinMimoEndpoint(baseUrl);
+        String ref = task.mimo.optString("credentialRef", "");
+        String resolved = ref.isEmpty() ? task.mimo.optString("apiKey", "")
+            : cn.qinggu.tts.credentials.SecureCredentialPlugin.resolve(appContext, "mimo", ref, endpoint);
+        List<String> keys = parseApiKeys(resolved);
+        if (keys.isEmpty()) return SegmentOutcome.waitUserFix("凭据不可用，请检查模型服务后重试。");
         String authHeader = task.mimo.optString("authHeader", "api-key");
         long baseMinInterval = Math.max(0L, task.mimo.optLong("minIntervalMs", 2000L));
         long cloneMinInterval = Math.max(baseMinInterval, task.mimo.optLong("cloneMinIntervalMs", 4000L));

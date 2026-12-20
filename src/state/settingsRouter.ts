@@ -10,19 +10,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { createStore } from './signal';
 
-export type SettingsRouteId =
-  | 'voices'
-  | 'models'
-  | 'playback'
-  | 'parsing'
-  | 'appearance'
-  | 'storage'
-  | 'about'
-  | 'voice-library'
-  | 'external-annotation'
-  | 'local-models'
-  | 'usage'
-  | 'provider-detail';
+import type { SettingsItemId } from '../pages/settings/settingsGroups';
+
+export type SettingsRouteId = SettingsItemId;
 
 export interface SettingsRoute {
   id: SettingsRouteId;
@@ -56,6 +46,7 @@ export function getCurrentSettingsRoute(): SettingsRoute | null {
 
 export function pushSettingsRoute(route: SettingsRoute): void {
   const stack = stackStore.get();
+  if (stack.length && settingsRouteKey(stack[stack.length - 1]!) === settingsRouteKey(route)) return;
   stackStore.set([...stack, route]);
 }
 
@@ -166,7 +157,7 @@ export function tryGoBackFromSettings(confirmFn?: (message: string) => boolean):
 }
 
 
-/** 供非设置 Tab 页面（如 BookDetailPage）请求打开某个设置子页：App 监听后切到设置 Tab */
+/** 供非设置 Tab 页面（如 BookshelfPage）请求打开某个设置子页：App 监听后切到设置 Tab */
 export const settingsOpenRequestStore = createStore<SettingsRoute | null>(null);
 
 export function requestOpenSettingsRoute(route: SettingsRoute): void {

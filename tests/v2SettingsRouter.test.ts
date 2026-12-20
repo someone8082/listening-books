@@ -1,3 +1,4 @@
+import { SETTINGS_GROUPS, settingsTitle } from '../src/pages/settings/settingsGroups';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   clearSettingsScrollMemory,
@@ -22,6 +23,18 @@ beforeEach(() => {
 });
 
 describe('settingsRouter 路由栈', () => {
+  it('首页每个功能只有一个入口，连续点击不会重复入栈', () => {
+    const ids = SETTINGS_GROUPS.map((item) => item.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const item of SETTINGS_GROUPS) {
+      expect(settingsTitle(item.id)).toBe(item.title);
+      pushSettingsRoute(item);
+      pushSettingsRoute(item);
+      expect(getSettingsStack()).toHaveLength(1);
+      popSettingsRoute();
+    }
+  });
+
   it('初始为空（设置一级首页）', () => {
     expect(getCurrentSettingsRoute()).toBeNull();
     expect(getSettingsStack()).toEqual([]);
@@ -30,8 +43,8 @@ describe('settingsRouter 路由栈', () => {
   it('push 进入二级页、pop 返回上一级、根页 pop 返回 false', () => {
     pushSettingsRoute({ id: 'voices', title: '音色与配音' });
     expect(getCurrentSettingsRoute()?.id).toBe('voices');
-    pushSettingsRoute({ id: 'voice-library', title: '音色管理库' });
-    expect(getSettingsStack().map((r) => r.id)).toEqual(['voices', 'voice-library']);
+    pushSettingsRoute({ id: 'mimo', title: '小米 MiMo 语音合成' });
+    expect(getSettingsStack().map((r) => r.id)).toEqual(['voices', 'mimo']);
     expect(popSettingsRoute()).toBe(true);
     expect(getCurrentSettingsRoute()?.id).toBe('voices');
     expect(popSettingsRoute()).toBe(true);
@@ -40,15 +53,15 @@ describe('settingsRouter 路由栈', () => {
   });
 
   it('reset 清空路由栈', () => {
-    pushSettingsRoute({ id: 'models' });
+    pushSettingsRoute({ id: 'llm' });
     resetSettingsRoutes();
     expect(getSettingsStack()).toEqual([]);
   });
 
   it('settingsRouteKey 将 params 排序后拼入身份键', () => {
-    expect(settingsRouteKey({ id: 'models' })).toBe('models');
-    expect(settingsRouteKey({ id: 'provider-detail', params: { b: '2', a: '1' } })).toBe(
-      'provider-detail?a=1&b=2',
+    expect(settingsRouteKey({ id: 'llm' })).toBe('llm');
+    expect(settingsRouteKey({ id: 'customTts', params: { b: '2', a: '1' } })).toBe(
+      'customTts?a=1&b=2',
     );
   });
 });
@@ -77,7 +90,7 @@ describe('settingsRouter 滚动位置记忆', () => {
 
 describe('settingsRouter 未保存草稿保护', () => {
   it('dirty 时返回需要确认；取消则不弹栈', () => {
-    pushSettingsRoute({ id: 'models' });
+    pushSettingsRoute({ id: 'llm' });
     setSettingsDirty(true);
     expect(isSettingsDirty()).toBe(true);
 
@@ -88,7 +101,7 @@ describe('settingsRouter 未保存草稿保护', () => {
     });
     expect(called).toBe(1);
     expect(handled).toBe(true); // 已消费返回事件
-    expect(getCurrentSettingsRoute()?.id).toBe('models'); // 未返回
+    expect(getCurrentSettingsRoute()?.id).toBe('llm'); // 未返回
 
     const handled2 = tryGoBackFromSettings(() => true);
     expect(handled2).toBe(true);

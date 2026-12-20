@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   credentialBackend,
@@ -46,10 +47,11 @@ afterEach(() => {
 });
 
 describe('secureCredentials Web 降级', () => {
-  it('Web 端使用 localStorage 凭据库（不再是 localStorage 明文设置字段）', async () => {
+  it('Web 凭据不进入 localStorage', async () => {
     expect(credentialBackend()).toBe('web_local');
     await setCredential('cred:p1', 'sk-secret');
     expect(await getCredential('cred:p1')).toBe('sk-secret');
+    expect(store.size).toBe(0);
     await removeCredential('cred:p1');
     expect(await getCredential('cred:p1')).toBeNull();
   });

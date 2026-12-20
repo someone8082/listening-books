@@ -1,3 +1,4 @@
+import { credentialRef } from '../storage/settings';
 import { Capacitor } from '@capacitor/core';
 import { annotationDigest } from '../core/annotationJob';
 import {
@@ -318,7 +319,8 @@ export async function enqueueAnnotation(
   llm: LlmSettings, signal: AbortSignal,
 ): Promise<void> {
   if (new URL(llm.baseUrl).protocol !== 'https:') throw new Error('后台解析需要 HTTPS 端点');
-  const digest = await annotationDigest(llm);
+  const ref = credentialRef('llm');
+  const digest = await annotationDigest(ref ? { ...llm, apiKey: ref } : llm);
   signal.throwIfAborted();
   const state = await plugin.start({ bookId, chapterId, detailed, digest });
   if (state.id && state.bookId === bookId) current = { id: state.id, bookId, progress: 'initializing' };

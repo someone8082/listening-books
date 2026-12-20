@@ -14,7 +14,7 @@ import {
   validateExternalResult,
   type ExternalValidationContext,
 } from '../src/core/externalAnnotation';
-import { getChapter, getExternalTask, openDb, resetDbCacheForTest } from '../src/storage/db';
+import { getChapter, getExternalTask, listCharacters, openDb, putCharacter, putChapter, resetDbCacheForTest } from '../src/storage/db';
 import type { CharacterProfile, Chapter } from '../src/types/models';
 
 const DIR = 'docs/v2/external-annotation';
@@ -189,9 +189,71 @@ describe('M4 原子写入 / 幂等 / 一键撤销', () => {
     expect(second.applied).toBe(false);
 
     const undone = await undoExternalImport(first.taskId!);
-    expect(undone).toBe(true);
+    expect(undone.ok).toBe(true);
     const afterUndo = await getChapter('book-demo-wugang:0');
     expect(afterUndo!.lines.every((l) => l.speakerId === 'narrator')).toBe(true);
     expect((await getExternalTask(first.taskId!))?.status).toBe('undone');
+  });
+
+  it('同一外部角色 id 会生成书籍范围内部 id，且撤销不会误删其他书角色', async () => {
+    const otherBookCharacter: CharacterProfile = {
+      id: 'ext:placeholder',
+      bookId: 'other-book',
+      name: '另一书角色',
+      aliases: [],
+      isNarrator: false,
+      colorIndex: 0,
+      engine: 'system_tts',
+      voiceDescription: '',
+      sentenceCount: 0,
+    };
+    // 先导入一次取得稳定的内部 ID，再把同 ID 角色放入另一书，复现全局主键冲突场景。
+    const first = await applyExternalResult(standard, ctx);
+    expect(first.ok).toBe(true);
+    const importedChars = await listCharacters(task.bookId);
+    const imported = importedChars.find((character) => character.name !== '旁白' && !characters.some((known) => known.id === character.id));
+    expect(imported).toBeDefined();
+    await putCharacter({ ...otherBookCharacter, id: imported!.id });
+    const undone = await undoExternalImport(first.taskId!);
+    expect(undone.ok).toBe(true);
+    expect((await listCharacters('other-book')).some((character) => character.id === imported!.id)).toBe(true);
+  });
+
+  it('本次导入新增角色会在撤销时精确删除', async () => {
+    for (const character of characters) await putCharacter(character);
+    const applied = await applyExternalResult(standard, ctx);
+    expect(applied.ok).toBe(true);
+    const beforeUndo = await listCharacters(task.bookId);
+    expect(beforeUndo.length).toBeGreaterThan(characters.length);
+    expect((await undoExternalImport(applied.taskId!)).ok).toBe(true);
+    const afterUndo = await listCharacters(task.bookId);
+    expect(afterUndo.map((character) => character.id).sort()).toEqual(characters.map((character) => character.id).sort());
+  });
+
+  it('缺行默认拒绝，显式允许局部应用时标记 partial', async () => {
+    const partialPayload = structuredClone(standard) as any;
+    partialPayload.chapters[0].annotations = partialPayload.chapters[0].annotations.slice(1);
+    const rejected = validateExternalResult(partialPayload, ctx);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.errors.map((issue) => issue.code)).toContain('MISSING_LINES');
+
+    const allowed = validateExternalResult(partialPayload, ctx, { allowPartial: true });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.normalized?.partialChapterIds).toContain(partialPayload.chapters[0].chapterId);
+    const applied = await applyExternalResult(partialPayload, ctx, { allowPartial: true });
+    expect(applied.ok).toBe(true);
+    expect((await getChapter(partialPayload.chapters[0].chapterId))?.aiAnnotationStatus).toBe('partial');
+  });
+
+  it('导入后章节被人工修改时，撤销返回冲突并保留当前修改', async () => {
+    const applied = await applyExternalResult(standard, ctx);
+    expect(applied.ok).toBe(true);
+    const current = await getChapter(chapters[0]!.id);
+    expect(current).toBeDefined();
+    await putChapter({ ...current!, lines: current!.lines.map((line, index) => index === 0 ? { ...line, manualSpeaker: true } : line) });
+    const undone = await undoExternalImport(applied.taskId!);
+    expect(undone.ok).toBe(false);
+    expect(undone.conflict).toBe(true);
+    expect((await getChapter(chapters[0]!.id))?.lines[0]?.manualSpeaker).toBe(true);
   });
 });

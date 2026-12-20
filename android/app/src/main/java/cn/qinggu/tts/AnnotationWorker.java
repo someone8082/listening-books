@@ -158,6 +158,17 @@ public final class AnnotationWorker extends Worker {
         @JavascriptInterface
         public void request(String url, String authorization, String body) {
             heartbeat = android.os.SystemClock.elapsedRealtime();
+            if (authorization.startsWith("Bearer cred:llm:")) {
+                String key = cn.qinggu.tts.credentials.SecureCredentialPlugin.resolve(
+                    getApplicationContext(), "llm", authorization.substring(7), url);
+                if (key.isEmpty()) {
+                    main.post(() -> {
+                        if (runtime != null) runtime.evaluateJavascript("window.receiveAnnotation({status:401})", null);
+                    });
+                    return;
+                }
+                authorization = "Bearer " + key.trim();
+            }
             transport.post(url, authorization, body, response -> main.post(() -> {
                 if (runtime != null && !isStopped()) {
                     runtime.evaluateJavascript("window.receiveAnnotation(" + response + ")", null);

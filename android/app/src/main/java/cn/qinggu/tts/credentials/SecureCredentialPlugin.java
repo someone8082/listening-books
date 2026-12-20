@@ -53,7 +53,7 @@ public final class SecureCredentialPlugin extends Plugin {
     private void runIo(PluginCall call, IoTask task) {
         ioExecutor.execute(() -> {
             try {
-                task.run();
+                synchronized (CredentialVault.LOCK) { task.run(); }
             } catch (Exception e) {
                 call.reject(e.getMessage() == null ? "SecureCredential 失败" : e.getMessage(), e);
             }
@@ -93,6 +93,26 @@ public final class SecureCredentialPlugin extends Plugin {
     private CredentialVault vault() throws Exception {
         File file = new File(getContext().getFilesDir(), "credentials/vault.enc");
         return new CredentialVault(file, getOrCreateKey());
+    }
+
+    public static String resolve(android.content.Context context, String service, String ref, String url) {
+        if (!ref.startsWith("cred:" + service + ":")) return "";
+        synchronized (CredentialVault.LOCK) {
+            try {
+                KeyStore store = KeyStore.getInstance(ANDROID_KEYSTORE);
+                store.load(null);
+                SecretKey key = (SecretKey) store.getKey(CredentialVault.KEY_ALIAS, null);
+                if (key == null) return "";
+                File file = new File(context.getFilesDir(), "credentials/vault.enc");
+                String value = new CredentialVault(file, key).get(ref);
+                if (value == null) return "";
+                JSONObject record = new JSONObject(value);
+                if (!url.equals(record.getString("target"))) return "";
+                return record.getString("apiKey");
+            } catch (Exception unavailable) {
+                return "";
+            }
+        }
     }
 
     @PluginMethod

@@ -8,6 +8,8 @@
  * - 启动前提供纯函数 analyzeIdleCacheChapters，明确展示旁白音色与句数
  */
 
+import { credentialRef } from '../storage/settings';
+import { credentialBackend } from '../core/secureCredentials';
 import type { AppSettings, Book, Chapter, CharacterProfile, ClonedVoice, TtsEngine } from '../types/models';
 import { getCachedAudio, hashKey, indexedAudioKeys } from '../core/audioCache';
 import { findSpeakerCharacter, resolveVoiceForLine } from '../core/characterBinding';
@@ -344,8 +346,12 @@ let nativePermissionCleanup: (() => Promise<void> | void) | null = null;
 let nativeBridgeInitialized = false;
 
 function toNativeMimoConfig(settings: AppSettings['mimo']): NativeIdleCacheMimoConfig {
+  const native = credentialBackend() === 'keystore';
+  const ref = native ? credentialRef('mimo') : undefined;
+  if (native && !ref) throw new Error('请先保存 MiMo 凭据');
   return {
-    apiKey: settings.apiKey,
+    credentialRef: ref,
+    apiKey: native ? '' : settings.apiKey,
     baseUrl: settings.baseUrl,
     endpoint: normalizeMimoEndpoint(settings.baseUrl),
     authHeader: settings.authHeader,
@@ -966,7 +972,7 @@ function launchRunner(current: ActiveSession): void {
           publishSession(current, 'running', 'synthesizing');
 
           const result = await cacheSegmentAudio(plan, segment, signal, {
-            settings: current.settings.mimo,
+            settings: current.settings,
             onRateLimitCooldown(waitSec) {
               if (signal.aborted) return;
               current.cooldownUntil = Date.now() + waitSec * 1000;

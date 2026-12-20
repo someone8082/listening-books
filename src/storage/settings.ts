@@ -5,6 +5,14 @@
 
 import type { AppSettings, AppearanceSettings, LineHeightScale, ThemeMode } from '../types/models';
 
+import { getCredential, setCredential, removeCredential } from '../core/secureCredentials';
+import { joinEndpoint } from '../core/httpClient';
+
+const V2_KEY = 'qinggu_tts_settings_v2';
+const services = ['mimo', 'llm', 'customTts'] as const;
+type Service = typeof services[number];
+type Refs = Partial<Record<Service, string>>;
+const memory = new Map<string, string>();
 const STORAGE_KEY = 'qinggu_tts_settings_v1';
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -170,11 +178,24 @@ function migrateSettings(settings: AppSettings): AppSettings {
 export function loadSettings(): AppSettings {
   if (!hasStorage()) return cloneDefaults();
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(V2_KEY) ?? localStorage.getItem(STORAGE_KEY);
     if (!raw) return cloneDefaults();
     const parsed = JSON.parse(raw) as unknown;
     const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, parsed);
-    return migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
+    const settings = migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
+    if (isRecord(parsed) && isRecord(parsed.credentialRefs)) {
+      for (const service of services) {
+        const ref = parsed.credentialRefs[service];
+        settings[service].apiKey = '';
+        if (typeof ref !== 'string' || !ref.startsWith('cred:' + service + ':')) continue;
+        const record = memory.get(ref);
+        if (record) {
+          const { baseUrl, apiKey } = JSON.parse(record);
+          if (baseUrl === settings[service].baseUrl) settings[service].apiKey = apiKey;
+        }
+      }
+    }
+    return settings;
   } catch {
     return cloneDefaults();
   }
@@ -197,30 +218,115 @@ function syncAppearanceFromLegacy(settings: AppSettings, raw: unknown): AppSetti
   };
 }
 
+function refsFrom(raw: string | null): Refs {
+  const refs = raw && JSON.parse(raw).credentialRefs;
+  return refs || {};
+}
+
+function record(settings: AppSettings, service: Service): string {
+  const { baseUrl, apiKey } = settings[service];
+  return JSON.stringify({ baseUrl, apiKey, target: joinEndpoint(baseUrl, '/chat/completions') });
+}
+
+export function credentialRef(service: Service): string | undefined {
+  if (!hasStorage()) return;
+  return refsFrom(localStorage.getItem(V2_KEY))[service];
+}
+
+function persist(settings: AppSettings, refs: Refs, key: string) {
+  const safe = { ...settings, credentialRefs: refs,
+    mimo: { ...settings.mimo, apiKey: '' },
+    llm: { ...settings.llm, apiKey: '' },
+    customTts: { ...settings.customTts, apiKey: '' },
+  };
+  localStorage.setItem(key, JSON.stringify(safe));
+}
+
+// 同步写入仅用于播放偏好等非凭据更新。新凭据必须通过 saveSettingsStrict 持久化。
 export function saveSettings(settings: AppSettings): void {
   if (!hasStorage()) return;
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    // 存储配额已满：静默失败，不影响主流程
+  const raw = localStorage.getItem(V2_KEY);
+  const refs = refsFrom(raw ?? localStorage.getItem(STORAGE_KEY));
+  for (const service of services) {
+    const ref = refs[service];
+    if (ref && memory.get(ref) === record(settings, service)) continue;
+    if (raw && (ref || settings[service].apiKey)) throw new Error('请在模型服务中保存密钥');
+    if (settings[service].apiKey) {
+      const id = 'cred:' + service + ':' + crypto.randomUUID();
+      memory.set(id, record(settings, service));
+      refs[service] = id;
+    } else delete refs[service];
+  }
+  persist(settings, refs, raw ? V2_KEY : STORAGE_KEY);
+}
+
+async function discard(refs: string[]) {
+  for (const ref of refs) {
+    memory.delete(ref);
+    try { await removeCredential(ref); }
+    catch { console.warn('旧凭据清理失败'); }
   }
 }
 
-/** 严格写入设置（供备份恢复使用）：不可用或配额不足时抛出可读异常，绝不静默吞错 */
-export function saveSettingsStrict(settings: AppSettings): void {
-  if (!hasStorage()) {
-    throw new Error('当前环境无法写入本地设置（localStorage 不可用）');
-  }
+export async function saveSettingsStrict(settings: AppSettings): Promise<void> {
+  const before = localStorage.getItem(V2_KEY);
+  const old = refsFrom(before);
+  const next: Refs = {};
+  const staged: string[] = [];
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`写入本地设置失败（可能是存储空间不足）：${detail}`);
+    for (const service of services) {
+      if (!settings[service].apiKey.trim()) continue;
+      const value = record(settings, service);
+      const prior = old[service];
+      if (prior && memory.get(prior) === value) {
+        next[service] = prior;
+        continue;
+      }
+      const ref = 'cred:' + service + ':' + crypto.randomUUID();
+      staged.push(ref);
+      await setCredential(ref, value);
+      if (await getCredential(ref) !== value) throw new Error('凭据校验失败');
+      memory.set(ref, value);
+      next[service] = ref;
+    }
+    if (localStorage.getItem(V2_KEY) !== before) throw new Error('配置已更新');
+    persist(settings, next, V2_KEY);
+  } catch {
+    await discard(staged);
+    throw new Error('设置保存失败，请检查凭据库和存储空间后重试');
   }
+  await discard(services.flatMap(k => old[k] && old[k] !== next[k] ? [old[k]!] : []));
+}
+
+export async function initializeSettings(): Promise<AppSettings> {
+  const raw = localStorage.getItem(V2_KEY);
+  if (raw) {
+    const refs = refsFrom(raw);
+    const saved = JSON.parse(raw);
+    for (const service of services) {
+      const ref = refs[service];
+      if (!ref) continue;
+      if (!ref.startsWith('cred:' + service + ':')) throw new Error('无效凭据引用');
+      const value = await getCredential(ref);
+      if (!value || JSON.parse(value).baseUrl !== saved[service].baseUrl) throw new Error('凭据与地址不匹配');
+      memory.set(ref, value);
+    }
+  } else {
+    const legacy = localStorage.getItem(STORAGE_KEY);
+    if (legacy && !isRecord(JSON.parse(legacy))) throw new Error('旧设置异常');
+    const parsed = JSON.parse(legacy ?? '{}');
+    const merged = mergeDeep(DEFAULT_SETTINGS as unknown as Record<string, unknown>, parsed);
+    const settings = migrateSettings(syncAppearanceFromLegacy(merged as unknown as AppSettings, parsed));
+    await saveSettingsStrict(settings);
+  }
+  if (localStorage.getItem(STORAGE_KEY)) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ migratedTo: V2_KEY }));
+  }
+  return loadSettings();
 }
 
 /** 端点身份：协议 + 主机 + 端口；非法 URL 返回 null */
-function endpointOrigin(baseUrl: string): string | null {
+export function endpointOrigin(baseUrl: string): string | null {
   const raw = baseUrl.trim();
   if (!raw) return null;
   try {
@@ -240,6 +346,9 @@ function endpointOrigin(baseUrl: string): string | null {
  */
 function clearKeyWhenEndpointChanged(prev: AppSettings, next: AppSettings): AppSettings {
   let result = next;
+  if (result.mimo.apiKey && endpointOrigin(prev.mimo.baseUrl) !== endpointOrigin(result.mimo.baseUrl)) {
+    result = { ...result, mimo: { ...result.mimo, apiKey: '' } };
+  }
   if (result.llm.apiKey) {
     const before = endpointOrigin(prev.llm.baseUrl);
     const after = endpointOrigin(result.llm.baseUrl);

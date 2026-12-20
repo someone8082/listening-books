@@ -1,11 +1,11 @@
 /**
- * V2.0 M4 外部解析工具二级页（设置 → 小说解析 → 外部解析工具）
+ * V2.0 M4 外部解析工具二级页（本书 → 角色与音色 → 外部解析工具）
  * 全流程不依赖应用内 AI API Key，不发起任何应用内云端 LLM 请求。
  */
 
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { SettingsSubPage } from './SettingsSubPage';
-import { useAppStore } from '../../state/store';
+import { openBook, refreshBooks, useAppStore } from '../../state/store';
 import {
   applyExternalResult,
   buildExternalPrompt,
@@ -20,7 +20,7 @@ import {
 import { listExternalTasks } from '../../storage/db';
 import type { ExternalTaskRecord } from '../../types/models';
 
-export function ExternalAnnotationPage() {
+export function ExternalAnnotationPage({ onBack }: { onBack: () => void }) {
   const activeBook = useAppStore((state) => state.activeBook);
   const activeChapters = useAppStore((state) => state.activeChapters);
   const characters = useAppStore((state) => state.characters);
@@ -34,6 +34,7 @@ export function ExternalAnnotationPage() {
   const [rawText, setRawText] = useState('');
   const [parsed, setParsed] = useState<unknown>(null);
   const [validation, setValidation] = useState<ExternalValidationResult | null>(null);
+  const [allowPartial, setAllowPartial] = useState(false);
   const [message, setMessage] = useState('');
   const [tasks, setTasks] = useState<ExternalTaskRecord[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -74,7 +75,7 @@ export function ExternalAnnotationPage() {
       setMessage(parsedText.error?.message ?? 'JSON 解析失败');
       return;
     }
-    const result = validateExternalResult(parsedText.value, ctx);
+    const result = validateExternalResult(parsedText.value, ctx, { allowPartial });
     setParsed(parsedText.value);
     setValidation(result);
     setMessage(result.ok ? '校验通过，可确认导入' : `校验未通过：${result.errors[0]?.message ?? ''}`);
@@ -82,21 +83,27 @@ export function ExternalAnnotationPage() {
 
   const confirmImport = async (): Promise<void> => {
     if (!ctx || parsed === null) return;
-    const result = await applyExternalResult(parsed, ctx);
+    const bookId = activeBook?.id;
+    if (!bookId) return;
+    const result = await applyExternalResult(parsed, ctx, { allowPartial });
     setMessage(result.ok ? (result.idempotent ? '重复导入（幂等，未重复写入）' : '导入成功') : (result.errors?.[0]?.message ?? '导入失败'));
+    if (result.ok && !result.idempotent) {
+      await refreshBooks();
+      await openBook(bookId, activeBook?.lastChapterIndex);
+    }
     setRefreshTick((v) => v + 1);
   };
 
   if (!activeBook) {
     return (
-      <SettingsSubPage title="外部解析工具" subtitle="不依赖应用内 AI API Key 的网页版大模型解析">
+      <SettingsSubPage onBack={onBack} title="外部解析工具" subtitle="不依赖应用内 AI API Key 的网页版大模型解析">
         <p class="field__hint">请先在书架打开一本书（本书 Tab），再进入外部解析工具。</p>
       </SettingsSubPage>
     );
   }
 
   return (
-    <SettingsSubPage title="外部解析工具" subtitle="生成任务 → 网页版大模型 → 粘贴 JSON → 校验预览 → 导入">
+    <SettingsSubPage onBack={onBack} title="外部解析工具" subtitle={activeBook.title}>
       <section class="settings-card">
         <div class="settings-card__head">
           <h2 class="settings-card__title">1. 生成解析任务</h2>
@@ -217,9 +224,24 @@ export function ExternalAnnotationPage() {
             <span>{validation.errors.slice(0, 5).map((e) => e.message).join('；')}</span>
           </div>
         ) : null}
+        {validation?.preview?.missingLines.length ? (
+          <label class="check-row">
+            <input
+              type="checkbox"
+              checked={allowPartial}
+              onChange={(event) => {
+                setAllowPartial(event.currentTarget.checked);
+                if (parsed !== null && ctx) {
+                  setValidation(validateExternalResult(parsed, ctx, { allowPartial: event.currentTarget.checked }));
+                }
+              }}
+            />
+            <span>允许仅导入已返回的行，并将缺行章节标记为“部分解析”</span>
+          </label>
+        ) : null}
         {validation?.ok ? (
           <button type="button" class="btn btn--primary btn--block" onClick={() => void confirmImport()}>
-            确认导入（单事务原子写入）
+            确认导入
           </button>
         ) : null}
       </section>
@@ -241,7 +263,16 @@ export function ExternalAnnotationPage() {
                   <button
                     type="button"
                     class="btn btn--ghost btn--sm"
-                    onClick={() => void undoExternalImport(task.id).then(() => setRefreshTick((v) => v + 1))}
+                    onClick={() =>
+                      void undoExternalImport(task.id).then(async (undo) => {
+                        setMessage(undo.ok ? '已撤销导入' : (undo.message ?? '撤销失败'));
+                        if (undo.ok) {
+                          await refreshBooks();
+                          await openBook(activeBook.id, activeBook.lastChapterIndex);
+                        }
+                        setRefreshTick((v) => v + 1);
+                      })
+                    }
                   >
                     一键撤销
                   </button>

@@ -3,11 +3,10 @@
  */
 
 import type { ComponentChildren } from 'preact';
-import { useEffect } from 'preact/hooks';
+import { useLayoutEffect } from 'preact/hooks';
 import { ChevronLeftIcon } from '../../components/icons';
 import {
-  isSettingsDirty,
-  popSettingsRoute,
+  tryGoBackFromSettings,
   rememberSettingsScroll,
   restoreSettingsScroll,
   settingsRouteKey,
@@ -24,43 +23,25 @@ interface SettingsSubPageProps {
 
 export function SettingsSubPage({ title, subtitle, onBack, children }: SettingsSubPageProps) {
   const route = useCurrentSettingsRoute();
-  const routeKey = route ? settingsRouteKey(route) : 'settings-root';
+  const routeKey = route ? settingsRouteKey(route) : 'external-annotation';
 
-  // 进入子页：恢复该路由上次的滚动位置；离开时由 scroll 监听持续记忆当前 scrollTop
-  useEffect(() => {
-    const main = document.querySelector('.main-area') as HTMLElement | null;
-    if (!main) return;
-    const cleanup = restoreSettingsScroll(routeKey, main);
-    const onScroll = (): void => rememberSettingsScroll(routeKey, main.scrollTop);
-    main.addEventListener('scroll', onScroll, { passive: true });
-    return () => {
-      cleanup();
-      main.removeEventListener('scroll', onScroll);
-    };
-  }, [routeKey]);
+  useSettingsScroll(routeKey);
 
   const handleBack = (): void => {
     if (onBack) {
       onBack();
       return;
     }
-    if (isSettingsDirty()) {
-      const ok =
-        typeof window !== 'undefined' && typeof window.confirm === 'function'
-          ? window.confirm('有未保存的配置修改，是否放弃？')
-          : true;
-      if (!ok) return;
-    }
-    popSettingsRoute();
+    tryGoBackFromSettings();
   };
 
   return (
-    <div class="settings-subpage" data-route={route?.id ?? ''}>
+    <div class="settings-subpage" data-route={routeKey}>
       <header class="settings-subpage__head">
         <button
           type="button"
           class="icon-btn settings-subpage__back"
-          aria-label="返回设置"
+          aria-label="返回"
           onClick={handleBack}
         >
           <ChevronLeftIcon size={20} />
@@ -73,4 +54,20 @@ export function SettingsSubPage({ title, subtitle, onBack, children }: SettingsS
       <div class="stack settings-stack">{children}</div>
     </div>
   );
+}
+
+export function useSettingsScroll(routeKey: string) {
+  // 进入子页：恢复该路由上次的滚动位置；离开时由 scroll 监听持续记忆当前 scrollTop
+  useLayoutEffect(() => {
+    const main = document.querySelector('.main-area') as HTMLElement | null;
+    if (!main) return;
+    const cleanup = restoreSettingsScroll(routeKey, main);
+    const onScroll = (): void => rememberSettingsScroll(routeKey, main.scrollTop);
+    main.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      cleanup();
+      main.removeEventListener('scroll', onScroll);
+    };
+  }, [routeKey]);
+
 }

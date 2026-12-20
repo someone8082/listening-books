@@ -2547,33 +2547,6 @@ body:has(.line-correction-sheet) .toast {
     min-width: 0;
   }
 
-  /* 设置：两栏（左：MiMo 引擎 + 外观偏好；右：克隆音色库 + 存储概览） */
-  .settings-stack {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 16px;
-  }
-
-  .settings-stack .settings-card:nth-child(1) {
-    order: 2;
-  }
-
-  .settings-stack .settings-card:nth-child(2) {
-    order: 1;
-  }
-
-  .settings-stack .settings-card:nth-child(3) {
-    order: 3;
-  }
-
-  .settings-stack .settings-card:nth-child(4) {
-    order: 5;
-  }
-
-  .settings-stack .settings-card:nth-child(5) {
-    order: 4;
-  }
 }
 
 /* ================================================================
@@ -3377,30 +3350,44 @@ body {
  * V2.0 M1：设置一级首页 + 二级独立页面 + 主题预览小卡片
  * ========================================================================== */
 
+.settings-home, .settings-subpage {
+  max-width: 680px;
+  margin-inline: auto;
+}
+.settings-home {
+  display: grid;
+  gap: 20px;
+}
+.settings-home section { min-width: 0; }
+.settings-home h2 {
+  margin: 0 0 7px 5px;
+  color: var(--text-secondary);
+  font-size: var(--fs-ui);
+  font-weight: 600;
+}
 .settings-home__list {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
 }
-
+.settings-home__list li + li { border-top: 1px solid var(--border-hairline); }
 .settings-home__row {
   display: flex;
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: 60px;
-  padding: 12px 14px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
+  min-height: 64px;
+  padding: 10px 14px;
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
 }
-
+.settings-home__row:focus-visible { outline-offset: -3px; }
+.settings-home__row:hover,
 .settings-home__row:active {
   background: var(--bg-subtle);
 }
@@ -3445,6 +3432,19 @@ body {
   flex: 0 0 auto;
 }
 
+.app-shell:not(:has(.topbar)) {
+  padding-top: var(--safe-top);
+  grid-template-rows: 0 minmax(0, 1fr);
+}
+.settings-subpage :is(.btn, .pill, .segmented__item, .switch-row) { min-height: 40px; }
+.settings-subpage :is(.field, .settings-card, .field-stack) { min-width: 0; }
+.settings-subpage .field__hint { overflow-wrap: anywhere; }
+.settings-subpage .segmented[aria-label="阅读行间距"] { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.settings-subpage .segmented__item { padding-inline: 3px; }
+.theme-preview-card[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+.main-area:has(.settings-subpage) { padding-top: 0; }
+.settings-subpage .voice-card__meta { color: var(--text-secondary); }
+.settings-subpage .voice-card__name, .settings-subpage .voice-card__meta { overflow-wrap: anywhere; }
 .settings-subpage__head {
   display: flex;
   align-items: center;
@@ -3461,6 +3461,7 @@ body {
   min-height: 44px;
 }
 
+.settings-subpage__sub { overflow-wrap: anywhere; }
 .settings-subpage__titles {
   display: flex;
   flex-direction: column;

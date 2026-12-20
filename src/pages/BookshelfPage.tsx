@@ -1,3 +1,4 @@
+import { requestOpenSettingsRoute } from '../state/settingsRouter';
 /**
  * 书架页：导入 TXT → 解析 → 本地存储 → 书单展示（模块一）
  */
@@ -118,7 +119,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
   return (
     <>
       <div class="stack">
-        <button type="button" class="voice-strip" onClick={() => onNavigate('settings')}>
+        <button type="button" class="voice-strip" onClick={() => requestOpenSettingsRoute({ id: 'voices' })}>
           <span class="voice-strip__icon">
             <SoundWaveIcon size={20} />
           </span>
@@ -138,7 +139,7 @@ export function BookshelfPage({ onNavigate }: BookshelfPageProps) {
                 ? `${defaultVoice.tags.slice(0, 3).join(' · ') || '点击管理音色库与 MiMo 试听'}`
                 : defaultPreset
                   ? defaultPreset.desc
-                  : '点击前往设置试听 MiMo 预置音色或录制专属人声'}
+                  : '试听预置音色或录制专属人声'}
             </span>
           </span>
           <ChevronRightIcon size={17} />

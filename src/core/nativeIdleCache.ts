@@ -44,6 +44,7 @@ export interface NativeIdleCacheChapterPayload {
 
 export interface NativeIdleCacheMimoConfig {
   apiKey: string;
+  credentialRef?: string;
   baseUrl: string;
   /** 归一化端点：凭据绑定的键，缺省时原生回退 baseUrl。 */
   endpoint?: string;

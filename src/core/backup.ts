@@ -105,11 +105,11 @@ export class BackupSettingsRestoreError extends Error {
 }
 
 /** 单独重试写入上次恢复失败的设置对象 */
-export function retryRestoreSettings(
+export async function retryRestoreSettings(
   nextSettings: AppSettings,
   writer: (settings: AppSettings) => void = saveSettingsStrict,
-): void {
-  writer(nextSettings);
+): Promise<void> {
+  await writer(nextSettings);
 }
 
 /** 提取端点源（协议 + 小写主机 + 端口）；非法或空 URL 返回 null */
@@ -398,7 +398,7 @@ export async function restoreLocalBackup(
   // 先写数据库，成功后再严格覆盖本地设置；若设置写入失败必须显式抛出，绝不报成功
   await writeDb(payload.db);
   try {
-    writeSettings(nextSettings);
+    await writeSettings(nextSettings);
   } catch (error) {
     throw new BackupSettingsRestoreError(error, nextSettings, summary);
   }

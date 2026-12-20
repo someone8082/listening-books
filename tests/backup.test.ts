@@ -224,7 +224,7 @@ describe('本机备份与加密恢复', () => {
 
     // 清理空间后单独重试恢复设置
     failWrites = false;
-    retryRestoreSettings(partialErr.nextSettings);
+    await retryRestoreSettings(partialErr.nextSettings);
     expect(loadSettings().mimo.apiKey).toBe('sk-mimo-secret-value');
     expect(loadSettings().globalDefaultPresetVoice).toBe('白桦');
   });
@@ -270,7 +270,7 @@ describe('本机备份与加密恢复', () => {
     // 重新写入后验证重试成功并清空
     failWrites = false;
     setPendingSettingsRetry({ settings: afterRemount!.settings, summary: afterRemount!.summary });
-    retryRestoreSettings(pendingSettingsRetryStore.get()!.settings);
+    await retryRestoreSettings(pendingSettingsRetryStore.get()!.settings);
     clearPendingSettingsRetry();
     expect(pendingSettingsRetryStore.get()).toBeNull();
     expect(loadSettings().mimo.apiKey).toBe('sk-mimo-secret-value');

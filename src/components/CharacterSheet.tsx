@@ -10,13 +10,12 @@ import type { AgeTag, CharacterProfile, CloneSceneMode, ClonedVoice, GenderTag, 
 import {
   CLONE_SCENE_OPTIONS,
   MIMO_PRESET_VOICES,
-  MimoRateLimitError,
   formatMimoPresetLabel,
-  mimoTtsClient,
 } from '../core/mimoTts';
-import { isCustomTtsReady, synthesizeCustomTts } from '../core/customTts';
+import { isCustomTtsReady } from '../core/customTts';
+import { synthesizeThroughGateway } from '../core/synthesisGateway';
 import { ttsManager } from '../core/ttsManager';
-import { playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
+import { createAudioBlob, playAudioBlob, type AudioPlaybackHandle } from '../core/voiceRecorder';
 import { deleteCharacterProfile, saveCharacterProfile, showToast, useAppStore } from '../state/store';
 import { ConfirmDialog } from './Overlay';
 import { VoiceCloneSheet } from './VoiceCloneSheet';
@@ -152,11 +151,12 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
       setPreviewing(true);
       let handle: AudioPlaybackHandle | null = null;
       try {
-        const result = await synthesizeCustomTts(
-          { text: '风轻轻吹过长街，灯影里传来熟悉的声音。' },
-          settings.customTts,
+        const result = await synthesizeThroughGateway(
+          { engine: 'custom_tts' },
+          '风轻轻吹过长街，灯影里传来熟悉的声音。',
+          { priority: 'preview', settings },
         );
-        handle = playAudioBlob(result.blob);
+        handle = playAudioBlob(createAudioBlob(result.bytes, result.mimeType));
         await handle.finished.catch(() => undefined);
       } catch (error) {
         showToast(error instanceof Error ? error.message : '自定义 TTS 试听失败', 'error');
@@ -181,27 +181,22 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
     setPreviewing(true);
     let handle: AudioPlaybackHandle | null = null;
     try {
-      const result = await mimoTtsClient.synthesize(
+      const result = await synthesizeThroughGateway(
         {
-          mode: engine === 'mimo_design' ? 'mimo_design' : engine === 'mimo_preset' ? 'mimo_preset' : 'mimo_clone',
-          text: '风轻轻吹过长街，灯影里传来熟悉的声音。',
+          engine,
           clonedVoice: voice,
           presetVoice,
           designPrompt: engine === 'mimo_design' ? description.trim() || trimmedNameFallback(name) : undefined,
           sceneMode: sceneMode === 'inherit' ? undefined : sceneMode,
           roleStyle: description.trim() || undefined,
-          priority: 'preview',
         },
-        settings.mimo,
+        '风轻轻吹过长街，灯影里传来熟悉的声音。',
+        { priority: 'preview', settings },
       );
-      handle = playAudioBlob(result.blob);
+      handle = playAudioBlob(createAudioBlob(result.bytes, result.mimeType));
       await handle.finished.catch(() => undefined);
     } catch (error) {
-      if (error instanceof MimoRateLimitError) {
-        showToast(error.message, 'error');
-      } else {
-        showToast(error instanceof Error ? error.message : '试听失败', 'error');
-      }
+      showToast(error instanceof Error ? error.message : '试听失败', 'error');
     } finally {
       handle?.stop();
       setPreviewing(false);
@@ -356,7 +351,7 @@ export function CharacterSheet({ open, character, onClose }: CharacterSheetProps
               <span>
                 {isCustomTtsReady(settings.customTts)
                   ? `将使用自定义 TTS（${settings.customTts.model} · 音色 ${settings.customTts.voice}），独立缓存键存储。`
-                  : '尚未完成自定义 TTS 配置，请先前往「设置 → 自定义 OpenAI 兼容 TTS」启用并填写端点与 API Key。'}
+                  : '尚未完成自定义 TTS 配置，请先前往「设置 → 自定义语音服务」启用并填写端点与 API Key。'}
               </span>
             </div>
           ) : null}

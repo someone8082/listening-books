@@ -3,10 +3,11 @@
  *
  * - Android：原生命令 SecureCredential 插件（密钥别名 qinggu_credentials_aes256_v1，
  *   落盘 files/credentials/vault.enc，与自动备份物理隔离）
- * - Web：无硬件 Keystore，降级 localStorage（仍受只读态、脱敏展示、换源清 Key 保护）
+ * - Web：无硬件 Keystore，使用 IndexedDB 非导出密钥（仍受只读态、脱敏展示、换源清 Key 保护）
  * - 测试：setSecureCredentialBridgeForTest 注入替身
  */
 
+import { webCredential } from './webCredential';
 import { registerPlugin } from '@capacitor/core';
 
 export interface SecureCredentialNativePlugin {
@@ -31,50 +32,11 @@ export function setSecureCredentialBridgeForTest(bridge: SecureCredentialBridge 
   testBridge = bridge;
 }
 
-const LOCAL_STORE_KEY = 'qinggu_tts_credentials_v1';
+let nativePlugin: SecureCredentialNativePlugin | undefined;
 
-function readLocalStore(): Record<string, string> {
-  try {
-    if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(LOCAL_STORE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
-    const result: Record<string, string> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'string') result[key] = value;
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-function writeLocalStore(map: Record<string, string>): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(map));
-  } catch {
-    // 配额已满：由上层提示，不静默清空已有凭据
-  }
-}
-
-let nativePlugin: SecureCredentialNativePlugin | null | undefined;
-
-function getNativePlugin(): SecureCredentialNativePlugin | null {
-  if (nativePlugin !== undefined) return nativePlugin;
-  try {
-    const cap = (globalThis as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
-    if (!cap?.isNativePlatform?.()) {
-      nativePlugin = null;
-      return null;
-    }
-    nativePlugin = registerPlugin<SecureCredentialNativePlugin>('SecureCredential');
-    return nativePlugin;
-  } catch {
-    nativePlugin = null;
-    return null;
-  }
+function getNativePlugin() {
+  if (!(globalThis as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()) return null;
+  return nativePlugin ??= registerPlugin<SecureCredentialNativePlugin>('SecureCredential');
 }
 
 /** 当前凭据存储后端：Android Keystore 或 Web 本地降级 */
@@ -87,14 +49,9 @@ export async function getCredential(ref: string): Promise<string | null> {
   if (testBridge) return testBridge.get(ref);
   const plugin = getNativePlugin();
   if (plugin) {
-    try {
-      const result = await plugin.get({ ref });
-      return result?.value ?? null;
-    } catch {
-      return null;
-    }
+    return (await plugin.get({ ref })).value ?? null;
   }
-  return readLocalStore()[ref] ?? null;
+  return webCredential(ref);
 }
 
 export async function setCredential(ref: string, value: string): Promise<void> {
@@ -104,9 +61,7 @@ export async function setCredential(ref: string, value: string): Promise<void> {
     await plugin.set({ ref, value });
     return;
   }
-  const map = readLocalStore();
-  map[ref] = value;
-  writeLocalStore(map);
+  await webCredential(ref, value);
 }
 
 export async function removeCredential(ref: string): Promise<void> {
@@ -116,9 +71,7 @@ export async function removeCredential(ref: string): Promise<void> {
     await plugin.remove({ ref });
     return;
   }
-  const map = readLocalStore();
-  delete map[ref];
-  writeLocalStore(map);
+  await webCredential(ref, null);
 }
 
 export interface CredentialMigrationEntry {

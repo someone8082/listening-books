@@ -9,6 +9,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import type {
   AudioCacheEntry,
+  AppSettings,
   Chapter,
   CloneSceneMode,
   ClonedVoice,
@@ -38,7 +39,7 @@ import {
 } from '../core/audioCache';
 import { bumpTelemetry, describeError, logDiag } from '../core/diagnostics';
 import { validateAudioBlobPlayable } from '../core/audioBackend';
-import { synthesizeCustomTts } from '../core/customTts';
+import { gatewayMimoRequest, engineModeForGateway, synthesizeThroughGateway } from '../core/synthesisGateway';
 import { mimoTtsClient, type MimoMode, type MimoSynthesisRequest } from '../core/mimoTts';
 import { deleteNativeCachedAudioStrict, getNativeIdleCacheBridge, playbackHandoff } from '../core/nativeIdleCache';
 import {
@@ -342,10 +343,7 @@ function stopTicker(): void {
 }
 
 export function engineToMode(engine: TtsEngine): MimoMode | null {
-  if (engine === 'mimo_clone') return 'mimo_clone';
-  if (engine === 'mimo_design') return 'mimo_design';
-  if (engine === 'mimo_preset') return 'mimo_preset';
-  return null;
+  return engineModeForGateway(engine);
 }
 
 export function isOnlineAudioEngine(engine: TtsEngine): boolean {
@@ -354,7 +352,7 @@ export function isOnlineAudioEngine(engine: TtsEngine): boolean {
 
 interface SynthesizeOptions {
   priority?: 'realtime' | 'batch' | 'preview' | 'prefetch';
-  settings?: MimoSettings;
+  settings?: AppSettings | MimoSettings;
   onRateLimitCooldown?: (waitSec: number, attempt: number) => void;
 }
 
@@ -369,35 +367,14 @@ function synthesizeLine(
   signal: AbortSignal,
   options: SynthesizeOptions = {},
 ): Promise<SynthResult> {
-  if (plan.engine === 'custom_tts') {
-    return synthesizeCustomTts(
-      { text: line.text, voice: plan.presetVoice, signal },
-      loadSettings().customTts,
-    ).then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
-  }
-  const mode = engineToMode(plan.engine);
-  if (!mode) return Promise.reject(new Error('当前音色不支持在线合成'));
-
-  return mimoTtsClient
-    .synthesize(
-      {
-        mode,
-        text: line.text,
-        styleTag: line.styleTag,
-        inlineTag: line.inlineTag,
-        roleStyle: plan.roleStyle,
-        directingHint: plan.directingHint,
-        clonedVoice: plan.clonedVoice,
-        presetVoice: plan.presetVoice,
-        designPrompt: plan.designPrompt,
-        sceneMode: plan.sceneMode,
-        priority: options.priority ?? 'realtime',
-        onRateLimitCooldown: options.onRateLimitCooldown,
-        signal,
-      },
-      options.settings ?? loadSettings().mimo,
-    )
-    .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
+  return synthesizeThroughGateway(plan, line.text, {
+    priority: options.priority,
+    settings: options.settings ?? loadSettings(),
+    onRateLimitCooldown: options.onRateLimitCooldown,
+    signal,
+    styleTag: line.styleTag,
+    inlineTag: line.inlineTag,
+  });
 }
 
 function cacheKeyFor(plan: VoicePlan, line: ScriptLine): string {
@@ -416,32 +393,12 @@ function synthesizeSegmentText(
   signal: AbortSignal,
   options: SynthesizeOptions = {},
 ): Promise<SynthResult> {
-  if (plan.engine === 'custom_tts') {
-    return synthesizeCustomTts(
-      { text, voice: plan.presetVoice, signal },
-      loadSettings().customTts,
-    ).then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
-  }
-  const mode = engineToMode(plan.engine);
-  if (!mode) return Promise.reject(new Error('当前音色不支持在线合成'));
-
-  return mimoTtsClient
-    .synthesize(
-      {
-        mode,
-        text,
-        roleStyle: plan.roleStyle,
-        clonedVoice: plan.clonedVoice,
-        presetVoice: plan.presetVoice,
-        designPrompt: plan.designPrompt,
-        sceneMode: plan.sceneMode,
-        priority: options.priority ?? 'realtime',
-        onRateLimitCooldown: options.onRateLimitCooldown,
-        signal,
-      },
-      options.settings ?? loadSettings().mimo,
-    )
-    .then((result) => ({ bytes: result.bytes, mimeType: result.mimeType }));
+  return synthesizeThroughGateway(plan, text, {
+    priority: options.priority,
+    settings: options.settings ?? loadSettings(),
+    onRateLimitCooldown: options.onRateLimitCooldown,
+    signal,
+  });
 }
 
 function segmentCacheKey(plan: VoicePlan, segment: LineSegment): string {
@@ -582,34 +539,11 @@ export function buildSegmentMimoRequest(
   plan: VoicePlan,
   segment: LineSegment,
 ): MimoSynthesisRequest | null {
-  const mode = engineToMode(plan.engine);
-  if (!mode) return null;
-  const single = segment.lines.length === 1 ? segment.lines[0] : null;
-  if (single) {
-    return {
-      mode,
-      text: single.text,
-      styleTag: single.styleTag,
-      inlineTag: single.inlineTag,
-      roleStyle: plan.roleStyle,
-      directingHint: plan.directingHint,
-      clonedVoice: plan.clonedVoice,
-      presetVoice: plan.presetVoice,
-      designPrompt: plan.designPrompt,
-      sceneMode: plan.sceneMode,
-      priority: 'batch',
-    };
-  }
-  return {
-    mode,
-    text: segment.text,
-    roleStyle: plan.roleStyle,
-    clonedVoice: plan.clonedVoice,
-    presetVoice: plan.presetVoice,
-    designPrompt: plan.designPrompt,
-    sceneMode: plan.sceneMode,
-    priority: 'batch',
-  };
+  if (!engineToMode(plan.engine)) return null;
+  const single = segment.lines.length === 1 ? segment.lines[0] : undefined;
+  return gatewayMimoRequest(plan, single?.text ?? segment.text, {
+    priority: 'batch', styleTag: single?.styleTag, inlineTag: single?.inlineTag,
+  });
 }
 
 /** 段级合成：单句（可能含 styleTag/directingHint）走 synthesizeLine，多句块走整段文本 */
@@ -661,8 +595,7 @@ async function playSegmentWithAudio(
   startAtSec: number,
   aborter: AbortController,
 ): Promise<void> {
-  const multi = segment.lines.length > 1;
-  const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
+  const key = computeSegmentCacheKey(plan, segment);
   const writeEpoch = readCacheWriteEpoch(key);
 
   const hit = await getCachedAudioWithSource(key);
@@ -730,7 +663,7 @@ async function playSegmentWithAudio(
     if (duration > 0) recordKnownSegmentDuration(key, duration);
     if (initialSeekPending) {
       if (position > 0) initialSeekPending = false;
-    } else if (multi && duration > 0) {
+    } else if (segment.lines.length > 1 && duration > 0) {
       // 块内按字符占比把播放位置映射回「当前高亮句」
       const targetLine = lineAtRatio(segment, position / duration);
       if (playerEngine.getSnapshot().lineIndex !== targetLine) playerEngine.goToLine(targetLine);
@@ -1013,8 +946,7 @@ export async function cacheSegmentAudio(
   signal: AbortSignal,
   options: Pick<SynthesizeOptions, 'onRateLimitCooldown' | 'settings'> = {},
 ) {
-  const multi = segment.lines.length > 1;
-  const key = multi ? segmentCacheKey(plan, segment) : cacheKeyFor(plan, segment.lines[0]);
+  const key = computeSegmentCacheKey(plan, segment);
   const writeEpoch = readCacheWriteEpoch(key);
 
   signal.throwIfAborted();

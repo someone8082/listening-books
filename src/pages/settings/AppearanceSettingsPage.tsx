@@ -33,17 +33,17 @@ export function AppearanceSettingsPage() {
   const appearance = settings.appearance ?? DEFAULT_APPEARANCE;
 
   return (
-    <SettingsSubPage title="外观与主题" subtitle="主题模式 · 字体与字号 · 阅读行间距">
+    <SettingsSubPage title="外观与排版">
       <section class="settings-card" data-testid="appearance-theme-section">
         <div class="settings-card__head">
           <div>
             <h2 class="settings-card__title">主题模式</h2>
-            <p class="settings-card__sub">选择「跟随系统」时监听 prefers-color-scheme 实时切换</p>
+            <p class="settings-card__sub">选择跟随系统后，应用会随设备切换明暗。</p>
           </div>
         </div>
-        <div class="theme-preview-grid" aria-hidden="true">
+        <div class="theme-preview-grid" role="group" aria-label="主题模式">
           {THEME_OPTIONS.map((option) => (
-            <div
+            <button type="button" title={option.hint} aria-pressed={appearance.themeMode === option.id}
               key={option.id}
               class={`theme-preview-card theme-preview-card--${option.id}`}
               onClick={() => updateAppSettings({ appearance: { themeMode: option.id } })}
@@ -52,23 +52,9 @@ export function AppearanceSettingsPage() {
               <span class="theme-preview-card__line" />
               <span class="theme-preview-card__line theme-preview-card__line--short" />
               <span class="theme-preview-card__label">{option.label}</span>
-            </div>
-          ))}
-        </div>
-        <div class="pill-row">
-          {THEME_OPTIONS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              class={`pill${appearance.themeMode === option.id ? ' is-active' : ''}`}
-              title={option.hint}
-              onClick={() => updateAppSettings({ appearance: { themeMode: option.id } })}
-            >
-              {option.label}
             </button>
           ))}
         </div>
-        <p class="field__hint">当前生效：{appearance.themeMode === 'system' ? '跟随系统' : appearance.themeMode === 'dark' ? '深色' : '浅色'}</p>
       </section>
 
       <section class="settings-card">
@@ -94,7 +80,7 @@ export function AppearanceSettingsPage() {
             宋体
           </button>
         </div>
-        <div class="segmented" role="group" aria-label="字号档位">
+        <div class="segmented segmented--four" role="group" aria-label="字号档位">
           {FONT_SCALE_OPTIONS.map((option) => (
             <button
               key={option.id}
@@ -112,7 +98,6 @@ export function AppearanceSettingsPage() {
         <div class="settings-card__head">
           <div>
             <h2 class="settings-card__title">阅读行间距</h2>
-            <p class="settings-card__sub">紧凑 1.55 / 标准 1.75 / 宽松 2.0</p>
           </div>
         </div>
         <div class="segmented" role="group" aria-label="阅读行间距">

@@ -1,33 +1,19 @@
-/**
- * 设置一级首页（V2.0 M1）：7 组二级入口卡片（图标 + 标题 + 实时摘要 + 箭头）
- * 行高 ≥ 56px，触控热区合规，适配安全区。
- */
-
-import type { JSX } from 'preact';
+import { useSettingsScroll } from './SettingsSubPage';
 import {
-  BookOpenIcon,
-  ChevronRightIcon,
-  EyeIcon,
-  PlayIcon,
-  SettingsIcon,
-  SoundWaveIcon,
-  SparklesIcon,
-  SunIcon,
-  BooksIcon,
+  BookOpenIcon, BooksIcon, ChevronRightIcon, MicIcon, PlayIcon,
+  SettingsIcon, SoundWaveIcon, SparklesIcon, SunIcon,
 } from '../../components/icons';
 import { formatAppBuildLabel } from '../../core/buildInfo';
+import { MIMO_PRESET_VOICES } from '../../core/mimoTts';
 import { pushSettingsRoute } from '../../state/settingsRouter';
 import { useAppStore } from '../../state/store';
-import { SETTINGS_GROUPS, type SettingsGroupIcon } from './settingsGroups';
+import { usePlayerSnapshot } from '../../state/player';
+import { SETTINGS_SECTIONS, type SettingsItemId } from './settingsGroups';
 
-const ICONS: Record<SettingsGroupIcon, (props: { size?: number }) => JSX.Element> = {
-  voice: SoundWaveIcon,
-  model: SparklesIcon,
-  playback: PlayIcon,
-  parsing: BookOpenIcon,
-  appearance: SunIcon,
-  storage: BooksIcon,
-  about: EyeIcon,
+const ICONS = {
+  voices: SoundWaveIcon, playback: PlayIcon, appearance: SunIcon,
+  mimo: MicIcon, customTts: SparklesIcon, llm: BookOpenIcon,
+  storage: BooksIcon, about: SettingsIcon,
 };
 
 const THEME_MODE_LABEL: Record<string, string> = {
@@ -50,61 +36,61 @@ const LINE_HEIGHT_LABEL: Record<string, string> = {
 };
 
 export function SettingsHomePage() {
+  useSettingsScroll('settings-root');
   const settings = useAppStore((state) => state.settings);
   const clonedVoices = useAppStore((state) => state.clonedVoices);
 
-  const appearance = settings.appearance ?? {
-    themeMode: settings.theme,
-    readingFont: settings.readingFont,
-    fontScale: settings.fontScale,
-    lineHeightScale: 'standard' as const,
-  };
-
-  const summaries: Record<string, string> = {
-    voices: `${clonedVoices.length} 个克隆音色 · 默认：${
-      settings.globalDefaultClonedVoiceId
-        ? clonedVoices.find((voice) => voice.id === settings.globalDefaultClonedVoiceId)?.name ??
-          '已设置'
-        : settings.globalDefaultPresetVoice || '未设置'
-    }`,
-    models: `AI 解析：${settings.llm.provider} · ${settings.llm.model || '未设置'}`,
-    playback: `倍速 ${settings.playback.rate}× · 快退步长 ${settings.playback.seekStepSec}s`,
-    parsing: `AI 解析模型：${settings.llm.model || '未设置'} · 支持外部解析`,
+  const appearance = settings.appearance;
+  const { rate, seekStepSec } = usePlayerSnapshot();
+  const defaultName = settings.globalDefaultClonedVoiceId
+    ? clonedVoices.find((voice) => voice.id === settings.globalDefaultClonedVoiceId)?.name
+    : MIMO_PRESET_VOICES.find((voice) => voice.id === settings.globalDefaultPresetVoice)?.label;
+  const summaries: Record<SettingsItemId, string> = {
+    voices: `${defaultName ? '默认 · ' + defaultName : MIMO_PRESET_VOICES.length + ' 个预置'} · ${clonedVoices.length} 个克隆`,
+    playback: `${rate}× · 每次跳转 ${seekStepSec} 秒 · 预取 ${settings.playback.prefetchCount} 句`,
+    mimo: `${settings.mimo.apiKey.trim() ? '已填写密钥' : '未填写密钥'} · 预置、克隆与声音设计`,
+    customTts: settings.customTts.enabled ? settings.customTts.model || '已启用，待填写模型' : '未启用 · 兼容 OpenAI 语音接口',
+    llm: `${settings.llm.apiKey.trim() ? '已填写密钥' : '未填写密钥'} · ${settings.llm.model || '待选择模型'}`,
     appearance: `主题：${THEME_MODE_LABEL[appearance.themeMode] ?? appearance.themeMode} · 字号 ${
       FONT_SCALE_LABEL[appearance.fontScale] ?? appearance.fontScale
     } · 行距 ${LINE_HEIGHT_LABEL[appearance.lineHeightScale] ?? appearance.lineHeightScale}`,
-    storage: '存储空间 · 音频缓存 · 数据保护与恢复',
-    about: `版本 ${formatAppBuildLabel()}`,
+    storage: '清理音频缓存 · 备份与恢复',
+    about: `${formatAppBuildLabel()} · 导出日志`,
   };
 
   return (
     <div class="settings-home" data-testid="settings-home">
-      <ul class="settings-home__list">
-        {SETTINGS_GROUPS.map((group) => {
-          const Icon = ICONS[group.icon] ?? SettingsIcon;
-          return (
-            <li key={group.id}>
-              <button
-                type="button"
-                class="settings-home__row"
-                data-settings-group={group.id}
-                onClick={() => pushSettingsRoute({ id: group.id, title: group.title })}
-              >
-                <span class="settings-home__icon" aria-hidden="true">
-                  <Icon size={20} />
-                </span>
-                <span class="settings-home__text">
-                  <span class="settings-home__title">{group.title}</span>
-                  <span class="settings-home__summary">{summaries[group.id] ?? group.hint}</span>
-                </span>
-                <span class="settings-home__arrow" aria-hidden="true">
-                  <ChevronRightIcon size={18} />
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      {SETTINGS_SECTIONS.map((section) => (
+        <section key={section.title}>
+          <h2>{section.title}</h2>
+          <ul class="settings-home__list">
+            {section.items.map((group) => {
+              const Icon = ICONS[group.id];
+              return (
+                <li key={group.id}>
+                  <button
+                    type="button"
+                    class="settings-home__row"
+                    data-settings-group={group.id}
+                    onClick={() => pushSettingsRoute({ id: group.id, title: group.title })}
+                  >
+                    <span class="settings-home__icon" aria-hidden="true">
+                      <Icon size={20} />
+                    </span>
+                    <span class="settings-home__text">
+                      <span class="settings-home__title">{group.title}</span>
+                      <span class="settings-home__summary">{summaries[group.id]}</span>
+                    </span>
+                    <span class="settings-home__arrow" aria-hidden="true">
+                      <ChevronRightIcon size={18} />
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
     </div>
   );
 }

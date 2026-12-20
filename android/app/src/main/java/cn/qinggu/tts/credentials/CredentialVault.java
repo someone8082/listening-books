@@ -4,8 +4,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.security.SecureRandom;
+import android.util.AtomicFile;
+import java.io.FileOutputStream;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
@@ -27,7 +27,7 @@ public final class CredentialVault {
 
     private final File file;
     private final SecretKey key;
-    private final SecureRandom secureRandom = new SecureRandom();
+    static final Object LOCK = new Object();
 
     public CredentialVault(File file, SecretKey key) {
         this.file = file;
@@ -39,10 +39,9 @@ public final class CredentialVault {
     }
 
     public JSONObject load() throws IOException {
-        if (!file.exists()) return new JSONObject();
+        if (!file.exists() && !new File(file.getPath() + ".bak").exists()) return new JSONObject();
         try {
-            byte[] encoded = Files.readAllBytes(file.toPath());
-            if (encoded.length <= 18) return new JSONObject();
+            byte[] encoded = new AtomicFile(file).readFully();
             byte[] plain = decrypt(key, encoded);
             return new JSONObject(new String(plain, StandardCharsets.UTF_8));
         } catch (Exception e) {
@@ -56,7 +55,15 @@ public final class CredentialVault {
             if (parent != null && !parent.exists()) parent.mkdirs();
             byte[] plain = map.toString().getBytes(StandardCharsets.UTF_8);
             byte[] encoded = encrypt(key, plain);
-            Files.write(file.toPath(), encoded);
+            AtomicFile atomic = new AtomicFile(file);
+            FileOutputStream out = atomic.startWrite();
+            try {
+                out.write(encoded);
+                atomic.finishWrite(out);
+            } catch (Exception failure) {
+                atomic.failWrite(out);
+                throw failure;
+            }
         } catch (Exception e) {
             throw new IOException("凭据库加密写入失败", e);
         }
@@ -84,10 +91,10 @@ public final class CredentialVault {
     }
 
     public byte[] encrypt(SecretKey key, byte[] plaintext) throws Exception {
-        byte[] iv = new byte[GCM_IV_BYTES];
-        secureRandom.nextBytes(iv);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+        cipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] iv = cipher.getIV();
+        if (iv.length != GCM_IV_BYTES) throw new IOException("无效的 GCM IV 长度");
         byte[] ciphertext = cipher.doFinal(plaintext);
         ByteBuffer out = ByteBuffer.allocate(4 + 1 + 1 + GCM_IV_BYTES + ciphertext.length);
         out.put(MAGIC);

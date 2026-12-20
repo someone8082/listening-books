@@ -120,6 +120,26 @@ export function computeChapterDigest(chapter: Pick<Chapter, 'lines'>): string {
   return sha256HexSync(normalized);
 }
 
+/** 章节当前可撤销状态摘要，覆盖人工锁、说话人、语气、提示词与音频版本。 */
+function computeChapterStateDigest(chapter: Chapter): string {
+  return sha256HexSync(JSON.stringify({
+    bookId: chapter.bookId,
+    id: chapter.id,
+    aiAnnotated: chapter.aiAnnotated,
+    aiAnnotationStatus: chapter.aiAnnotationStatus,
+    aiOmittedDialogues: chapter.aiOmittedDialogues,
+    lines: chapter.lines.map((line) => ({
+      id: line.id,
+      speakerId: line.speakerId,
+      styleTag: line.styleTag,
+      directingHint: line.directingHint,
+      manualSpeaker: line.manualSpeaker,
+      manualDirecting: line.manualDirecting,
+      audioVersion: line.audioVersion,
+    })),
+  }));
+}
+
 export function estimateTokens(text: string): number {
   // 中文约 1 字 1 token，英文约 4 字符 1 token —— 取保守估计（偏大，避免单批过大）
   return Math.ceil(text.length * 1.1);
@@ -401,6 +421,7 @@ export interface NormalizedExternalImport {
   chapters: NormalizedChapterUpdate[];
   newCharacters: NormalizedNewCharacter[];
   mergedAliases: Array<{ characterId: string; aliases: string[] }>;
+  partialChapterIds: string[];
 }
 
 export interface ExternalValidationResult {
@@ -458,6 +479,7 @@ export function validateExternalResult(
 
   // 收集新角色（跨章节合并）
   const newCharMap = new Map<string, NormalizedNewCharacter>();
+  const externalIdToInternalId = new Map<string, string>();
   const seenCharIds = new Set<string>();
   let aliasesToMerge = 0;
   const mergedAliases: Array<{ characterId: string; aliases: string[] }> = [];
@@ -479,6 +501,7 @@ export function validateExternalResult(
       seenCharIds.add(id);
       const aliases = Array.isArray(c.aliases) ? (c.aliases as unknown[]).filter((a): a is string => typeof a === 'string') : [];
       if (existingCharById.has(id)) {
+        externalIdToInternalId.set(id, id);
         if (aliases.length > 0) {
           const cur = existingCharById.get(id)!.aliases ?? [];
           const add = aliases.filter((a) => a && !cur.includes(a));
@@ -486,8 +509,12 @@ export function validateExternalResult(
           aliasesToMerge += add.length;
         }
       } else {
+        // 外部模型的 id 只在任务内有意义，不能直接作为 characters 的全局主键。
+        // 用书籍范围的确定性内部 ID 保证同书幂等、跨书隔离。
+        const internalId = `ext:${shortHash(`${ctx.book.id}|${id}`)}:${shortHash(`${ctx.book.id}|${id}|character`)}`;
+        externalIdToInternalId.set(id, internalId);
         newCharMap.set(id, {
-          id,
+          id: internalId,
           name,
           gender: (asString(c.gender) || undefined) as GenderTag | undefined,
           ageGroup: (asString(c.ageGroup) || undefined) as AgeTag | undefined,
@@ -498,7 +525,7 @@ export function validateExternalResult(
     }
   }
 
-  const newCharIds = new Set(newCharMap.keys());
+  const newCharIds = new Set(Array.from(newCharMap.values(), (character) => character.id));
   const validSpeakerIds = new Set<string>(['narrator', 'unknown', ...ctx.characters.map((c) => c.id), ...newCharIds]);
   const nameToId = new Map<string, string>(existingByName);
   for (const c of newCharMap.values()) nameToId.set(c.name, c.id);
@@ -542,7 +569,8 @@ export function validateExternalResult(
         continue;
       }
       seenLines.add(lineId);
-      const speakerId = asString(ann.speakerId) || 'unknown';
+      const rawSpeakerId = asString(ann.speakerId) || 'unknown';
+      const speakerId = externalIdToInternalId.get(rawSpeakerId) ?? rawSpeakerId;
       if (!validSpeakerIds.has(speakerId)) {
         errors.push({ code: 'UNKNOWN_SPEAKER', message: `非法角色引用：${speakerId}`, chapterId, lineId });
         continue;
@@ -632,8 +660,13 @@ export function validateExternalResult(
     chapterUpdates.push({ chapterId, annotations: finalized });
   }
 
+  const partialChapterIds = Array.from(new Set(
+    warnings.filter((warning) => warning.code === 'MISSING_LINE' && warning.chapterId).map((warning) => warning.chapterId!),
+  ));
   if (missingLines.length > 0 && !options.allowPartial) {
-    warnings.push({ code: 'MISSING_LINES', message: `存在 ${missingLines.length} 条缺失行，可选择仅局部应用（partial）` });
+    errors.push({ code: 'MISSING_LINES', message: `存在 ${missingLines.length} 条缺失行，默认中止导入。确认后可选择仅局部应用（partial）` });
+  } else if (missingLines.length > 0) {
+    warnings.push({ code: 'PARTIAL_IMPORT', message: `将仅应用已返回的行，共 ${partialChapterIds.length} 章标记为 partial` });
   }
 
   const ok = errors.length === 0;
@@ -653,7 +686,7 @@ export function validateExternalResult(
     warnings,
     preview,
     normalized: ok
-      ? { chapters: chapterUpdates, newCharacters: Array.from(newCharMap.values()), mergedAliases }
+      ? { chapters: chapterUpdates, newCharacters: Array.from(newCharMap.values()), mergedAliases, partialChapterIds }
       : undefined,
   };
 }
@@ -671,6 +704,12 @@ export interface ApplyExternalResult {
   taskId?: string;
 }
 
+export interface UndoExternalResult {
+  ok: boolean;
+  conflict?: boolean;
+  message?: string;
+}
+
 function cloneChapter(chapter: Chapter): Chapter {
   return JSON.parse(JSON.stringify(chapter)) as Chapter;
 }
@@ -682,8 +721,9 @@ function cloneChapter(chapter: Chapter): Chapter {
 export async function applyExternalResult(
   payload: unknown,
   ctx: ExternalValidationContext,
+  options: { allowPartial?: boolean } = {},
 ): Promise<ApplyExternalResult> {
-  const validation = validateExternalResult(payload, ctx);
+  const validation = validateExternalResult(payload, ctx, options);
   if (!validation.ok || !validation.normalized) {
     return { ok: false, applied: false, errors: validation.errors, preview: validation.preview };
   }
@@ -713,7 +753,11 @@ export async function applyExternalResult(
       if (ann.directingHint !== undefined) line.directingHint = ann.directingHint;
       line.audioVersion = (line.audioVersion ?? 0) + 1;
     }
-    next.aiAnnotated = true;
+    const isPartial = validation.normalized.partialChapterIds.includes(next.id);
+    next.aiAnnotationStatus = isPartial ? 'partial' : 'complete';
+    next.aiAnnotated = !isPartial;
+    if (isPartial) next.aiOmittedDialogues = validation.preview?.missingLines.length ?? 0;
+    else delete next.aiOmittedDialogues;
     updatesToWrite.push(next);
   }
 
@@ -756,7 +800,9 @@ export async function applyExternalResult(
       updatedAt: Date.now(),
       undoSnapshot: {
         chapters: ctx.chapters.filter((c) => validation.normalized!.chapters.some((cu) => cu.chapterId === c.id)).map(cloneChapter),
-        characters: [...ctx.characters.map((c) => ({ ...c })), ...newCharacters.map((c) => ({ ...c }))],
+        characters: changedCharacters.map((c) => ({ ...c })),
+        newCharacterIds: newCharacters.map((c) => c.id),
+        chapterAfterDigests: Object.fromEntries(updatesToWrite.map((chapter) => [chapter.id, computeChapterStateDigest(chapter)])),
         takenAt: Date.now(),
       },
       importedDigest: digest,
@@ -778,22 +824,55 @@ export async function applyExternalResult(
 }
 
 /** 一键撤销：从 externalTasks 的 undoSnapshot 恢复章节与角色切片 */
-export async function undoExternalImport(taskId: string): Promise<boolean> {
+export async function undoExternalImport(taskId: string): Promise<UndoExternalResult> {
   const record = await getExternalTask(taskId);
-  if (!record?.undoSnapshot) return false;
+  if (!record?.undoSnapshot || record.status !== 'imported') return { ok: false, message: '没有可撤销的导入记录' };
   const snapshot = record.undoSnapshot;
   const db = await openDb();
   const tx = db.transaction(['chapters', 'characters', 'externalTasks'], 'readwrite');
-  for (const chapter of snapshot.chapters) tx.objectStore('chapters').put(chapter);
-  for (const character of snapshot.characters) tx.objectStore('characters').put(character);
-  const snapshotIds = new Set(snapshot.characters.map((c) => c.id));
+  const chapterStore = tx.objectStore('chapters');
+  const currentChapters = await new Promise<Chapter[]>((resolve, reject) => {
+    const request = chapterStore.getAll();
+    request.onsuccess = () => resolve((request.result as Chapter[]).filter((chapter) => chapter.bookId === record.bookId));
+    request.onerror = () => reject(request.error ?? new Error('读取章节失败'));
+  });
+  const expectedDigests = snapshot.chapterAfterDigests ?? {};
+  for (const chapter of snapshot.chapters) {
+    const current = currentChapters.find((candidate) => candidate.id === chapter.id);
+    const expected = expectedDigests[chapter.id];
+    if (!current || current.bookId !== record.bookId || (expected && computeChapterStateDigest(current) !== expected)) {
+      tx.abort();
+      return { ok: false, conflict: true, message: `章节「${chapter.title}」在导入后已被修改，已停止撤销` };
+    }
+  }
+  const characterStore = tx.objectStore('characters');
   const allCharacters = await new Promise<CharacterProfile[]>((resolve, reject) => {
-    const request = tx.objectStore('characters').getAll();
+    const request = characterStore.getAll();
     request.onsuccess = () => resolve(request.result as CharacterProfile[]);
     request.onerror = () => reject(request.error ?? new Error('读取角色失败'));
   });
-  for (const c of allCharacters) {
-    if (!snapshotIds.has(c.id)) tx.objectStore('characters').delete(c.id);
+  const currentBookCharacters = allCharacters.filter((character) => character.bookId === record.bookId);
+  for (const character of snapshot.characters) {
+    if (character.bookId !== record.bookId) {
+      tx.abort();
+      return { ok: false, conflict: true, message: '撤销记录包含其他书籍角色，已停止撤销' };
+    }
+    const current = currentBookCharacters.find((candidate) => candidate.id === character.id);
+    if (!current) {
+      tx.abort();
+      return { ok: false, conflict: true, message: `角色「${character.name}」已被删除，已停止撤销` };
+    }
+  }
+  for (const chapter of snapshot.chapters) chapterStore.put(chapter);
+  for (const character of snapshot.characters) characterStore.put(character);
+  const newCharacterIds = new Set(snapshot.newCharacterIds ?? []);
+  const restoredChapterById = new Map(snapshot.chapters.map((chapter) => [chapter.id, chapter]));
+  const projectedChapters = currentChapters.map((chapter) => restoredChapterById.get(chapter.id) ?? chapter);
+  const referencedIds = new Set(projectedChapters.flatMap((chapter) => chapter.lines.map((line) => line.speakerId)));
+  for (const character of currentBookCharacters) {
+    if (newCharacterIds.has(character.id) && !referencedIds.has(character.id)) {
+      characterStore.delete(character.id);
+    }
   }
   tx.objectStore('externalTasks').put({ ...record, status: 'undone', updatedAt: Date.now() });
   await new Promise<void>((resolve, reject) => {
@@ -801,7 +880,7 @@ export async function undoExternalImport(taskId: string): Promise<boolean> {
     tx.onerror = () => reject(tx.error ?? new Error('撤销事务失败'));
     tx.onabort = () => reject(tx.error ?? new Error('撤销事务被中止'));
   });
-  return true;
+  return { ok: true };
 }
 
 export async function getChapterForValidation(bookId: string, chapterId: string): Promise<Chapter | undefined> {
